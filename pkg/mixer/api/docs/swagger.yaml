@@ -129,6 +129,77 @@ definitions:
         example: 3600
         type: integer
     type: object
+  api.RecordEntry:
+    properties:
+      record:
+        items:
+          type: integer
+        type: array
+      record_raw:
+        type: string
+      seq:
+        type: integer
+      subject:
+        type: string
+      time:
+        type: string
+    type: object
+  api.RecordWriteResponse:
+    properties:
+      bytes:
+        type: integer
+      subject:
+        type: string
+    type: object
+  api.RecordsResponse:
+    properties:
+      entries:
+        description: Entries are the matching records, oldest first.
+        items:
+          $ref: '#/definitions/api.RecordEntry'
+        type: array
+      missing_ranges:
+        description: |-
+          MissingRanges and MissingSequences report records retention removed
+          before the sealer could read them. The response never hides these gaps.
+        type: integer
+      missing_sequences:
+        type: integer
+      seals:
+        description: |-
+          Seals is how many seals the answer was built from, so a caller can tell
+          an empty range from an empty chain.
+        type: integer
+      truncated:
+        description: |-
+          Truncated reports that the request hit its limit and older matching
+          entries were left out.
+        type: boolean
+    type: object
+  api.RecordsVerifyResponse:
+    properties:
+      entries:
+        type: integer
+      first_seq:
+        type: integer
+      last_seq:
+        type: integer
+      missing_ranges:
+        type: integer
+      missing_sequences:
+        type: integer
+      seals:
+        type: integer
+      signers:
+        items:
+          type: string
+        type: array
+      sink_head_index:
+        description: |-
+          SinkHeadIndex is the newest seal the sink holds, when the sink was read
+          and matches the trail. Zero means no sink was read.
+        type: integer
+    type: object
   api.ScenarioImportResponse:
     properties:
       name:
@@ -161,7 +232,7 @@ definitions:
     properties:
       doc:
         description: Doc is where this version's protocol reference is served.
-        example: /api/v1/specs/iso8583-v87-ascii/v3.0.0/doc
+        example: /api/v1/specs/iso8583-v87-ascii/v3.1.0/doc
         type: string
       hash:
         example: 1c8831d23bdd8458feafe6a506c5d3730605b78fd22b5d5c7f1c147043ef71af
@@ -189,7 +260,7 @@ definitions:
         example: 34441
         type: integer
       tag:
-        example: v3.0.0
+        example: v3.1.0
         type: string
       title:
         description: |-
@@ -198,7 +269,7 @@ definitions:
         example: ISO 8583:1987 (ASCII)
         type: string
       urn:
-        example: iso8583-v87-ascii:v3.0.0
+        example: iso8583-v87-ascii:v3.1.0
         type: string
     type: object
   api.SpecUploaded:
@@ -419,6 +490,8 @@ definitions:
         $ref: '#/definitions/config.MixerSettings'
       observability:
         $ref: '#/definitions/config.ObservabilityConfig'
+      record:
+        $ref: '#/definitions/config.RecordConfig'
       registry:
         $ref: '#/definitions/config.RegistryConfig'
       snake:
@@ -596,6 +669,115 @@ definitions:
           emission ahead of an older one on the same subject, and "none" forwards
           whatever the bus takes as it takes it.
         example: subject
+        type: string
+    type: object
+  config.RecordConfig:
+    properties:
+      emitControlPlane:
+        description: |-
+          EmitControlPlane writes a record for each control-plane change the Mixer
+          makes: scenario import and activation, Rack approval and removal, spec
+          import.
+        example: true
+        type: boolean
+      enabled:
+        description: |-
+          Enabled turns the trail on. Off by default: a deployment that does not
+          audit pays for no stream.
+        example: false
+        type: boolean
+      maxAge:
+        description: |-
+          MaxAge is the retention of the raw records. The seal carries its
+          entries, so this bounds only what is read before sealing; the chain
+          keeps the trail. Set it well above the seal interval.
+        example: 2160h
+        type: string
+      maxBytes:
+        description: MaxBytes bounds the raw stream on disk.
+        example: 1073741824
+        type: integer
+      queryMaxBytes:
+        description: |-
+          QueryMaxBytes bounds the payload bytes one API query or export keeps in
+          memory. This also limits the output if each record is near max_payload.
+        example: 67108864
+        type: integer
+      queryMaxEntries:
+        description: |-
+          QueryMaxEntries bounds the number of matching entries one API query or
+          export keeps in memory after it verifies the chain.
+        example: 10000
+        type: integer
+      sealInterval:
+        description: SealInterval is how often the holder appends a seal.
+        example: 60s
+        type: string
+      sealMaxBytes:
+        description: |-
+          SealMaxBytes bounds one seal, so a seal never exceeds the largest
+          payload the bus takes.
+        example: 1048576
+        type: integer
+      sealMaxEntries:
+        description: SealMaxEntries bounds one seal by count.
+        example: 1000
+        type: integer
+      sealStream:
+        description: SealStream is the stream of sealed batches.
+        example: flux-record-seals
+        type: string
+      sealSubject:
+        description: |-
+          SealSubject is the subject of a seal inside its stream. It must sit
+          outside record.subjects: NATS refuses two streams whose subjects overlap.
+        example: flux.record-seal
+        type: string
+      signingKeyFile:
+        description: |-
+          SigningKeyFile is the Ed25519 key the issuer signs seals with, mounted as
+          a secret. It is not the cluster key: that one identifies the control
+          plane, and a signature made with it would let a Rack sign a seal.
+        example: /etc/fluxrig/record.key
+        type: string
+      sink:
+        description: |-
+          Sink copies each seal to observability.storage. Its backend may be local
+          DuckDB, s3, nats or otlp. "none" keeps the chain only in the bus. A local
+          copy is per Mixer. Use s3, nats or otlp for a copy outside the Mixer.
+        example: none
+        type: string
+      sinkHosts:
+        description: |-
+          SinkHosts lists the hosts a remote sink may reach: the host of the S3
+          endpoint, or of the OTLP collector. The list is per environment. A local,
+          DuckDB or NATS sink runs inside the Mixer's perimeter and needs no entry.
+        example:
+        - s3.internal.example
+        items:
+          type: string
+        type: array
+      sinkPrefix:
+        description: SinkPrefix is the key prefix of a seal in the bucket.
+        example: records
+        type: string
+      stream:
+        description: Stream is the raw stream. Producers write to its subjects directly.
+        example: flux-record
+        type: string
+      subjects:
+        description: Subjects are the subjects of the raw stream.
+        example:
+        - flux.record.>
+        items:
+          type: string
+        type: array
+      trustedSignersFile:
+        description: |-
+          TrustedSignersFile is a newline-separated list of trusted Ed25519 public
+          keys in hex. Keep old keys in this file after rotation so earlier seals
+          remain verifiable. Every Mixer must use the same file.
+        example: /etc/fluxrig/record-trusted-signers.txt
         type: string
     type: object
   config.RegistryConfig:
@@ -1167,10 +1349,12 @@ definitions:
   sdk.GearStatus:
     enum:
     - stable
+    - experimental
     - roadmap
     type: string
     x-enum-varnames:
     - StatusStable
+    - StatusExperimental
     - StatusRoadmap
   sdk.Manifest:
     properties:
@@ -1471,6 +1655,164 @@ paths:
       summary: Rack Actions
       tags:
       - registry
+  /records:
+    get:
+      description: Returns the sealed records that match a time range and attribute
+        filters. The chain is verified before answering, so a trail that was altered
+        answers 409 instead of entries.
+      parameters:
+      - description: RFC 3339 start, inclusive
+        in: query
+        name: from
+        type: string
+      - description: RFC 3339 end, inclusive
+        in: query
+        name: to
+        type: string
+      - description: Subject prefix
+        in: query
+        name: subject
+        type: string
+      - collectionFormat: csv
+        description: key=value, repeatable
+        in: query
+        items:
+          type: string
+        name: attr
+        type: array
+      - description: Maximum entries
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.RecordsResponse'
+        "409":
+          description: the chain does not verify
+          schema:
+            type: string
+        "501":
+          description: the audit trail is off
+          schema:
+            type: string
+      summary: Search the audit trail
+      tags:
+      - records
+    post:
+      consumes:
+      - application/json
+      description: Appends one JSON object to the raw stream under the given subject.
+        The sealer seals it on its next tick.
+      parameters:
+      - description: stream subject, under record.subjects, e.g. flux.record.test.run42
+        in: query
+        name: subject
+        required: true
+        type: string
+      - description: one JSON object
+        in: body
+        name: record
+        required: true
+        schema:
+          type: object
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/api.RecordWriteResponse'
+        "400":
+          description: the subject is not under record.subjects, or the body is not
+            one JSON object
+          schema:
+            type: string
+        "413":
+          description: the body is larger than record.seal_max_bytes
+          schema:
+            type: string
+        "501":
+          description: the audit trail is off
+          schema:
+            type: string
+        "503":
+          description: the write was not recorded or not published
+          schema:
+            type: string
+      security:
+      - BearerAuth: []
+      summary: Write one record to the audit trail
+      tags:
+      - records
+  /records/export:
+    get:
+      description: Streams the matching sealed records as JSON Lines. The chain is
+        verified first, so an export of an altered trail answers 409.
+      parameters:
+      - description: RFC 3339 start, inclusive
+        in: query
+        name: from
+        type: string
+      - description: RFC 3339 end, inclusive
+        in: query
+        name: to
+        type: string
+      - description: Subject prefix
+        in: query
+        name: subject
+        type: string
+      - collectionFormat: csv
+        description: key=value, repeatable
+        in: query
+        items:
+          type: string
+        name: attr
+        type: array
+      produces:
+      - application/x-ndjson
+      responses:
+        "200":
+          description: JSON Lines
+          schema:
+            type: string
+        "409":
+          description: the chain does not verify
+          schema:
+            type: string
+        "501":
+          description: the audit trail is off
+          schema:
+            type: string
+      summary: Export the audit trail
+      tags:
+      - records
+  /records/verify:
+    post:
+      description: 'Replays the sealed chain: index order, hash links, entry digests
+        and signatures. Answers 200 with what it covers, or 409 naming the seal that
+        does not verify.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.RecordsVerifyResponse'
+        "409":
+          description: the chain does not verify
+          schema:
+            type: string
+        "501":
+          description: the audit trail is off
+          schema:
+            type: string
+      summary: Verify the audit chain
+      tags:
+      - records
   /scenario/active:
     get:
       description: Returns the currently active scenario as YAML.

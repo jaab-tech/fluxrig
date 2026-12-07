@@ -44,7 +44,7 @@ func request0200(merchant, amount string) *fluxmsg.FluxMsg {
 	m := fluxmsg.New()
 	m.Metadata["iso8583.mti"] = "0200"
 	m.Metadata["codec.spec_id"] = "iso8583-v87-ascii"
-	m.Metadata["codec.spec_version"] = "3.0.0"
+	m.Metadata["codec.spec_version"] = "3.1.0"
 	for k, v := range map[string]string{
 		"mti": "0200", "proc_code": "500000", "txn_amount": amount,
 		"txn_currency": "840", "stan": "000017", "rrn": "000000000017",

@@ -39,6 +39,50 @@ var migrations = []Migration{
 		Name:    "registry_many_entities_per_machine",
 		Up:      migrateV3,
 	},
+	{
+		Version: 4,
+		Name:    "mixer_audit_seals",
+		Up:      migrateV4,
+	},
+	{
+		Version: 5,
+		Name:    "record_sink_checkpoints",
+		Up:      migrateV5,
+	},
+}
+
+// migrateV4 adds the local copy of sealed audit batches. The canonical chain is
+// in JetStream. This table is the local sink when record.sink uses local storage.
+func migrateV4(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS audit_seals (
+		seal_index BIGINT PRIMARY KEY,
+		first_seq BIGINT NOT NULL,
+		last_seq BIGINT NOT NULL,
+		seal_hash VARCHAR NOT NULL,
+		sealed_at TIMESTAMP NOT NULL,
+		payload BLOB NOT NULL
+	)`)
+	if err != nil {
+		return fmt.Errorf("create audit_seals: %w", err)
+	}
+	return nil
+}
+
+// migrateV5 adds the per-Mixer checkpoint for copying audit seals to the
+// configured external sink. The seal stream remains canonical. This table
+// prevents a normal restart from uploading every old seal again.
+func migrateV5(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS record_sink_checkpoints (
+		sink_id VARCHAR PRIMARY KEY,
+		seal_index BIGINT NOT NULL,
+		last_seq BIGINT NOT NULL,
+		seal_hash VARCHAR NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	)`)
+	if err != nil {
+		return fmt.Errorf("create record_sink_checkpoints: %w", err)
+	}
+	return nil
 }
 
 // migrateV2 deletes the Mixer, Rack and Snake rows. The registry of those

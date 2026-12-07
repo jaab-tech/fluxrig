@@ -6,6 +6,9 @@ package config
 import (
 	"fmt"
 	"math"
+	"net"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/knadh/koanf/parsers/toml"
@@ -28,7 +31,253 @@ type MixerConfig struct {
 	Telemetry     TelemetryConfig     `koanf:"telemetry"`
 	Wasm          WasmConfig          `koanf:"wasm"`
 	Registry      RegistryConfig      `koanf:"registry"`
+	Record        RecordConfig        `koanf:"record"`
 }
+
+// RecordConfig makes the Mixer the owner of the audit trail: one stream that
+// producers write raw records to, and one stream of sealed batches that only
+// the lease holder appends. The seal format, the hash chain and the signature
+// are in pkg/record.
+type RecordConfig struct {
+	// Enabled turns the trail on. Off by default: a deployment that does not
+	// audit pays for no stream.
+	Enabled bool `koanf:"enabled" example:"false"`
+	// Stream is the raw stream. Producers write to its subjects directly.
+	Stream string `koanf:"stream" example:"flux-record"`
+	// Subjects are the subjects of the raw stream.
+	Subjects []string `koanf:"subjects" example:"flux.record.>"`
+	// MaxAge is the retention of the raw records. The seal carries its
+	// entries, so this bounds only what is read before sealing; the chain
+	// keeps the trail. Set it well above the seal interval.
+	MaxAge string `koanf:"max_age" example:"2160h"`
+	// MaxBytes bounds the raw stream on disk.
+	MaxBytes int64 `koanf:"max_bytes" example:"1073741824"`
+	// SealStream is the stream of sealed batches.
+	SealStream string `koanf:"seal_stream" example:"flux-record-seals"`
+	// SealSubject is the subject of a seal inside its stream. It must sit
+	// outside record.subjects: NATS refuses two streams whose subjects overlap.
+	SealSubject string `koanf:"seal_subject" example:"flux.record-seal"`
+	// SealInterval is how often the holder appends a seal.
+	SealInterval string `koanf:"seal_interval" example:"60s"`
+	// SealMaxBytes bounds one seal, so a seal never exceeds the largest
+	// payload the bus takes.
+	SealMaxBytes int `koanf:"seal_max_bytes" example:"1048576"`
+	// SealMaxEntries bounds one seal by count.
+	SealMaxEntries int `koanf:"seal_max_entries" example:"1000"`
+	// QueryMaxEntries bounds the number of matching entries one API query or
+	// export keeps in memory after it verifies the chain.
+	QueryMaxEntries int `koanf:"query_max_entries" example:"10000"`
+	// QueryMaxBytes bounds the payload bytes one API query or export keeps in
+	// memory. This also limits the output if each record is near max_payload.
+	QueryMaxBytes int `koanf:"query_max_bytes" example:"67108864"`
+	// SigningKeyFile is the Ed25519 key the issuer signs seals with, mounted as
+	// a secret. It is not the cluster key: that one identifies the control
+	// plane, and a signature made with it would let a Rack sign a seal.
+	SigningKeyFile string `koanf:"signing_key_file" example:"/etc/fluxrig/record.key"`
+	// TrustedSignersFile is a newline-separated list of trusted Ed25519 public
+	// keys in hex. Keep old keys in this file after rotation so earlier seals
+	// remain verifiable. Every Mixer must use the same file.
+	TrustedSignersFile string `koanf:"trusted_signers_file" example:"/etc/fluxrig/record-trusted-signers.txt"`
+	// Sink copies each seal to observability.storage. Its backend may be local
+	// DuckDB, s3, nats or otlp. "none" keeps the chain only in the bus. A local
+	// copy is per Mixer. Use s3, nats or otlp for a copy outside the Mixer.
+	Sink string `koanf:"sink" example:"none"`
+	// SinkPrefix is the key prefix of a seal in the bucket.
+	SinkPrefix string `koanf:"sink_prefix" example:"records"`
+	// SinkHosts lists the hosts a remote sink may reach: the host of the S3
+	// endpoint, or of the OTLP collector. The list is per environment. A local,
+	// DuckDB or NATS sink runs inside the Mixer's perimeter and needs no entry.
+	SinkHosts []string `koanf:"sink_hosts" example:"s3.internal.example"`
+	// EmitControlPlane writes a record for each control-plane change the Mixer
+	// makes: scenario import and activation, Rack approval and removal, spec
+	// import.
+	EmitControlPlane bool `koanf:"emit_control_plane" example:"true"`
+}
+
+// Validate checks the section against what the sealer can run with.
+func (c *RecordConfig) Validate(storage StorageConfig, snake SnakeConfig, telemetry TelemetryConfig) error {
+	if !c.Enabled {
+		return nil
+	}
+	if !c.EmitControlPlane {
+		return fmt.Errorf("record.emit_control_plane must be true when record.enabled is true: every read of the trail is recorded through it, and a trail that cannot record its reads does not serve them")
+	}
+	if c.Stream == "" {
+		return fmt.Errorf("record.stream is required when record.enabled is true")
+	}
+	if c.SealStream == "" {
+		return fmt.Errorf("record.seal_stream is required when record.enabled is true")
+	}
+	if c.Stream == c.SealStream {
+		return fmt.Errorf("record.stream and record.seal_stream must differ: one stream cannot hold both the raw records and the seals")
+	}
+	otherNames := []string{snake.StreamName, "flux-events"}
+	if telemetry.StreamName != "" {
+		otherNames = append(otherNames, telemetry.StreamName)
+	}
+	if snake.DLQEnabled {
+		otherNames = append(otherNames, "flux-dlq")
+	}
+	for _, name := range otherNames {
+		if name != "" && (c.Stream == name || c.SealStream == name) {
+			return fmt.Errorf("record stream name %q conflicts with another Mixer stream", name)
+		}
+	}
+	if len(c.Subjects) == 0 {
+		return fmt.Errorf("record.subjects is required when record.enabled is true")
+	}
+	if c.SealSubject == "" {
+		return fmt.Errorf("record.seal_subject is required when record.enabled is true")
+	}
+	if strings.ContainsAny(c.SealSubject, "*>") {
+		return fmt.Errorf("record.seal_subject must be a concrete NATS subject, not a wildcard")
+	}
+	for _, subj := range c.Subjects {
+		if subjectFiltersOverlap(subj, c.SealSubject) {
+			return fmt.Errorf("record.seal_subject %q overlaps record.subjects %q: NATS refuses two streams whose subjects overlap", c.SealSubject, subj)
+		}
+	}
+	for _, subj := range recordOtherStreamSubjects(snake, telemetry) {
+		for _, raw := range c.Subjects {
+			if subjectFiltersOverlap(raw, subj) {
+				return fmt.Errorf("record.subjects %q overlaps another Mixer stream subject %q", raw, subj)
+			}
+		}
+		if subjectFiltersOverlap(c.SealSubject, subj) {
+			return fmt.Errorf("record.seal_subject %q overlaps another Mixer stream subject %q", c.SealSubject, subj)
+		}
+	}
+	if c.SigningKeyFile == "" {
+		return fmt.Errorf("record.signing_key_file is required: every Mixer may become the lease holder and seal")
+	}
+	if c.TrustedSignersFile == "" {
+		return fmt.Errorf("record.trusted_signers_file is required: verification must pin seals to issuers the operator trusts")
+	}
+	if c.MaxAge != "" {
+		if d, err := time.ParseDuration(c.MaxAge); err != nil || d <= 0 {
+			return fmt.Errorf("record.max_age must be a positive duration, got %q", c.MaxAge)
+		}
+	}
+	maxAge, _ := time.ParseDuration(c.MaxAge)
+	sealInterval, err := time.ParseDuration(c.SealInterval)
+	if err != nil || sealInterval <= 0 {
+		return fmt.Errorf("record.seal_interval must be a positive duration, got %q", c.SealInterval)
+	}
+	if maxAge <= 0 || maxAge <= sealInterval {
+		return fmt.Errorf("record.max_age must be longer than record.seal_interval so raw records do not expire before sealing")
+	}
+	if c.MaxBytes <= 0 {
+		return fmt.Errorf("record.max_bytes must be positive")
+	}
+	if c.SealMaxBytes <= 0 || c.SealMaxEntries <= 0 {
+		return fmt.Errorf("record.seal_max_bytes and record.seal_max_entries must be positive")
+	}
+	if c.QueryMaxEntries <= 0 || c.QueryMaxBytes <= 0 {
+		return fmt.Errorf("record.query_max_entries and record.query_max_bytes must be positive")
+	}
+	switch c.Sink {
+	case "", "none":
+	case "storage":
+		if storage.Type != StorageLocal && storage.Type != StorageS3 && storage.Type != StorageNATS && storage.Type != StorageOTLP {
+			return fmt.Errorf("record.sink \"storage\" needs a known observability.storage.type, got %q", storage.Type)
+		}
+		if err := c.validateSinkHost(storage); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("record.sink must be none or storage, got %q", c.Sink)
+	}
+	return nil
+}
+
+// validateSinkHost refuses a remote sink whose host is not in record.sink_hosts.
+// The sink copies the trail outside the Mixer, so it may only reach a host the
+// operator put inside the trust perimeter (CCC.Logging.CN08).
+func (c RecordConfig) validateSinkHost(storage StorageConfig) error {
+	var endpoint, name string
+	switch storage.Type {
+	case StorageS3:
+		endpoint, name = storage.S3.Endpoint, "observability.storage.s3.endpoint"
+	case StorageOTLP:
+		u, err := url.Parse(storage.OTLP.Endpoint)
+		if err != nil || u.Hostname() == "" {
+			return fmt.Errorf("observability.storage.otlp.endpoint must be a URL with a host, got %q", storage.OTLP.Endpoint)
+		}
+		endpoint, name = u.Hostname(), "observability.storage.otlp.endpoint"
+	default:
+		return nil
+	}
+	host := endpoint
+	if h, _, err := net.SplitHostPort(endpoint); err == nil {
+		host = h
+	}
+	host = strings.ToLower(host)
+	for _, allowed := range c.SinkHosts {
+		if strings.EqualFold(strings.TrimSpace(allowed), host) {
+			return nil
+		}
+	}
+	return fmt.Errorf("record.sink_hosts must list the host of %s (%q): a remote sink may only reach the trust perimeter", name, host)
+}
+
+// subjectCoveredBy reports whether s falls under a stream subject filter. Only
+// the wildcard forms NATS accepts are handled: ">" alone, and "prefix.>".
+func subjectFiltersOverlap(a, b string) bool {
+	at, bt := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; ; i++ {
+		if i == len(at) || i == len(bt) {
+			return i == len(at) && i == len(bt)
+		}
+		if at[i] == ">" {
+			return i < len(bt) // > matches at least one remaining token
+		}
+		if bt[i] == ">" {
+			return i < len(at)
+		}
+		if at[i] != "*" && bt[i] != "*" && at[i] != bt[i] {
+			return false
+		}
+	}
+}
+
+func recordOtherStreamSubjects(snake SnakeConfig, telemetry TelemetryConfig) []string {
+	var out []string
+	if len(snake.StreamSubjects) == 0 {
+		out = append(out, "flux.msg.>", "flux.agent.>", "flux.rack.>", "flux.ctrl.>")
+		if snake.Domain != "" && snake.Domain != "flux" {
+			for _, suffix := range []string{"msg", "agent", "rack", "ctrl"} {
+				out = append(out, snake.Domain+"."+suffix+".>")
+			}
+		}
+	} else {
+		out = append(out, snake.StreamSubjects...)
+	}
+	out = append(out, "flux.evt.>")
+	if telemetry.BaseSubject != "" {
+		out = append(out, strings.TrimSuffix(telemetry.BaseSubject, ".")+".>")
+	}
+	if snake.DLQEnabled {
+		prefix := snake.DLQSubject
+		if prefix == "" {
+			prefix = "flux.dlq"
+		}
+		out = append(out, strings.TrimSuffix(prefix, ".")+".>")
+	}
+	return out
+}
+
+// Record defaults. The retention is policy, not a number the CCC catalog sets:
+// the catalog asks for a default minimum and leaves the value to the provider.
+const (
+	DefaultRecordStream         = "flux-record"
+	DefaultRecordSealStream     = "flux-record-seals"
+	DefaultRecordSealSubject    = "flux.record-seal"
+	DefaultRecordMaxAge         = "2160h" // 90 days
+	DefaultRecordMaxBytes       = 1 << 30
+	DefaultRecordSealInterval   = "60s"
+	DefaultRecordSealMaxBytes   = 1 << 20
+	DefaultRecordSealMaxEntries = 1000
+)
 
 // RegistryConfig sets where the Mixer keeps its registry: Rack records, the
 // name index, scenario files and the active-scenario pointer, in one
@@ -361,6 +610,24 @@ func LoadMixer(path string) (*MixerConfig, error) {
 	_ = k.Set("enrollment.auto_adopt", false)
 	_ = k.Set("enrollment.bootstrap_secret", "fluxrig")
 
+	_ = k.Set("record.enabled", false)
+	_ = k.Set("record.stream", DefaultRecordStream)
+	_ = k.Set("record.subjects", []string{"flux.record.>"})
+	_ = k.Set("record.max_age", DefaultRecordMaxAge)
+	_ = k.Set("record.max_bytes", int64(DefaultRecordMaxBytes))
+	_ = k.Set("record.seal_stream", DefaultRecordSealStream)
+	_ = k.Set("record.seal_subject", DefaultRecordSealSubject)
+	_ = k.Set("record.seal_interval", DefaultRecordSealInterval)
+	_ = k.Set("record.seal_max_bytes", DefaultRecordSealMaxBytes)
+	_ = k.Set("record.seal_max_entries", DefaultRecordSealMaxEntries)
+	_ = k.Set("record.query_max_entries", 10000)
+	_ = k.Set("record.query_max_bytes", 64*1024*1024)
+	_ = k.Set("record.signing_key_file", "")
+	_ = k.Set("record.trusted_signers_file", "")
+	_ = k.Set("record.sink", "none")
+	_ = k.Set("record.sink_prefix", "records")
+	_ = k.Set("record.emit_control_plane", true)
+
 	_ = k.Set("registry.bucket", DefaultRegistryBucket)
 	_ = k.Set("registry.liveness_bucket", DefaultRegistryLivenessBucket)
 	_ = k.Set("registry.replicas", DefaultRegistryReplicas)
@@ -424,6 +691,9 @@ func LoadMixer(path string) (*MixerConfig, error) {
 		return nil, err
 	}
 	if err := cfg.Observability.Storage.validate(cfg.Registry.LeaseEnabled); err != nil {
+		return nil, err
+	}
+	if err := cfg.Record.Validate(cfg.Observability.Storage, cfg.Snake, cfg.Telemetry); err != nil {
 		return nil, err
 	}
 	if cfg.Snake.External && !cfg.Registry.LeaseEnabled {

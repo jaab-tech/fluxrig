@@ -248,8 +248,9 @@ func SetWireResolver(r WireResolver) { wireResolver = r }
 func WireDocument(data []byte, baseDir string) ([]byte, error) {
 	var doc struct {
 		Spec struct {
-			Name string    `yaml:"name"`
-			Wire wireBlock `yaml:"wire"`
+			Name   string                    `yaml:"name"`
+			Wire   wireBlock                 `yaml:"wire"`
+			Fields map[string]map[string]any `yaml:"fields"`
 		} `yaml:"spec"`
 	}
 	if err := yaml.Unmarshal(data, &doc); err != nil {
@@ -264,18 +265,40 @@ func WireDocument(data []byte, baseDir string) ([]byte, error) {
 		return nil, err
 	}
 
-	for id, delta := range doc.Spec.Wire.Fields {
-		// Merge before translating, not after. An override carries only what
-		// differs, so a composite's delta names its parts and relies on the base
-		// for length, prefix and the encoding its parts inherit. Translating the
-		// delta alone would lose all three and produce a field Moov rejects for
-		// reasons that point at the wrong place.
-		merged := make(map[string]any, len(fields[id])+len(delta))
-		for k, v := range fields[id] {
-			merged[k] = v
-		}
-		for k, v := range delta {
-			merged[k] = v
+	// A field's own wire attributes, declared under spec.fields, override both the
+	// source and spec.wire.fields for that field. The wire section may be absent
+	// altogether when the fields carry their attributes.
+	inline, err := fieldWireAttributes(doc.Spec.Fields)
+	if err != nil {
+		return nil, err
+	}
+	delta, err := canonicalFieldKeys(doc.Spec.Wire.Fields)
+	if err != nil {
+		return nil, fmt.Errorf("spec.wire.fields: %w", err)
+	}
+
+	// Layers, lowest first: the source base, then spec.wire.fields, then the
+	// field's own attributes. The field entry wins over the included file. Each
+	// override is merged before translating, not after: an override carries only
+	// what differs, so a composite's delta names its parts and relies on the base
+	// for length, prefix and the encoding its parts inherit. Translating the delta
+	// alone would lose all three and produce a field Moov rejects.
+	ids := make(map[string]bool)
+	for id := range fields {
+		ids[id] = true
+	}
+	for id := range delta {
+		ids[id] = true
+	}
+	for id := range inline {
+		ids[id] = true
+	}
+	for id := range ids {
+		merged := make(map[string]any, len(fields[id])+len(delta[id])+len(inline[id]))
+		for _, layer := range []map[string]any{fields[id], delta[id], inline[id]} {
+			for k, v := range layer {
+				merged[k] = v
+			}
 		}
 		fields[id] = merged
 	}
@@ -298,6 +321,79 @@ func WireDocument(data []byte, baseDir string) ([]byte, error) {
 		name = baseName
 	}
 	return yaml.Marshal(map[string]any{"name": name, "fields": out})
+}
+
+// wireFieldKeys are the attributes a field entry may declare on the wire: the
+// keys `wire.fields` takes too. They sit next to the field's name and meaning, so
+// one field has one definition.
+var wireFieldKeys = []string{"type", "length", "enc", "prefix", "padding"}
+
+// fieldWireAttributes returns the wire attributes each field declares in its own
+// `wire:` subsection, keyed by canonical field number. A field with none has no
+// entry. Any other key under `wire:` is refused, so a misspelt attribute cannot
+// be silently dropped.
+func fieldWireAttributes(entries map[string]map[string]any) (map[string]map[string]any, error) {
+	out := make(map[string]map[string]any)
+	for id, entry := range entries {
+		canon, err := canonicalFieldID(id)
+		if err != nil {
+			return nil, fmt.Errorf("spec.fields: %w", err)
+		}
+		raw, declared := entry["wire"]
+		if !declared {
+			continue
+		}
+		sub, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("field %s: wire must be a subsection of wire attributes", canon)
+		}
+		attrs := make(map[string]any, len(sub))
+		for k, v := range sub {
+			if !isWireFieldKey(k) && k != "subfields" {
+				return nil, fmt.Errorf("field %s: wire attribute %q is not one of %s, subfields", canon, k, strings.Join(wireFieldKeys, ", "))
+			}
+			attrs[k] = v
+		}
+		if len(attrs) > 0 {
+			out[canon] = attrs
+		}
+	}
+	return out, nil
+}
+
+// A composite's wire subsection carries subfields: its parts' positional ranges
+// (from, to) and each part's encoding. The names and value sets of the parts are
+// in the semantic subfields of the same field.
+func isWireFieldKey(k string) bool {
+	for _, w := range wireFieldKeys {
+		if k == w {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalFieldKeys re-keys a field map by canonical field number, so "2" and
+// "02" name the same field.
+func canonicalFieldKeys(in map[string]map[string]any) (map[string]map[string]any, error) {
+	out := make(map[string]map[string]any, len(in))
+	for id, v := range in {
+		canon, err := canonicalFieldID(id)
+		if err != nil {
+			return nil, err
+		}
+		out[canon] = v
+	}
+	return out, nil
+}
+
+// canonicalFieldID returns a field number's canonical form.
+func canonicalFieldID(id string) (string, error) {
+	n, err := strconv.Atoi(id)
+	if err != nil {
+		return "", fmt.Errorf("field key %q is not a number", id)
+	}
+	return strconv.Itoa(n), nil
 }
 
 // wireBlock is the spec's `wire` section: where the wire layer comes from, and
@@ -430,7 +526,7 @@ func readSpecRelative(source, baseDir string) ([]byte, error) {
 }
 
 // load compiles a v2 document: the wire half through Moov, the semantic half
-// into FieldMeta. Nothing here reimplements a packager.
+// into FieldMeta. Nothing here reimplements the wire codec.
 func load(data []byte, baseDir, specHash string) (*iso8583.MessageSpec, *FieldMeta, error) {
 	wire, err := WireDocument(data, baseDir)
 	if err != nil {
@@ -563,12 +659,12 @@ func isSensitive(class string) bool {
 	}
 }
 
-// wireOnlyKeys belong to the wire layer — a named base, a wire document, or the
-// spec's own `wire.fields` — and never to a semantic field entry. The rule holds
-// for every spec now that `wire.fields` can carry a whole wire layer: a spec with
-// no upstream base has somewhere to put these, so there is no shape left that has
-// to fuse the two.
-var wireOnlyKeys = []string{"type", "length", "enc", "prefix", "padding", "tag", "description"}
+// semanticLayerRefusedKeys are the keys that are not a field's attributes in any
+// layer. `tag` belongs to a composite's parts. `description` is Moov's label, and
+// the semantic `name` already supplies it. A field's wire attributes (type,
+// length, enc, prefix, padding) are allowed under spec.fields: they are declared
+// once, there, or in wire.fields, never in both.
+var semanticLayerRefusedKeys = []string{"tag", "description"}
 
 // wireKeyHint says what to write instead, for the keys where "it belongs in the
 // wire layer" is true and unhelpful. `description` is the whole reason this
@@ -601,13 +697,18 @@ func rejectWireKeysInSemanticLayer(data []byte) error {
 	sort.Ints(ids)
 
 	for _, id := range ids {
-		for _, k := range wireOnlyKeys {
+		for _, k := range wireFieldKeys {
+			if _, found := byID[id][k]; found {
+				return fmt.Errorf("field %d declares %q directly under the field; wire attributes go under the field's wire: subsection", id, k)
+			}
+		}
+		for _, k := range semanticLayerRefusedKeys {
 			if _, found := byID[id][k]; found {
 				if hint, ok := wireKeyHint[k]; ok {
 					return fmt.Errorf("field %d declares %q under spec.fields: %s", id, k, hint)
 				}
 				return fmt.Errorf(
-					"field %d declares the wire key %q under spec.fields; wire attributes belong in spec.wire.fields",
+					"field %d declares %q under spec.fields, which takes no such key; a composite's parts are declared under subfields",
 					id, k)
 			}
 		}

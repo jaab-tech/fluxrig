@@ -87,6 +87,11 @@ jobs:
       # `openapi`, which needs swag. See the note in ci.yml.
       - name: Install swag
         run: go install github.com/swaggo/swag/cmd/swag@v1.16.6
+      # `make regression` runs `make lint`, which calls golangci-lint from the PATH
+      # or from GOPATH/bin. The self-hosted runner has no guarantee of either, so
+      # the version the CI lint job pins is installed here too.
+      - name: Install golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
       # `make regression` refuses to start without zig and tshark, and names
       # them as missing prerequisites. Zig builds the Wasm payload. tshark
       # extracts the TCP payloads of the PCAP samples that group_a replays.

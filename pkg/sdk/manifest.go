@@ -61,7 +61,13 @@ const (
 type GearStatus string
 
 const (
-	StatusStable  GearStatus = "stable"
+	// StatusStable: available, and its contract (ports, configuration,
+	// emitted data) is kept compatible within a major version.
+	StatusStable GearStatus = "stable"
+	// StatusExperimental: available and tested, but its contract may still
+	// change between minor versions, with the change named in the changelog.
+	StatusExperimental GearStatus = "experimental"
+	// StatusRoadmap: described, not available.
 	StatusRoadmap GearStatus = "roadmap"
 )
 

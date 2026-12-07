@@ -103,7 +103,7 @@ gear-docs: build-bin ## Refresh AUTOGEN manifest sections in the gear reference 
 		echo "Skipping gear docs (GEAR_DOCS_DIR not set — configure .env.local)"; \
 	else \
 		echo "Refreshing gear manifest docs in $(GEAR_DOCS_DIR)..."; \
-		./bin/fluxrig gears doc --write "$(GEAR_DOCS_DIR)" --skip-types sim_source,sim_responder; \
+		./bin/fluxrig gears doc --write "$(GEAR_DOCS_DIR)" --skip-types sim_source,sim_responder,sim_load; \
 	fi
 
 catalog: ## Generate log message catalog

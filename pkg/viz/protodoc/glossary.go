@@ -83,6 +83,8 @@ var glossary = map[string]Term{
 		Long: "Characters as ASCII, one byte each. The most common encoding in a modern interface."},
 	"BCD": {Group: "Encodings", Short: "Two digits packed into each byte.",
 		Long: "Binary-coded decimal: two digits share a byte, so a six-digit value occupies three. Halves the bytes on the wire and doubles the ways to get the length wrong."},
+	"BCDTrack": {Group: "Encodings", Short: "BCD for track data: the separator is a nibble.",
+		Long: "BCD with the magnetic stripe field separator: nibble 0xD is written as '=' in text. Lets a BCD-packed Track 2 field decode as it is on the wire."},
 	"EBCDIC": {Group: "Encodings", Short: "IBM mainframe character encoding.",
 		Long: "The character encoding of IBM mainframes, still in use wherever the host at one end of the link is one."},
 	"BerTLVTag": {Group: "Encodings", Short: "A BER-TLV tag, one or two bytes.",

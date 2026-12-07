@@ -368,9 +368,15 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 			continue
 		}
 		val = fixedWidth(isoMsg.GetField(i), val)
+		// A positional composite is presented by its digits, not its packed bytes.
+		if comp, ok := isoMsg.GetField(i).(*field.Composite); ok && isPositionalComposite(comp) {
+			if digits, err := positionalDigits(comp); err == nil {
+				val = digits
+			}
+		}
 
 		raw, rawErr := isoMsg.GetBytes(i)
-		stored := storable(val, raw, rawErr)
+		stored := storable(val, raw, rawErr, isBinaryField(isoMsg.GetField(i)))
 
 		alias, ok := g.meta.Aliases[i]
 		if ok {
@@ -418,7 +424,7 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 					if subRawErr != nil {
 						return
 					}
-					subStored := storable(subVal, subRaw, subRawErr)
+					subStored := storable(subVal, subRaw, subRawErr, isBinaryField(subField))
 
 					// 1. Raw Subfield ID
 					_ = msg.Set(fmt.Sprintf("iso8583.field.%d.%s", i, subKey), subStored)
@@ -462,11 +468,26 @@ func fixedWidth(f field.Field, val string) string {
 //
 // Every place a decoded value enters Data must go through here. A single path
 // that skips it, an alias for instance, is enough to lose the message.
-func storable(val string, raw []byte, rawErr error) any {
-	if rawErr == nil && !utf8.ValidString(val) {
+//
+// binary says the wire field is a binary type (Binary or Hex). Its text form is
+// hex, which is always valid UTF-8, so the validity check alone would keep the
+// hex text. The encoder then packs that text as bytes and the field comes back
+// with every byte doubled. A binary field is stored as its bytes.
+func storable(val string, raw []byte, rawErr error, binary bool) any {
+	if rawErr == nil && (binary || !utf8.ValidString(val)) {
 		return raw
 	}
 	return val
+}
+
+// isBinaryField reports whether a wire field carries raw bytes rather than text.
+func isBinaryField(f field.Field) bool {
+	switch f.(type) {
+	case *field.Binary, *field.Hex:
+		return true
+	default:
+		return false
+	}
 }
 
 // unknownTagsKey holds TLV tags present on the wire but absent from the spec.
@@ -564,7 +585,7 @@ func (g *Gear) encode(msg *fluxmsg.FluxMsg) (string, []int, error) {
 			continue
 		}
 		strVal := fmt.Sprintf("%v", val)
-		if err := isoMsg.Field(id, strVal); err != nil {
+		if err := setField(isoMsg, g.moovSpec, id, strVal); err != nil {
 			return mti, presentFields, fmt.Errorf("failed to set field %d (%s): %w", id, alias, err)
 		}
 		presentFields = append(presentFields, id)
@@ -592,7 +613,7 @@ func (g *Gear) encode(msg *fluxmsg.FluxMsg) (string, []int, error) {
 			continue
 		}
 		strVal := fmt.Sprintf("%v", val)
-		if err := isoMsg.Field(i, strVal); err != nil {
+		if err := setField(isoMsg, g.moovSpec, i, strVal); err != nil {
 			return mti, presentFields, fmt.Errorf("failed to set raw field %d: %w", i, err)
 		}
 		presentFields = append(presentFields, i)
