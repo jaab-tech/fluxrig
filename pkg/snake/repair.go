@@ -46,10 +46,13 @@ func (s StreamState) String() string {
 
 // ExpectedStream is what the Mixer would provision for one stream.
 type ExpectedStream struct {
-	Name     string
-	Subjects []string
-	MaxAge   time.Duration
-	MaxBytes int64
+	Name        string
+	Subjects    []string
+	MaxAge      time.Duration
+	MaxBytes    int64
+	DenyDelete  bool
+	DenyPurge   bool
+	CheckLimits bool
 }
 
 // StreamDiagnosis is the per-stream verdict.
@@ -108,9 +111,12 @@ func Diagnose(ctx context.Context, js jetstream.JetStream, expected []ExpectedSt
 		}
 
 		// Config drift is the safe fix: updating the config loses nothing.
-		if !sameSubjects(info.Config.Subjects, want.Subjects) {
+		limitsDrift := want.CheckLimits && (info.Config.MaxAge != want.MaxAge || info.Config.MaxBytes != want.MaxBytes)
+		if !sameSubjects(info.Config.Subjects, want.Subjects) || limitsDrift ||
+			info.Config.DenyDelete != want.DenyDelete || info.Config.DenyPurge != want.DenyPurge {
 			d.State = StreamDrift
-			d.Detail = fmt.Sprintf("stream %q subjects differ: have %v, want %v", want.Name, info.Config.Subjects, want.Subjects)
+			d.Detail = fmt.Sprintf("stream %q config differs: subjects have %v, want %v; max_age have %s, want %s; max_bytes have %d, want %d; deny_delete have %t want %t; deny_purge have %t want %t",
+				want.Name, info.Config.Subjects, want.Subjects, info.Config.MaxAge, want.MaxAge, info.Config.MaxBytes, want.MaxBytes, info.Config.DenyDelete, want.DenyDelete, info.Config.DenyPurge, want.DenyPurge)
 			d.DriftFrom = info.Config.Subjects
 			report.Streams = append(report.Streams, d)
 			continue
@@ -225,6 +231,12 @@ func Repair(ctx context.Context, js jetstream.JetStream, report Report, expected
 			}
 			cfg := info.Config
 			cfg.Subjects = w.Subjects
+			if w.CheckLimits {
+				cfg.MaxAge = w.MaxAge
+				cfg.MaxBytes = w.MaxBytes
+			}
+			cfg.DenyDelete = w.DenyDelete
+			cfg.DenyPurge = w.DenyPurge
 			if _, err := js.UpdateStream(ctx, cfg); err != nil {
 				return result, fmt.Errorf("repair drift on %q: %w", d.Name, err)
 			}
@@ -259,8 +271,10 @@ func createManagedStream(ctx context.Context, js jetstream.JetStream, w Expected
 		// One copy, not the configured count: repair refuses to run against a
 		// clustered store (see mixer.Repair), so it only ever recreates a
 		// stream on a server that is alone.
-		Replicas: 1,
-		MaxAge:   w.MaxAge,
-		MaxBytes: w.MaxBytes,
+		Replicas:   1,
+		MaxAge:     w.MaxAge,
+		MaxBytes:   w.MaxBytes,
+		DenyDelete: w.DenyDelete,
+		DenyPurge:  w.DenyPurge,
 	})
 }

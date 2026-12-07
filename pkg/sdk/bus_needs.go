@@ -15,6 +15,11 @@ type BusNeed struct {
 	// Bucket is the key-value bucket of BusReadBucket, BusWriteBucket and
 	// BusOwnBucket.
 	Bucket string
+	// Targets are the gears a run controller starts and stops (BusRunControl).
+	Targets []string
+	// Subject is the prefix a run controller publishes the evidence of its
+	// runs under, followed by its Rack (BusRunControl). Empty publishes none.
+	Subject string
 }
 
 // BusNeedKind is what a gear does with the subject of a BusNeed.
@@ -30,4 +35,9 @@ const (
 	BusWriteBucket BusNeedKind = "write_bucket"
 	// BusOwnBucket creates the bucket and watches it, besides BusWriteBucket.
 	BusOwnBucket BusNeedKind = "own_bucket"
+	// BusRunControl is a run controller: it sends commands to its Targets,
+	// receives their run reports, and publishes its evidence under
+	// Subject.<rack>. The Racks its Targets run on may each publish their
+	// reports to it, under their own name only.
+	BusRunControl BusNeedKind = "run_control"
 )

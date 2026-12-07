@@ -69,3 +69,50 @@ bento_enabled   = false
 [ingest]
 flush_interval = "5s"
 buffer_size    = 1024
+
+# ── Audit trail ───────────────────────────────────────────────────────────────
+# The Mixer owns the trail: producers write raw records to one stream, and the
+# lease holder appends signed, hash-chained seals to a second one. A reader
+# verifies the chain with the public half of the signing key alone.
+#
+# Generate the issuer key once and mount it as a secret on every Mixer:
+#   fluxrig record keygen --out /etc/fluxrig/record.key
+# The command also writes record.key.pub. Add its single hex line to the
+# trusted-signer file before you start the Mixer. Any Mixer may hold the lease
+# and seal, so all Mixers need the private key and the same trust file. Do not
+# reuse the cluster key: it identifies the control plane, and a Rack must never
+# sign the trail.
+#
+# To rotate the issuer, generate a new pair. Append its public key to the trust
+# file on every Mixer. Restart Mixers one at a time while they still use the
+# old private key. This loads the new trust file everywhere. Then change
+# signing_key_file on every Mixer and restart one at a time. Keep old public
+# keys while any seal signed by them remains. Never re-sign old seals.
+[record]
+enabled          = false              # off by default: no stream, no cost
+stream           = "flux-record"      # raw records, written by producers
+subjects         = ["flux.record.>"]
+max_age          = "2160h"            # 90 days; the seal carries its entries
+max_bytes        = 1073741824         # 1 GiB of raw records on disk
+seal_stream      = "flux-record-seals"
+seal_subject     = "flux.record-seal" # must sit outside record.subjects
+seal_interval    = "60s"              # how often the holder appends a seal
+seal_max_bytes   = 1048576            # bounds one seal
+seal_max_entries = 1000
+query_max_entries = 10000             # bounds in-memory query results
+query_max_bytes   = 67108864          # 64 MiB of payloads per query or export
+signing_key_file = "/etc/fluxrig/record.key"
+trusted_signers_file = "/etc/fluxrig/record-trusted-signers.txt"
+sink             = "none"             # none, or storage from observability.storage
+sink_prefix      = "records"
+# Hosts a remote sink may reach: the S3 endpoint host or the OTLP collector host.
+# Set per environment. A remote sink whose host is not listed does not start.
+sink_hosts       = []
+emit_control_plane = true             # records for scenario, Rack and spec changes
+
+# Audit counters use the existing telemetry provider. They export only when
+# telemetry.disabled is false. OTLP is at-least-once, so a collector may receive
+# a seal twice if it takes the seal but its response is lost.
+# A local sink writes to each Mixer's DuckDB. Use s3, nats or otlp to copy seals
+# outside the Mixer. The external sink retries from a local checkpoint. A new
+# lease holder may replay a seal that the previous holder already sent.

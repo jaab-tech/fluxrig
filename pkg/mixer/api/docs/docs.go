@@ -307,6 +307,236 @@ const docTemplate = `{
                 }
             }
         },
+        "/records": {
+            "get": {
+                "description": "Returns the sealed records that match a time range and attribute filters. The chain is verified before answering, so a trail that was altered answers 409 instead of entries.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "records"
+                ],
+                "summary": "Search the audit trail",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 start, inclusive",
+                        "name": "from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 end, inclusive",
+                        "name": "to",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Subject prefix",
+                        "name": "subject",
+                        "in": "query"
+                    },
+                    {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "csv",
+                        "description": "key=value, repeatable",
+                        "name": "attr",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Maximum entries",
+                        "name": "limit",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.RecordsResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "the chain does not verify",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "the audit trail is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Appends one JSON object to the raw stream under the given subject. The sealer seals it on its next tick.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "records"
+                ],
+                "summary": "Write one record to the audit trail",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "stream subject, under record.subjects, e.g. flux.record.test.run42",
+                        "name": "subject",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "description": "one JSON object",
+                        "name": "record",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/api.RecordWriteResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "the subject is not under record.subjects, or the body is not one JSON object",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "413": {
+                        "description": "the body is larger than record.seal_max_bytes",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "the audit trail is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the write was not recorded or not published",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/records/export": {
+            "get": {
+                "description": "Streams the matching sealed records as JSON Lines. The chain is verified first, so an export of an altered trail answers 409.",
+                "produces": [
+                    "application/x-ndjson"
+                ],
+                "tags": [
+                    "records"
+                ],
+                "summary": "Export the audit trail",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 start, inclusive",
+                        "name": "from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 end, inclusive",
+                        "name": "to",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Subject prefix",
+                        "name": "subject",
+                        "in": "query"
+                    },
+                    {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "csv",
+                        "description": "key=value, repeatable",
+                        "name": "attr",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "JSON Lines",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "409": {
+                        "description": "the chain does not verify",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "the audit trail is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/records/verify": {
+            "post": {
+                "description": "Replays the sealed chain: index order, hash links, entry digests and signatures. Answers 200 with what it covers, or 409 naming the seal that does not verify.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "records"
+                ],
+                "summary": "Verify the audit chain",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.RecordsVerifyResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "the chain does not verify",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "the audit trail is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
         "/scenario/active": {
             "get": {
                 "description": "Returns the currently active scenario as YAML.",
@@ -1098,6 +1328,100 @@ const docTemplate = `{
                 }
             }
         },
+        "api.RecordEntry": {
+            "type": "object",
+            "properties": {
+                "record": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "record_raw": {
+                    "type": "string"
+                },
+                "seq": {
+                    "type": "integer"
+                },
+                "subject": {
+                    "type": "string"
+                },
+                "time": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.RecordWriteResponse": {
+            "type": "object",
+            "properties": {
+                "bytes": {
+                    "type": "integer"
+                },
+                "subject": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.RecordsResponse": {
+            "type": "object",
+            "properties": {
+                "entries": {
+                    "description": "Entries are the matching records, oldest first.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.RecordEntry"
+                    }
+                },
+                "missing_ranges": {
+                    "description": "MissingRanges and MissingSequences report records retention removed\nbefore the sealer could read them. The response never hides these gaps.",
+                    "type": "integer"
+                },
+                "missing_sequences": {
+                    "type": "integer"
+                },
+                "seals": {
+                    "description": "Seals is how many seals the answer was built from, so a caller can tell\nan empty range from an empty chain.",
+                    "type": "integer"
+                },
+                "truncated": {
+                    "description": "Truncated reports that the request hit its limit and older matching\nentries were left out.",
+                    "type": "boolean"
+                }
+            }
+        },
+        "api.RecordsVerifyResponse": {
+            "type": "object",
+            "properties": {
+                "entries": {
+                    "type": "integer"
+                },
+                "first_seq": {
+                    "type": "integer"
+                },
+                "last_seq": {
+                    "type": "integer"
+                },
+                "missing_ranges": {
+                    "type": "integer"
+                },
+                "missing_sequences": {
+                    "type": "integer"
+                },
+                "seals": {
+                    "type": "integer"
+                },
+                "signers": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "sink_head_index": {
+                    "description": "SinkHeadIndex is the newest seal the sink holds, when the sink was read\nand matches the trail. Zero means no sink was read.",
+                    "type": "integer"
+                }
+            }
+        },
         "api.ScenarioImportResponse": {
             "type": "object",
             "properties": {
@@ -1145,7 +1469,7 @@ const docTemplate = `{
                 "doc": {
                     "description": "Doc is where this version's protocol reference is served.",
                     "type": "string",
-                    "example": "/api/v1/specs/iso8583-v87-ascii/v3.0.0/doc"
+                    "example": "/api/v1/specs/iso8583-v87-ascii/v3.1.0/doc"
                 },
                 "hash": {
                     "type": "string",
@@ -1177,7 +1501,7 @@ const docTemplate = `{
                 },
                 "tag": {
                     "type": "string",
-                    "example": "v3.0.0"
+                    "example": "v3.1.0"
                 },
                 "title": {
                     "description": "Title is the human name the document declares, which is not the reference\nit is filed under.",
@@ -1186,7 +1510,7 @@ const docTemplate = `{
                 },
                 "urn": {
                     "type": "string",
-                    "example": "iso8583-v87-ascii:v3.0.0"
+                    "example": "iso8583-v87-ascii:v3.1.0"
                 }
             }
         },
@@ -1465,6 +1789,9 @@ const docTemplate = `{
                 "observability": {
                     "$ref": "#/definitions/config.ObservabilityConfig"
                 },
+                "record": {
+                    "$ref": "#/definitions/config.RecordConfig"
+                },
                 "registry": {
                     "$ref": "#/definitions/config.RegistryConfig"
                 },
@@ -1669,6 +1996,111 @@ const docTemplate = `{
                     "description": "OutboxOrder is the drain order: \"subject\" (default) never forwards an\nemission ahead of an older one on the same subject, and \"none\" forwards\nwhatever the bus takes as it takes it.",
                     "type": "string",
                     "example": "subject"
+                }
+            }
+        },
+        "config.RecordConfig": {
+            "type": "object",
+            "properties": {
+                "emitControlPlane": {
+                    "description": "EmitControlPlane writes a record for each control-plane change the Mixer\nmakes: scenario import and activation, Rack approval and removal, spec\nimport.",
+                    "type": "boolean",
+                    "example": true
+                },
+                "enabled": {
+                    "description": "Enabled turns the trail on. Off by default: a deployment that does not\naudit pays for no stream.",
+                    "type": "boolean",
+                    "example": false
+                },
+                "maxAge": {
+                    "description": "MaxAge is the retention of the raw records. The seal carries its\nentries, so this bounds only what is read before sealing; the chain\nkeeps the trail. Set it well above the seal interval.",
+                    "type": "string",
+                    "example": "2160h"
+                },
+                "maxBytes": {
+                    "description": "MaxBytes bounds the raw stream on disk.",
+                    "type": "integer",
+                    "example": 1073741824
+                },
+                "queryMaxBytes": {
+                    "description": "QueryMaxBytes bounds the payload bytes one API query or export keeps in\nmemory. This also limits the output if each record is near max_payload.",
+                    "type": "integer",
+                    "example": 67108864
+                },
+                "queryMaxEntries": {
+                    "description": "QueryMaxEntries bounds the number of matching entries one API query or\nexport keeps in memory after it verifies the chain.",
+                    "type": "integer",
+                    "example": 10000
+                },
+                "sealInterval": {
+                    "description": "SealInterval is how often the holder appends a seal.",
+                    "type": "string",
+                    "example": "60s"
+                },
+                "sealMaxBytes": {
+                    "description": "SealMaxBytes bounds one seal, so a seal never exceeds the largest\npayload the bus takes.",
+                    "type": "integer",
+                    "example": 1048576
+                },
+                "sealMaxEntries": {
+                    "description": "SealMaxEntries bounds one seal by count.",
+                    "type": "integer",
+                    "example": 1000
+                },
+                "sealStream": {
+                    "description": "SealStream is the stream of sealed batches.",
+                    "type": "string",
+                    "example": "flux-record-seals"
+                },
+                "sealSubject": {
+                    "description": "SealSubject is the subject of a seal inside its stream. It must sit\noutside record.subjects: NATS refuses two streams whose subjects overlap.",
+                    "type": "string",
+                    "example": "flux.record-seal"
+                },
+                "signingKeyFile": {
+                    "description": "SigningKeyFile is the Ed25519 key the issuer signs seals with, mounted as\na secret. It is not the cluster key: that one identifies the control\nplane, and a signature made with it would let a Rack sign a seal.",
+                    "type": "string",
+                    "example": "/etc/fluxrig/record.key"
+                },
+                "sink": {
+                    "description": "Sink copies each seal to observability.storage. Its backend may be local\nDuckDB, s3, nats or otlp. \"none\" keeps the chain only in the bus. A local\ncopy is per Mixer. Use s3, nats or otlp for a copy outside the Mixer.",
+                    "type": "string",
+                    "example": "none"
+                },
+                "sinkHosts": {
+                    "description": "SinkHosts lists the hosts a remote sink may reach: the host of the S3\nendpoint, or of the OTLP collector. The list is per environment. A local,\nDuckDB or NATS sink runs inside the Mixer's perimeter and needs no entry.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "s3.internal.example"
+                    ]
+                },
+                "sinkPrefix": {
+                    "description": "SinkPrefix is the key prefix of a seal in the bucket.",
+                    "type": "string",
+                    "example": "records"
+                },
+                "stream": {
+                    "description": "Stream is the raw stream. Producers write to its subjects directly.",
+                    "type": "string",
+                    "example": "flux-record"
+                },
+                "subjects": {
+                    "description": "Subjects are the subjects of the raw stream.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "flux.record.\u003e"
+                    ]
+                },
+                "trustedSignersFile": {
+                    "description": "TrustedSignersFile is a newline-separated list of trusted Ed25519 public\nkeys in hex. Keep old keys in this file after rotation so earlier seals\nremain verifiable. Every Mixer must use the same file.",
+                    "type": "string",
+                    "example": "/etc/fluxrig/record-trusted-signers.txt"
                 }
             }
         },
@@ -2302,10 +2734,12 @@ const docTemplate = `{
             "type": "string",
             "enum": [
                 "stable",
+                "experimental",
                 "roadmap"
             ],
             "x-enum-varnames": [
                 "StatusStable",
+                "StatusExperimental",
                 "StatusRoadmap"
             ]
         },

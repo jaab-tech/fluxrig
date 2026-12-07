@@ -34,6 +34,7 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/mixer/api"
 	"github.com/jaab-tech/fluxrig/pkg/netutil"
 	"github.com/jaab-tech/fluxrig/pkg/pki"
+	"github.com/jaab-tech/fluxrig/pkg/record"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/registry/forward"
 	"github.com/jaab-tech/fluxrig/pkg/registry/kvstore"
@@ -53,6 +54,12 @@ type App struct {
 	bufHandler    *telemetry.BufferHandler
 	switchHandler *telemetry.SwitchableHandler
 	baseHandler   slog.Handler
+	recordMetrics *record.Metrics
+	recordTrusted []string
+	recordEmitter *record.Emitter
+	// recordRemote is the object store copy of the trail, when record.sink is
+	// an object store. Verification reads its newest seal through it.
+	recordRemote ingest.Remote
 	// ready is closed once Run has finished startup: store migrated, bus and
 	// controllers up, API server started.
 	ready     chan struct{}
@@ -62,11 +69,12 @@ type App struct {
 // NewApp creates a new Mixer application instance.
 func NewApp(cfg *config.MixerConfig, scenarioRef string, bufHandler *telemetry.BufferHandler) *App {
 	return &App{
-		cfg:         cfg,
-		scenarioRef: scenarioRef,
-		log:         slog.Default().With("component", "MIXER"),
-		bufHandler:  bufHandler,
-		ready:       make(chan struct{}),
+		cfg:           cfg,
+		scenarioRef:   scenarioRef,
+		log:           slog.Default().With("component", "MIXER"),
+		bufHandler:    bufHandler,
+		recordMetrics: &record.Metrics{},
+		ready:         make(chan struct{}),
 	}
 }
 
@@ -264,7 +272,9 @@ func (a *App) Run(ctx context.Context) error {
 	}
 
 	// 3b. Provision the streams beside the message stream.
-	a.provisionSideStreams(ctx, snakeSrv)
+	if err = a.provisionSideStreams(ctx, snakeSrv); err != nil {
+		return err
+	}
 
 	// 4. Discovery
 	jsURL := a.cfg.Snake.URL
@@ -586,12 +596,19 @@ func (a *App) Run(ctx context.Context) error {
 		InProcessServer:    inProcess,
 	}); errTelConn != nil {
 		a.log.Error("Failed to connect telemetry ingestion bus", "error", errTelConn)
+		if a.cfg.Record.Enabled {
+			return fmt.Errorf("record is enabled but its bus connection failed: %w", errTelConn)
+		}
 	} else {
 		defer telBusIngest.Close()
 		flushInterval, _ := time.ParseDuration(a.cfg.Telemetry.BatchInterval)
 		if flushInterval == 0 {
 			flushInterval = 5 * time.Second
 		}
+		if errRecord := a.setupRecordTrail(ctx, telBusIngest, store, lease, enrollCtrl); errRecord != nil {
+			return errRecord
+		}
+
 		stopTelemetry, errSink := a.startTelemetryStore(ctx, telBusIngest, store, mCache, lease, flushInterval)
 		if errSink != nil {
 			a.log.Error("Failed to start the telemetry store", "type", a.cfg.Observability.Storage.Type, "error", errSink)
@@ -634,6 +651,7 @@ func (a *App) Run(ctx context.Context) error {
 						a.log.Error("Failed to register the write lease metrics", "error", errLM)
 					}
 				}
+				a.registerRecordMetrics(mp.Meter("fluxrig/mixer"))
 			}
 		}
 
@@ -713,6 +731,7 @@ func (a *App) Run(ctx context.Context) error {
 
 	// 9. API Server
 	apiSrv := api.NewServer(regAny, r.Pub, clusterKey, scenarioCtrl, mCache, mixerState.MachineID, mixerEntityID, a.cfg, wasmCat, r.NC)
+	a.wireRecordAPI(telBusIngest, apiSrv)
 	if specImports != nil {
 		apiSrv.WithSpecStore(specImports)
 	}
@@ -862,7 +881,7 @@ func ackWait(cfg *config.SnakeConfig) time.Duration {
 // provisionSideStreams creates the streams beside the message stream. A failure
 // is logged and the Mixer goes on: each of these serves one feature, and the
 // message stream does not depend on them.
-func (a *App) provisionSideStreams(ctx context.Context, snakeSrv *snake.Server) {
+func (a *App) provisionSideStreams(ctx context.Context, snakeSrv *snake.Server) error {
 	// Telemetry.
 	if a.cfg.Observability.Enabled {
 		telSubjects := []string{
@@ -894,6 +913,19 @@ func (a *App) provisionSideStreams(ctx context.Context, snakeSrv *snake.Server) 
 	if errEvents := snakeSrv.ProvisionStreamWithLimits(ctx, events.StreamName, eventSubjects(&a.cfg.Snake), eventsMaxAge(&a.cfg.Snake), a.cfg.Snake.EventsMaxBytes); errEvents != nil {
 		a.log.Warn("Failed to provision the events stream", "error", errEvents)
 	}
+
+	// The audit trail: raw records, and the sealed chain beside them. Both
+	// must exist before a producer or the sealer can write.
+	if a.cfg.Record.Enabled {
+		rawAge, _ := time.ParseDuration(a.cfg.Record.MaxAge)
+		if errRaw := snakeSrv.ProvisionStreamWithLimits(ctx, a.cfg.Record.Stream, a.cfg.Record.Subjects, rawAge, a.cfg.Record.MaxBytes); errRaw != nil {
+			return fmt.Errorf("record: provision raw stream %q: %w", a.cfg.Record.Stream, errRaw)
+		}
+		if errSeal := snakeSrv.ProvisionAppendOnlyStream(ctx, a.cfg.Record.SealStream, []string{a.cfg.Record.SealSubject}, 0, 0, a.cfg.Snake.Replicas); errSeal != nil {
+			return fmt.Errorf("record: provision append-only seal stream %q: %w", a.cfg.Record.SealStream, errSeal)
+		}
+	}
+	return nil
 }
 
 // retentionPolicy resolves the retention sweep settings. RetentionDays wins
@@ -1057,37 +1089,47 @@ func (a *App) telemetryCommitterWhileForming(ctx context.Context, b *bus.NatsBus
 	}
 }
 
+// storageRemoteFor builds the object store of a storage section. It answers for
+// s3 and nats; local keeps files on this Mixer and otlp has no bucket, so both
+// are the caller's error to raise with its own wording.
+func storageRemoteFor(ctx context.Context, sc *config.StorageConfig, b *bus.NatsBus, replicas int, log *slog.Logger) (ingest.Remote, error) {
+	switch sc.Type {
+	case config.StorageS3:
+		warnWorldReadable(log, sc.S3.AccessKeyFile, sc.S3.SecretKeyFile)
+		// S3Remote requests SSE-S3 for each uploaded object. The service must
+		// support the standard header and enforce its encryption policy.
+		if sc.S3.Plaintext {
+			log.Warn("objects are uploaded to S3 over plaintext HTTP: development only", "setting", "observability.storage.s3.plaintext")
+		}
+		access, err := readSecretFile(sc.S3.AccessKeyFile)
+		if err != nil {
+			return nil, err
+		}
+		secret, err := readSecretFile(sc.S3.SecretKeyFile)
+		if err != nil {
+			return nil, err
+		}
+		return ingest.NewS3Remote(ctx, ingest.S3Options{
+			Endpoint: sc.S3.Endpoint, Bucket: sc.S3.Bucket, Prefix: sc.S3.Prefix, Region: sc.S3.Region,
+			AccessKey: access, SecretKey: secret, Plaintext: sc.S3.Plaintext, CAFile: sc.S3.CAFile,
+		})
+	case config.StorageNATS:
+		return ingest.NewNATSRemote(ctx, b.JetStream(), sc.NATS.Bucket, replicas)
+	default:
+		return nil, fmt.Errorf("storage type %q has no object store", sc.Type)
+	}
+}
+
 // telemetryCommitter builds the committer of the configured shared store and,
 // for s3 and nats, the Remote it writes and every Mixer reads.
 func (a *App) telemetryCommitter(ctx context.Context, b *bus.NatsBus, store *duckdb.Store, timeout time.Duration) (ingest.Committer, ingest.Remote, error) {
 	sc := a.cfg.Observability.Storage
 	var remote ingest.Remote
 	switch sc.Type {
-	case config.StorageS3:
-		warnWorldReadable(a.log, sc.S3.AccessKeyFile, sc.S3.SecretKeyFile)
-		// S3Remote requests SSE-S3 for each uploaded object. The service must
-		// support the standard header and enforce its encryption policy.
-		if sc.S3.Plaintext {
-			a.log.Warn("telemetry is uploaded to S3 over plaintext HTTP: development only", "setting", "observability.storage.s3.plaintext")
-		}
-		access, err := readSecretFile(sc.S3.AccessKeyFile)
-		if err != nil {
-			return nil, nil, err
-		}
-		secret, err := readSecretFile(sc.S3.SecretKeyFile)
-		if err != nil {
-			return nil, nil, err
-		}
-		remote, err = ingest.NewS3Remote(ctx, ingest.S3Options{
-			Endpoint: sc.S3.Endpoint, Bucket: sc.S3.Bucket, Prefix: sc.S3.Prefix, Region: sc.S3.Region,
-			AccessKey: access, SecretKey: secret, Plaintext: sc.S3.Plaintext, CAFile: sc.S3.CAFile,
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-	case config.StorageNATS:
+	case config.StorageS3, config.StorageNATS:
 		var err error
-		if remote, err = ingest.NewNATSRemote(ctx, b.JetStream(), sc.NATS.Bucket, a.cfg.Snake.Replicas); err != nil {
+		remote, err = storageRemoteFor(ctx, &sc, b, a.cfg.Snake.Replicas, a.log)
+		if err != nil {
 			return nil, nil, err
 		}
 	case config.StorageOTLP:

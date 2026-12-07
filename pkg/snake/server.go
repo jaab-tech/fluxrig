@@ -481,7 +481,7 @@ func (s *Server) retryProvision(ctx context.Context, name string, timeout time.D
 
 // ProvisionStream checks if a stream exists and creates it if not.
 func (s *Server) ProvisionStream(ctx context.Context, name string, subjects []string) error {
-	return s.provisionStream(ctx, name, subjects, s.streamMaxAge, s.streamMaxBytes)
+	return s.provisionStream(ctx, name, subjects, s.streamMaxAge, s.streamMaxBytes, s.replicas, false, false)
 }
 
 // ProvisionStreamWithAge is ProvisionStream with an explicit max age, for a
@@ -497,7 +497,7 @@ func (s *Server) ProvisionStreamWithAge(ctx context.Context, name string, subjec
 		}
 	}
 	return s.retryProvision(ctx, name, s.formTimeout, func() error {
-		return s.provisionStream(ctx, name, subjects, age, s.streamMaxBytes)
+		return s.provisionStream(ctx, name, subjects, age, s.streamMaxBytes, s.replicas, false, false)
 	})
 }
 
@@ -506,11 +506,24 @@ func (s *Server) ProvisionStreamWithAge(ctx context.Context, name string, subjec
 // lived, and it must not share the limits of the message stream.
 func (s *Server) ProvisionStreamWithLimits(ctx context.Context, name string, subjects []string, maxAge time.Duration, maxBytes int64) error {
 	return s.retryProvision(ctx, name, s.formTimeout, func() error {
-		return s.provisionStream(ctx, name, subjects, maxAge, maxBytes)
+		return s.provisionStream(ctx, name, subjects, maxAge, maxBytes, s.replicas, false, false)
 	})
 }
 
-func (s *Server) provisionStream(ctx context.Context, name string, subjects []string, maxAge time.Duration, maxBytes int64) error {
+// ProvisionAppendOnlyStream creates or updates a Mixer-owned audit stream.
+// DenyDelete and DenyPurge prevent ordinary JetStream API clients from
+// rewriting or removing a seal. The operator's underlying storage access still
+// remains a trust boundary, which the signature chain makes detectable.
+func (s *Server) ProvisionAppendOnlyStream(ctx context.Context, name string, subjects []string, maxAge time.Duration, maxBytes int64, replicas int) error {
+	if replicas <= 0 {
+		replicas = s.replicas
+	}
+	return s.retryProvision(ctx, name, s.formTimeout, func() error {
+		return s.provisionStream(ctx, name, subjects, maxAge, maxBytes, replicas, true, true)
+	})
+}
+
+func (s *Server) provisionStream(ctx context.Context, name string, subjects []string, maxAge time.Duration, maxBytes int64, replicas int, denyDelete, denyPurge bool) error {
 
 	// Connect to self with retry resilience
 	var nc *nats.Conn
@@ -564,6 +577,9 @@ func (s *Server) provisionStream(ctx context.Context, name string, subjects []st
 		// operator who lowers, or clears, a limit on an existing stream expects
 		// the next start to apply it, not to silently keep the old one forever.
 		cfg.MaxBytes = maxBytes
+		cfg.Replicas = replicas
+		cfg.DenyDelete = denyDelete
+		cfg.DenyPurge = denyPurge
 		if _, err = js.UpdateStream(ctx, cfg); err != nil {
 			return fmt.Errorf("snake: failed to update stream %s subjects: %w", name, err)
 		}
@@ -574,13 +590,15 @@ func (s *Server) provisionStream(ctx context.Context, name string, subjects []st
 	// Create
 	slog.Info("Provisioning JetStream stream", "name", name, "subjects", subjects)
 	_, err = js.CreateStream(ctx, jetstream.StreamConfig{
-		Name:      name,
-		Subjects:  subjects,
-		Storage:   jetstream.FileStorage,
-		Retention: jetstream.LimitsPolicy, // Keep until limits
-		Replicas:  s.replicas,
-		MaxAge:    maxAge,
-		MaxBytes:  maxBytes,
+		Name:       name,
+		Subjects:   subjects,
+		Storage:    jetstream.FileStorage,
+		Retention:  jetstream.LimitsPolicy, // Keep until limits
+		Replicas:   replicas,
+		MaxAge:     maxAge,
+		MaxBytes:   maxBytes,
+		DenyDelete: denyDelete,
+		DenyPurge:  denyPurge,
 	})
 
 	if err != nil {

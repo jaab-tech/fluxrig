@@ -5,6 +5,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +36,7 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/manager"
 	"github.com/jaab-tech/fluxrig/pkg/mixer/api/docs" // Swagger docs
 	"github.com/jaab-tech/fluxrig/pkg/pki"
+	"github.com/jaab-tech/fluxrig/pkg/record"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/registry/kvstore"
 	"github.com/jaab-tech/fluxrig/pkg/security"
@@ -70,7 +73,63 @@ type Server struct {
 	// lease is the write lease of a Mixer cluster, nil with the lease off.
 	lease        LeaseReader
 	leaseTimeout time.Duration
+	// records writes the Mixer's control-plane audit events. Nil when the
+	// audit trail is off, which is why every call site goes through emit.
+	records *record.Emitter
+	// trail reads the sealed chain for the record endpoints. Nil when the
+	// audit trail is off; those endpoints then answer 501.
+	trail *record.Store
+	// trailSigners pins verification to the public keys the operator trusts.
+	// It carries the old keys too, after rotation, so old seals still verify.
+	trailSigners []string
+	// sink reads the newest seal of the object copy, so verification can check
+	// the trail against it. Nil when no object sink is configured.
+	sink *record.SinkReader
+	// recordMetrics counts writes, queries, and verification failures.
+	recordMetrics *record.Metrics
 }
+
+// SetRecordSink gives verification the reader of the object sink. Called once
+// after SetRecordWiring, and only when record.sink is an object store.
+func (s *Server) SetRecordSink(reader *record.SinkReader) {
+	s.sink = reader
+}
+
+// SetRecordWiring attaches the audit trail to the API. Called once after the
+// server is built, so the constructor that many tests use keeps its shape.
+func (s *Server) SetRecordWiring(emit *record.Emitter, trail *record.Store, signers []string, metrics *record.Metrics) {
+	s.records = emit
+	s.trail = trail
+	s.trailSigners = append([]string(nil), signers...)
+	s.recordMetrics = metrics
+}
+
+// emit writes one control-plane audit event. A failure is logged, never
+// returned: an action must not fail because its audit copy could not be
+// written, and the Mixer still has the trail in the stream.
+func (s *Server) emit(ctx context.Context, ev record.Event) {
+	if s.records == nil {
+		return
+	}
+	if ev.Actor == "" {
+		ev.Actor = actorOf(ctx)
+	}
+	if err := s.records.Emit(ctx, ev); err != nil {
+		slog.Warn("record: the audit event was not written", "action", ev.Action, "error", err)
+	}
+}
+
+// actorOf names who asked. The API authenticates with one token, so the
+// caller can say who it is on behalf of with a header; without it the trail
+// records that the request came through the API.
+func actorOf(ctx context.Context) string {
+	if v, ok := ctx.Value(actorKey{}).(string); ok && v != "" {
+		return v
+	}
+	return "api"
+}
+
+type actorKey struct{}
 
 // LeaseReader is what /health needs from the write lease.
 type LeaseReader interface {
@@ -131,6 +190,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/racks/{id}", s.handleRackAction)
 	mux.HandleFunc("POST /api/v1/racks/{id}/{action}", s.handleRackAction)
 	mux.HandleFunc("GET /api/v1/telemetry/{type}", s.handleTelemetry)
+	mux.HandleFunc("GET /api/v1/records", s.handleRecords)
+	mux.HandleFunc("POST /api/v1/records", s.handleRecordsWrite)
+	mux.HandleFunc("GET /api/v1/records/export", s.handleRecordsExport)
+	mux.HandleFunc("POST /api/v1/records/verify", s.handleRecordsVerify)
 	mux.HandleFunc("GET /api/v1/entities/stats", s.handleEntityStats)
 	mux.HandleFunc("POST /api/v1/scenario/import", s.handleScenarioImport)
 	mux.HandleFunc("GET /api/v1/scenario/active", s.handleScenarioActive)
@@ -397,6 +460,22 @@ func (s *Server) handleRacks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 	idStr := r.PathValue("id")
 	action := r.PathValue("action")
+
+	// One audit record per successful action, whichever branch answers. The
+	// recorder keeps the emitted event tied to the response the caller got.
+	rec := &statusRecorder{ResponseWriter: w}
+	w = rec
+	defer func() {
+		if rec.status != 0 && (rec.status < 200 || rec.status > 299) {
+			return
+		}
+		name := action
+		if name == "" {
+			name = "remove"
+		}
+		s.emit(r.Context(), record.Event{Action: "rack." + name,
+			Object: idStr, Attrs: map[string]string{"rack_id": idStr}})
+	}()
 
 	id, err := uuid.Parse(idStr)
 	// If not a valid UUID, we'll try to use it as a Name in some actions (like DELETE)
@@ -809,6 +888,9 @@ func (s *Server) handleScenarioImport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("Import failed: %v", err), errorStatus(err, http.StatusBadRequest))
 		return
 	}
+	if !dryRun {
+		s.emit(r.Context(), record.Event{Action: "scenario.import", Object: name})
+	}
 
 	// Activate if requested and not dry-run
 	if shouldActivate && !dryRun {
@@ -818,6 +900,8 @@ func (s *Server) handleScenarioImport(w http.ResponseWriter, r *http.Request) {
 				// is pending, not failed, and a Rack that enrolls afterwards
 				// still gets it. Neither a client nor a server fault.
 				slog.Info("Activated with no Rack currently reachable", "scenario", name, "detail", err)
+				s.emit(r.Context(), record.Event{Action: "scenario.activate", Object: name,
+					Outcome: "pending_delivery", Reason: "no Rack currently reachable"})
 				http.Error(w, fmt.Sprintf("Imported and active, but not yet delivered: %v", err), http.StatusAccepted)
 				return
 			}
@@ -834,6 +918,7 @@ func (s *Server) handleScenarioImport(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("Imported but activation failed: %v", err), status)
 			return
 		}
+		s.emit(r.Context(), record.Event{Action: "scenario.activate", Object: name})
 	}
 
 	w.WriteHeader(http.StatusOK)
@@ -1061,6 +1146,8 @@ func (s *Server) handleWasmImport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("Wasm validation failed: %v", err), http.StatusBadRequest)
 		return
 	}
+	s.emit(r.Context(), record.Event{Action: "wasm.import", Object: meta.Hash,
+		Attrs: map[string]string{"status": meta.Status}})
 
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(meta)
@@ -1149,6 +1236,9 @@ func (s *Server) handleWasmKeyTrust(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), wasmErrorStatus(err))
 		return
 	}
+	fingerprint := sha256.Sum256(pub)
+	s.emit(r.Context(), record.Event{Action: "wasm.key.trust", Object: r.PathValue("vendor"),
+		Attrs: map[string]string{"fingerprint": hex.EncodeToString(fingerprint[:])}})
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1170,6 +1260,7 @@ func (s *Server) handleWasmKeyRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), wasmErrorStatus(err))
 		return
 	}
+	s.emit(r.Context(), record.Event{Action: "wasm.key.revoke", Object: r.PathValue("vendor")})
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/jaab-tech/fluxrig/pkg/gears"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
+	"github.com/jaab-tech/fluxrig/pkg/sdk"
 )
 
 // Two Racks: rack-a accepts connections and parks context in a bucket; rack-b
@@ -101,4 +102,38 @@ func TestRackPermissions_GearOnEveryRack(t *testing.T) {
 
 func filter(subjects []string, prefix string) []string {
 	return slices.DeleteFunc(slices.Clone(subjects), func(s string) bool { return !strings.HasPrefix(s, prefix) })
+}
+
+// A run controller on rack-a starts a source on rack-b and an observer on
+// rack-a. Only rack-a may command them and publish evidence, under its own
+// name. Each Rack may publish its targets' reports to the controller, under
+// its own name only, so the subject a report arrives on says who sent it.
+func TestRackPermissions_RunControlBindsReportsToTheirRack(t *testing.T) {
+	sc := &registry.Scenario{Gears: []registry.GearSpec{
+		{Name: "ctl", Type: "loadctl", Deploy: "rack-a"},
+		{Name: "src", Type: "plain", Deploy: "rack-b"},
+		{Name: "obs", Type: "plain", Deploy: "rack-a"},
+	}}
+	manifest := func(gearType string) (sdk.Manifest, bool) {
+		if gearType != "loadctl" {
+			return sdk.Manifest{}, true
+		}
+		return sdk.Manifest{BusNeeds: func(map[string]any) []sdk.BusNeed {
+			return []sdk.BusNeed{{Kind: sdk.BusRunControl, Targets: []string{"src", "obs", "not-in-scenario"}, Subject: "flux.record.test"}}
+		}}, true
+	}
+	names := PermissionSubjects{Stream: "flux-msg", Telemetry: "flux.telemetry"}
+	a := RackPermissions(sc, "rack-a", names, manifest)
+	b := RackPermissions(sc, "rack-b", names, manifest)
+
+	for _, s := range []string{"flux.ctrl.src", "flux.ctrl.obs", "flux.record.test.rack-a.>", "flux.runstats.ctl.rack-a"} {
+		assert.Contains(t, a.Publish, s)
+	}
+	assert.Contains(t, a.Subscribe, "flux.runstats.ctl.>")
+
+	assert.Contains(t, b.Publish, "flux.runstats.ctl.rack-b", "rack-b reports its source's run under its own name")
+	for _, s := range []string{"flux.runstats.ctl.rack-a", "flux.ctrl.src", "flux.ctrl.obs", "flux.record.test.rack-b.>", "flux.record.test.rack-a.>"} {
+		assert.NotContains(t, b.Publish, s, "rack-b cannot act as rack-a or as the controller")
+	}
+	assert.NotContains(t, b.Subscribe, "flux.runstats.ctl.>", "only the controller reads the reports")
 }

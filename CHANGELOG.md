@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Version | Date | Status | Summary |
 | :--- | :--- | :--- | :--- |
+| [v0.17.0](#v0170) | 2026-12-07 | Delivered |  |
 | [v0.16.0](#v0160) | 2026-11-23 | Delivered | A Coat Check daemon no longer loses a timeout to the bucket's expiry and takes up what was parked before it started, `delete_on_restore` can make a parked entry single use, the moov modules move, and Go 1.26.11 fixes GO-2026-6859 |
 | [v0.15.1](#v0151) | 2026-11-21 | Delivered | A Rack that enrolls again gets the active scenario from the Mixer, which v0.15.0 dropped, and `enrollment.push_timeout` bounds that push |
 | [v0.15.0](#v0150) | 2026-11-21 | Delivered | Several Mixers share one control plane on an operator-run NATS cluster, with a write lease, shared telemetry and per-Rack permissions. Faster failover detection, batched event and log shipping, and a hardened API and Wasm surface |
@@ -32,6 +33,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | [v0.7.1](#v071) | 2026-08-10 | Delivered | ISO 8583 TLV length hardening |
 | [v0.7.0](#v070) | 2026-08-01 | Delivered | Payment switch: Conductor gear, gear manifests, ISO 8583 TLS |
 
+
+## [v0.17.0] - 2026-12-07 {#v0170}
+
+### Added
+
+- **Audit trail** (optional, `[record]`). The Mixer seals records in an
+  Ed25519-signed hash chain. `fluxrig record` and `/api/v1/records` query,
+  export, verify and write them, and every read and write is itself recorded.
+  A copy of each seal can go to a local, S3, NATS or OTLP sink, and `verify`
+  compares the trail with the newest seal of an S3 or NATS sink. The trail
+  needs `record.emit_control_plane`, and a remote sink's host in
+  `record.sink_hosts`.
+- **Observer gear** (experimental). It measures the round trip between
+  requests and their replies, for any protocol, and never changes or holds
+  traffic.
+- **Run reports** (experimental). A gear that a run controller starts reports
+  counts, result codes and latency on `flux.runstats.<controller>.<rack>`.
+  With a NATS user for each Rack, a Rack reports only under its own name.
+- **Conductor metrics**: requests and replies by outcome, expired tickets, and
+  the round trip by destination.
+- An `experimental` gear status, between `stable` and `roadmap`.
+- Specs take a `wire:` subsection per field, `enc: BCDTrack`, and responder
+  defaults in the simulation section.
+- The HTML reference shows the generator section, and folds value lists.
+
+### Changed
+
+- **BREAKING: a binary field in a fluxMsg is bytes, not hex text.** A decode
+  and encode round trip no longer doubles it. A consumer that read hex text
+  must read bytes.
+- The reference spec is `iso8583-v87-ascii:v3.1.0`. Its responses echo DE 41
+  (0110, 0210) and the STAN (0410, 0810). Scenarios pinned to `v3.0.0` run as
+  before.
+- A spec is refused when it repeats an alias, uses the `iso8583.` namespace,
+  or names an unknown `usage`. A rule without `usage` is `optional`.
+
+### Fixed
+
+- Built with `golang.org/x/net` v0.62.0 and `klauspost/compress` v1.20.2
+  (GO-2026-6866, GO-2026-6860, GO-2026-6865). No fluxrig code reaches them.
+
+### Known issues
+
+- A Mixer that loses its store starts a new chain. In an S3 or NATS sink, its
+  seals can replace those of the old chain, and `verify` does not fail. Set a
+  new `record.sink_prefix` before such a Mixer starts again. The audit trail
+  reference describes the mitigations.
 
 ## [v0.16.0] - 2026-11-23 {#v0160}
 
@@ -616,7 +664,8 @@ The payment-switch release: the **Conductor** transaction switch, a manifest sys
 - **Snake Protocol**: Secure tunneling implementation for Rack-to-Mixer connectivity.
 - **FluxMsg**: Canonical JSON schema for inter-gear communication.
 
-[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.17.0...HEAD
+[v0.17.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.17.0
 [v0.16.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.16.0
 [v0.15.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.15.1
 [v0.15.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.15.0

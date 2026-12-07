@@ -1,0 +1,32 @@
+# Minimal spec with a BCD-packed Track 2 field. DE 35 uses enc BCDTrack, so the
+# field separator travels as nibble 0xD and is read back as '='.
+spec:
+  id: track-bcd
+  name: track-bcd
+  version: 1.0.0
+  wire:
+    format: moov
+    fields:
+      0:
+        type: String
+        length: 4
+        enc: BCD
+        prefix: BCD.Fixed
+        padding:
+          pad: "0"
+          type: Left
+      1:
+        type: Bitmap
+        length: 8
+        enc: Binary
+        prefix: Binary.Fixed
+      2:
+        type: String
+        length: 19
+        enc: BCD
+        prefix: BCD.LL
+      35:
+        type: String
+        length: 37
+        enc: BCDTrack
+        prefix: BCD.LL

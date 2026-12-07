@@ -25,12 +25,12 @@
 #   - `validValues` is a map of code -> { name, description? }. Reuse shared sets
 #     with `values_ref: <enum name>`. The special `values_ref: "@messages"` means
 #     the valid values are the keys of the message catalog (used by DE 0, the MTI).
-#   - `spec.wire` is the only place wire attributes may be set. It takes a
-#     `source` — a Moov base (`moov:<name>`) or a wire document beside the spec —
-#     and `fields`, merged over whatever the source produced. Either alone is
-#     valid: a spec with no upstream base carries its whole wire layer in
-#     `fields`. A field entry under `spec.fields` carries semantics only, and the
-#     loader rejects a wire key there, so the two layers cannot fuse by accident.
+#   - A field's wire attributes (type, length, enc, prefix, padding) go in a
+#     `wire:` subsection of the field under `spec.fields`, next to its name and
+#     meaning. They override `spec.wire.fields` and the source for that field,
+#     key by key. `spec.wire` may be omitted when every field carries its own
+#     attributes; `spec.wire.source` names a Moov base (`moov:<name>`) or a wire
+#     document beside the spec.
 #   - `subfields` is split like everything else. The wire layer frames the parts —
 #     `from`/`to` for `positional` (1-based, inclusive), `tag` for `tlv`, plus
 #     `repeat` and `unknown_tags` — and the field says what they mean. Positional
@@ -66,7 +66,7 @@
 spec:
   id: "iso8583-v87-ascii"
   name: "ISO 8583:1987 (ASCII)"
-  version: "3.0.0"
+  version: "3.1.0"
   encoding: "ascii"
   overview: |-
     An ISO 8583 message is a message type indicator, a bitmap, and the data
@@ -283,9 +283,12 @@ spec:
         to: "0400"
         trigger: reversal
         meaning: "A financial transaction may be reversed by a reversal request."
-    # Match keys pairing a response (or reversal) to its originating request.
-    # Consumed by orphan/timeout telemetry, the simulator, and the Correlator.
-    correlate_on: [stan, txn_datetime, terminal_id]
+    # The keys that pair a response with its request: each one is echoed in
+    # the responses (response_value: echo), so a response carries every key its
+    # request had. A gear that pairs messages, such as the observer or the
+    # Conductor, takes its correlation_key from its own configuration; this
+    # list states what the spec guarantees for one.
+    correlate_on: [stan, terminal_id]
   enums:
     account_type:
       closed: true
@@ -444,10 +447,12 @@ spec:
           usage: mandatory
           response_value: echo
           note: "STAN echoed unchanged from the request."
-        - mti: ["0400", "0410"]
+        - mti: ["0400", "0800"]
           usage: mandatory
-        - mti: ["0800", "0810"]
+        - mti: ["0410", "0810"]
           usage: mandatory
+          response_value: echo
+          note: "STAN echoed unchanged from the reversal or network request."
       alias: "stan"
       scope: public
       meaning: "Sender-assigned trace number that identifies the transaction within the day."
@@ -570,6 +575,10 @@ spec:
       messages:
         - mti: ["0100", "0200"]
           usage: mandatory
+        - mti: ["0110", "0210"]
+          usage: mandatory
+          response_value: echo
+          note: "Terminal ID echoed unchanged from the request, so a reply pairs with its request by terminal and STAN."
       alias: "terminal_id"
       scope: public
       meaning: "Identifier of the terminal at the card acceptor location."

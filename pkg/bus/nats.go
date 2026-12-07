@@ -595,6 +595,21 @@ func (n *NatsBus) PublishRaw(ctx context.Context, subject string, data []byte, f
 	return err
 }
 
+// PublishRawBytes puts bytes on the bus as they are, with no envelope, no
+// deduplication ID and no CBOR. The audit trail uses it: a record must stay
+// readable by a verifier that does not link fluxrig, and the seal format is
+// JSON for the same reason.
+func (n *NatsBus) PublishRawBytes(ctx context.Context, subject string, data []byte) error {
+	if n.js == nil {
+		return errors.New("nats bus not connected")
+	}
+	if _, err := n.js.Publish(ctx, subject, data); err != nil {
+		slog.Error("NATS Bus PublishRawBytes Failed", "subject", subject, "error", err)
+		return err
+	}
+	return nil
+}
+
 // PublishRawBatch implements BatchRawPublisher. The messages leave in order on
 // this one connection, so the stream stores them in order, and each carries the
 // deduplication ID that PublishRaw gives it.

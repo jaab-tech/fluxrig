@@ -14,6 +14,7 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/events"
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
+	"github.com/jaab-tech/fluxrig/pkg/runstats"
 	"github.com/jaab-tech/fluxrig/pkg/sdk"
 	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 )
@@ -111,7 +112,31 @@ func RackPermissions(sc *registry.Scenario, rack string, names PermissionSubject
 			continue
 		}
 		for _, need := range m.BusNeeds(g.Config) {
-			addBusNeed(api, pub, need, rack, g.Name, deploy)
+			addBusNeed(api, pub, sub, need, rack, g.Name, deploy)
+		}
+	}
+
+	// A run controller anywhere in the scenario may receive the report of a
+	// target that runs here. This Rack may publish that report under its own
+	// name only, so the subject says which Rack sent it.
+	gearNames := map[string]bool{}
+	for _, g := range sc.Gears {
+		gearNames[g.Name] = true
+	}
+	for _, g := range sc.Gears {
+		m, ok := manifest(g.Type)
+		if !ok || m.BusNeeds == nil {
+			continue
+		}
+		for _, need := range m.BusNeeds(g.Config) {
+			if need.Kind != sdk.BusRunControl {
+				continue
+			}
+			for _, t := range need.Targets {
+				if gearNames[t] && (deploy[t] == "" || deploy[t] == rack) {
+					pub[runstats.ReportSubject(g.Name, rack)] = true
+				}
+			}
 		}
 	}
 
@@ -127,8 +152,18 @@ func RackPermissions(sc *registry.Scenario, rack string, names PermissionSubject
 }
 
 // addBusNeed adds what one need of gear on rack takes.
-func addBusNeed(api func(string, ...any), pub map[string]bool, need sdk.BusNeed, rack, gear string, deploy map[string]string) {
+func addBusNeed(api func(string, ...any), pub, sub map[string]bool, need sdk.BusNeed, rack, gear string, deploy map[string]string) {
 	switch need.Kind {
+	case sdk.BusRunControl:
+		// Commands to its targets, the reports of its runs, and its evidence
+		// under this Rack's name, so the trail says which Rack wrote it.
+		for _, t := range need.Targets {
+			pub[fmt.Sprintf("flux.ctrl.%s", t)] = true
+		}
+		sub[runstats.ReportPattern(gear)] = true
+		if prefix := strings.TrimSuffix(need.Subject, "."); prefix != "" {
+			pub[prefix+"."+fluxmsg.SubjectToken(rack)+".>"] = true
+		}
 	case sdk.BusReadEvents:
 		// The source resolves to a Rack the way the reader does.
 		sourceRack, source := "", need.Source

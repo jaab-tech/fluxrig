@@ -51,7 +51,7 @@ func TestEverythingResolvesFromTheStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec := strings.NewReplacer(
-		`"../../../../examples/specs/iso8583-v87-ascii.yaml"`, `"iso8583-v87-ascii:v3.0.0"`,
+		`"../../../../examples/specs/iso8583-v87-ascii.yaml"`, `"iso8583-v87-ascii:v3.1.0"`,
 		`"../../../../examples/specs/iso20022-rtp.yaml"`, `"iso20022-rtp:v1.0.0"`,
 		`"testdata/lookups/billers.yaml"`, `"billers:v1"`,
 	).Replace(string(raw))

@@ -110,6 +110,10 @@ type Gear struct {
 
 	// expireSem bounds concurrent error-port emissions from expiry callbacks.
 	expireSem chan struct{}
+
+	// metrics counts every outcome and records the round trip of matched
+	// replies. Nil before Init.
+	metrics *metrics
 }
 
 // linkSub couples a control-plane link-state subscription to the port state
@@ -131,6 +135,7 @@ func (g *Gear) Init(ctx sdk.GearContext) error {
 	g.logger = ctx.Logger().With("type", "conductor")
 	g.emitter = ctx.Emitter()
 	g.expireSem = make(chan struct{}, maxConcurrentExpiryEmits)
+	g.metrics = newMetrics(ctx.GearName())
 	cfg := ctx.Config()
 
 	// Optional mesh identity: enables peer response routing.
@@ -309,12 +314,14 @@ func (g *Gear) ProcessPort(ctx context.Context, port string, msg *fluxmsg.FluxMs
 func (g *Gear) handleRequest(ctx context.Context, msg *fluxmsg.FluxMsg) error {
 	key, err := g.buildKey(msg)
 	if err != nil {
+		g.metrics.request(ctx, outcomeNoKey)
 		g.emitError(msg, reasonNoKey, "error", err)
 		return nil
 	}
 
 	rt := g.matchRoute(msg)
 	if rt == nil {
+		g.metrics.request(ctx, outcomeNoRoute)
 		g.emitError(msg, reasonNoRoute)
 		return nil
 	}
@@ -332,6 +339,7 @@ func (g *Gear) handleRequest(ctx context.Context, msg *fluxmsg.FluxMsg) error {
 	})
 	if dest == "" {
 		// Nothing available anywhere in the tree; no ticket is parked.
+		g.metrics.request(ctx, outcomeNoDestination)
 		g.emitError(msg, reasonNoDestination, "route", rt.name)
 		return nil
 	}
@@ -354,6 +362,7 @@ func (g *Gear) handleRequest(ctx context.Context, msg *fluxmsg.FluxMsg) error {
 		// never got a ticket, so there is nothing to release.
 		if errors.Is(err, valet.ErrOverloaded) {
 			g.logger.Warn("in-flight limit reached, shedding request", "route", rt.name, "key", key)
+			g.metrics.request(ctx, outcomeOverloaded)
 			g.emitError(msg, reasonOverloaded)
 			return nil
 		}
@@ -382,13 +391,16 @@ func (g *Gear) handleRequest(ctx context.Context, msg *fluxmsg.FluxMsg) error {
 				g.logger.Error("failed to release ticket after a failed emit",
 					"key", key, "error", errRelease)
 			}
+			g.metrics.request(ctx, outcomeEmitFailed)
 			return fmt.Errorf("conductor: emit: %w", errEmit)
 		}
+		g.metrics.request(ctx, outcomeRouted)
 		return nil
 	case valet.AttachedOpen:
 		// Retransmission of an in-flight request: absorb it, the one reply
 		// answers both attempts.
 		g.logger.Debug("retransmission attached", "key", key, "route", rt.name)
+		g.metrics.request(ctx, outcomeAttached)
 		return nil
 	case valet.ReplayedClosed:
 		// Retransmission after redemption: rebuild the finished response from
@@ -399,9 +411,11 @@ func (g *Gear) handleRequest(ctx context.Context, msg *fluxmsg.FluxMsg) error {
 		port, errPort := g.responsePortFor(ticket)
 		if errPort != nil {
 			g.logger.Warn("rejecting reply on replay: invalid origin", "key", key, "error", errPort)
+			g.metrics.request(ctx, outcomeInvalidOrigin)
 			g.emitError(msg, reasonInvalidOrigin)
 			return nil
 		}
+		g.metrics.request(ctx, outcomeReplayed)
 		return g.emitter.Emit(port, g.finishResponse(ticket, ticket.Outcome))
 	default:
 		return fmt.Errorf("conductor: unexpected park result %v", res)
@@ -412,18 +426,27 @@ func (g *Gear) handleRequest(ctx context.Context, msg *fluxmsg.FluxMsg) error {
 func (g *Gear) handleReply(ctx context.Context, msg *fluxmsg.FluxMsg) error {
 	key, err := g.buildKey(msg)
 	if err != nil {
+		g.metrics.reply(ctx, outcomeNoKey)
 		g.emitError(msg, reasonUnmatchedReply, "error", err)
 		return nil
 	}
 
 	ticket, err := g.engine.Redeem(ctx, key, msg)
 	if err != nil {
-		if errors.Is(err, valet.ErrUnmatched) || errors.Is(err, valet.ErrAlreadyRedeemed) {
+		switch {
+		case errors.Is(err, valet.ErrUnmatched):
+			g.metrics.reply(ctx, outcomeUnmatched)
+			g.emitError(msg, reasonUnmatchedReply)
+			return nil
+		case errors.Is(err, valet.ErrAlreadyRedeemed):
+			g.metrics.reply(ctx, outcomeAlreadyRedeemed)
 			g.emitError(msg, reasonUnmatchedReply)
 			return nil
 		}
 		return fmt.Errorf("conductor: redeem: %w", err)
 	}
+	g.metrics.reply(ctx, outcomeMatched)
+	g.metrics.roundTrip(ctx, ticket.Destination, ticket.ParkedAt, ticket.ClosedAt)
 
 	// Check the origin before building anything from the ticket's return
 	// context. That context carries the peer-supplied origin stamp,
@@ -510,6 +533,7 @@ func (g *Gear) onExpire(t *valet.Ticket) {
 	}
 	msg.Metadata["error.reason"] = reasonTimeout
 	g.logOutcome(msg, reasonTimeout, "destination", t.Destination)
+	g.metrics.expiry(context.Background(), t.Destination)
 	// Bound how many expiry emissions hit the bus concurrently: a mass timeout
 	// (e.g. a scheme outage) fires many of these callbacks at once.
 	if g.expireSem != nil {

@@ -14,6 +14,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/jaab-tech/fluxrig/pkg/record"
+
 	"github.com/jaab-tech/fluxrig/pkg/gears/native/iso8583/codec/sdl"
 	"github.com/jaab-tech/fluxrig/pkg/iso20022/rtp"
 	iso20022spec "github.com/jaab-tech/fluxrig/pkg/iso20022/spec"
@@ -100,6 +102,9 @@ func (s *Server) handleSpecUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), status)
 		return
 	}
+	s.emit(r.Context(), record.Event{Action: "spec.import", Object: finalName + ":" + finalTag,
+		Attrs: map[string]string{"kind": kind}})
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(SpecUploaded{

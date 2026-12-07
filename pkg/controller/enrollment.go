@@ -18,6 +18,7 @@ import (
 
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
 	"github.com/jaab-tech/fluxrig/pkg/pki"
+	"github.com/jaab-tech/fluxrig/pkg/record"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/router"
 	"github.com/jaab-tech/fluxrig/pkg/version"
@@ -49,6 +50,7 @@ type EnrollmentController struct {
 	lastSweep atomic.Int64
 	now       func() time.Time
 	logger    *slog.Logger
+	audit     func(context.Context, record.Event) error
 }
 
 // helloThrottle is how long a Hello from the same name and MachineID is
@@ -97,6 +99,13 @@ func (c *EnrollmentController) SetPushContext(ctx context.Context) {
 		ctx = context.Background()
 	}
 	c.pushCtx = ctx
+}
+
+// SetAuditRecorder records successful enrollment changes in the Mixer's audit
+// trail. It is nil when [record] is off. A failed publish is reported by the
+// audit emitter and does not reject a Rack that has already registered.
+func (c *EnrollmentController) SetAuditRecorder(emit func(context.Context, record.Event) error) {
+	c.audit = emit
 }
 
 // SetPushTimeout bounds one push of the active scenario after an enrollment.
@@ -223,6 +232,17 @@ func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Mes
 	}
 
 	c.logger.Info("Rack Registered", "id", rack.MachineID, "name", rack.Name, "status", rack.Status)
+	if c.audit != nil {
+		action := "rack.hello"
+		if hello.MachineID == uuid.Nil {
+			action = "rack.enroll"
+		}
+		auditErr := c.audit(ctx, record.Event{Action: action, Actor: "rack:" + rack.Name, Object: rack.Name,
+			Attrs: map[string]string{"rack_id": rack.MachineID.String(), "status": rack.Status}})
+		if auditErr != nil {
+			c.logger.Warn("audit trail did not take the enrollment record", "rack", rack.Name, "error", auditErr)
+		}
+	}
 
 	// 4. Issue Passport (StateEnvelope)
 	// Construct Rack State with lifecycle metadata. rack.Secret is set only

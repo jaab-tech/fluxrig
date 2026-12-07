@@ -75,11 +75,14 @@ func eventsMaxAge(cfg *config.SnakeConfig) time.Duration {
 // subjects and retention it would provision. Repair diagnoses exactly these.
 func expectedStreams(cfg *config.MixerConfig) []snake.ExpectedStream {
 	var expected []snake.ExpectedStream
+	streamMaxAge, _ := time.ParseDuration(cfg.Snake.StreamMaxAge)
 
 	if cfg.Snake.StreamName != "" {
 		expected = append(expected, snake.ExpectedStream{
 			Name:     cfg.Snake.StreamName,
 			Subjects: messageSubjects(&cfg.Snake),
+			MaxAge:   streamMaxAge,
+			MaxBytes: cfg.Snake.StreamMaxBytes,
 		})
 	}
 
@@ -87,6 +90,8 @@ func expectedStreams(cfg *config.MixerConfig) []snake.ExpectedStream {
 		expected = append(expected, snake.ExpectedStream{
 			Name:     cfg.Telemetry.StreamName,
 			Subjects: []string{cfg.Telemetry.BaseSubject + ".>"},
+			MaxAge:   streamMaxAge,
+			MaxBytes: cfg.Snake.StreamMaxBytes,
 		})
 	}
 
@@ -105,6 +110,31 @@ func expectedStreams(cfg *config.MixerConfig) []snake.ExpectedStream {
 			Name:     "flux-dlq",
 			Subjects: []string{strings.TrimSuffix(prefix, ".") + ".>"},
 			MaxAge:   maxAge,
+			MaxBytes: cfg.Snake.StreamMaxBytes,
+		})
+	}
+
+	if cfg.Record.Enabled && cfg.Record.Stream != "" {
+		var rawAge time.Duration
+		if cfg.Record.MaxAge != "" {
+			rawAge, _ = time.ParseDuration(cfg.Record.MaxAge)
+		}
+		expected = append(expected, snake.ExpectedStream{
+			Name:        cfg.Record.Stream,
+			Subjects:    cfg.Record.Subjects,
+			MaxAge:      rawAge,
+			MaxBytes:    cfg.Record.MaxBytes,
+			CheckLimits: true,
+		})
+	}
+	if cfg.Record.Enabled && cfg.Record.SealStream != "" {
+		expected = append(expected, snake.ExpectedStream{
+			Name:        cfg.Record.SealStream,
+			Subjects:    []string{cfg.Record.SealSubject},
+			MaxAge:      0,
+			DenyDelete:  true,
+			DenyPurge:   true,
+			CheckLimits: true,
 		})
 	}
 
