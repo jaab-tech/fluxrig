@@ -19,6 +19,7 @@ type Metrics struct {
 	entries        atomic.Int64
 	sealFailures   atomic.Int64
 	sinkFailures   atomic.Int64
+	sinkMismatch   atomic.Int64
 	verifyFailures atomic.Int64
 	queries        atomic.Int64
 	queryEntries   atomic.Int64
@@ -35,8 +36,12 @@ func (m *Metrics) Seal(entries int) {
 	m.entries.Add(int64(entries))
 }
 
-func (m *Metrics) SealFailed()   { m.sealFailures.Add(1) }
-func (m *Metrics) SinkFailed()   { m.sinkFailures.Add(1) }
+func (m *Metrics) SealFailed() { m.sealFailures.Add(1) }
+func (m *Metrics) SinkFailed() { m.sinkFailures.Add(1) }
+
+// SinkMismatch counts a seal held back because the sink holds seals the
+// trail does not.
+func (m *Metrics) SinkMismatch() { m.sinkMismatch.Add(1) }
 func (m *Metrics) VerifyFailed() { m.verifyFailures.Add(1) }
 func (m *Metrics) Query(entries int) {
 	m.queries.Add(1)
@@ -63,6 +68,7 @@ func (m *Metrics) Register(meter metric.Meter) error {
 		{"flux.mixer.record.entries", "Audit records included in sealed batches", &m.entries},
 		{"flux.mixer.record.seal_failures", "Audit seal attempts that failed", &m.sealFailures},
 		{"flux.mixer.record.sink_failures", "Audit seal copies that the external sink refused", &m.sinkFailures},
+		{"flux.mixer.record.sink_mismatches", "Seals held back because the sink holds seals the trail does not", &m.sinkMismatch},
 		{"flux.mixer.record.verify_failures", "Audit chain verifications that failed", &m.verifyFailures},
 		{"flux.mixer.record.queries", "Audit trail queries", &m.queries},
 		{"flux.mixer.record.query_entries", "Audit records returned by queries", &m.queryEntries},

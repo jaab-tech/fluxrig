@@ -347,6 +347,22 @@ func (s *Server) handleRecordsVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if summary.Seals == 0 {
+		// An empty trail next to a sink that holds seals is a lost or cut
+		// trail, not a new one.
+		if s.sink != nil {
+			head, found, herr := s.sink.Head(r.Context())
+			if herr != nil {
+				http.Error(w, herr.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			if found {
+				if s.recordMetrics != nil {
+					s.recordMetrics.VerifyFailed()
+				}
+				http.Error(w, fmt.Sprintf("%v: it holds seal %d and the trail has no seals", record.ErrSinkAhead, head.Index), http.StatusConflict)
+				return
+			}
+		}
 		http.Error(w, "the chain has no seals yet", http.StatusNotFound)
 		return
 	}

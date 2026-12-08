@@ -8,6 +8,7 @@ that a frame arrives first."""
 import re
 import socket
 import struct
+import subprocess
 import time
 
 
@@ -20,18 +21,32 @@ class ConnEventsLibrary:
 
     def bound_port(self, log_file, timeout=30):
         """Return the port that a server gear bound, from the Rack log. A scenario
-        that runs on two Racks of one host binds port 0 on each."""
+        that runs on two Racks of one host binds port 0 on each. Only the last
+        bound port that accepts a connection counts: a Rack that applied the
+        scenario again has closed the listener of the first apply. The check
+        does not connect: a connection would be an event for the gear under
+        test."""
         deadline = time.monotonic() + float(timeout)
+        seen = []
         while time.monotonic() < deadline:
             try:
                 with open(log_file, encoding="utf-8", errors="replace") as log:
-                    ports = re.findall(r"bound=\S*:(\d+)", log.read())
+                    seen = re.findall(r"bound=\S*:(\d+)", log.read())
             except FileNotFoundError:
-                ports = []
-            if ports:
-                return int(ports[-1])
+                seen = []
+            if seen:
+                port = int(seen[-1])
+                if self._listening(port):
+                    return port
             time.sleep(0.1)
-        raise AssertionError(f"no bound port in {log_file} in {timeout}s")
+        raise AssertionError(f"no listening bound port in {log_file} in {timeout}s (bound: {seen})")
+
+    @staticmethod
+    def _listening(port):
+        """Whether a process listens on the TCP port, asked of lsof."""
+        found = subprocess.run(["lsof", "-nP", f"-iTCP:{int(port)}", "-sTCP:LISTEN", "-t"],
+                               capture_output=True, text=True)
+        return found.returncode == 0 and found.stdout.strip() != ""
 
     def connect_terminal(self, port, alias="terminal"):
         """Connect to a port and keep the connection under alias."""

@@ -328,3 +328,38 @@ func TestRecordVerifyRefusesATrailShorterThanItsSink(t *testing.T) {
 	require.NoError(t, json.Unmarshal(match.Body.Bytes(), &out))
 	require.Equal(t, uint64(2), out.SinkHeadIndex)
 }
+
+// A Mixer that lost its JetStream store has an empty trail. When the sink
+// still holds seals, the trail was lost, not new: verify answers 409, not 404.
+func TestRecordVerifyRefusesAnEmptyTrailWhenTheSinkHoldsSeals(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	pub := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
+	at := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	old, err := record.BuildSeal(1, record.ZeroHash, []record.Entry{{Subject: "flux.record.mixer", Seq: 1, Time: at, Data: []byte(`{"type":"test"}`)}}, nil, 1, 1, priv)
+	require.NoError(t, err)
+	data, err := old.Marshal()
+	require.NoError(t, err)
+
+	s, done := recordAPIServer(t, []string{pub}, nil)
+	defer done()
+	verify := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		s.handleRecordsVerify(rec, httptest.NewRequest(http.MethodPost, "/api/v1/records/verify", nil))
+		return rec
+	}
+
+	s.SetRecordSink(&record.SinkReader{
+		Keys:  func(context.Context, string) ([]string, error) { return nil, nil },
+		Fetch: func(context.Context, string, string) error { return errors.New("no object") },
+	})
+	require.Equal(t, http.StatusNotFound, verify().Code, "an empty trail and an empty sink are a new trail")
+
+	s.SetRecordSink(&record.SinkReader{
+		Keys:  func(context.Context, string) ([]string, error) { return []string{record.SealObjectKey("", old)}, nil },
+		Fetch: func(_ context.Context, _, path string) error { return os.WriteFile(path, data, 0o600) },
+	})
+	lost := verify()
+	require.Equal(t, http.StatusConflict, lost.Code, lost.Body.String())
+	require.Contains(t, lost.Body.String(), "seal 1")
+}

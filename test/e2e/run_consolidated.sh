@@ -99,6 +99,7 @@ SEGMENTS=(
     "19_card_data_iso:$BASE_DIR/19_card_data_iso/run.sh"
     "io_tcp:$BASE_DIR/segments/io_tcp/run.sh"
     "retention:$BASE_DIR/segments/retention/run.sh"
+    "record_sink:$BASE_DIR/segments/record_sink/run.sh"
 )
 
 # 12_wasm_polyglot is NOT in SEGMENTS above and never shares a batch with

@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Version | Date | Status | Summary |
 | :--- | :--- | :--- | :--- |
+| [v0.17.1](#v0171) | 2026-12-08 | Delivered | A Mixer that lost its trail no longer writes over the copy in its sink, and nats-server 2.15.3 fixes a queue subscription weight amplification and two races |
 | [v0.17.0](#v0170) | 2026-12-07 | Delivered |  |
 | [v0.16.0](#v0160) | 2026-11-23 | Delivered | A Coat Check daemon no longer loses a timeout to the bucket's expiry and takes up what was parked before it started, `delete_on_restore` can make a parked entry single use, the moov modules move, and Go 1.26.11 fixes GO-2026-6859 |
 | [v0.15.1](#v0151) | 2026-11-21 | Delivered | A Rack that enrolls again gets the active scenario from the Mixer, which v0.15.0 dropped, and `enrollment.push_timeout` bounds that push |
@@ -33,6 +34,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | [v0.7.1](#v071) | 2026-08-10 | Delivered | ISO 8583 TLV length hardening |
 | [v0.7.0](#v070) | 2026-08-01 | Delivered | Payment switch: Conductor gear, gear manifests, ISO 8583 TLS |
 
+
+## [v0.17.1] - 2026-12-08 {#v0171}
+
+### Fixed
+
+- **A Mixer that lost its trail no longer writes over the copy in its sink.**
+  Before its first seal, the sealer reads the newest seal of an S3 or NATS
+  sink. When the sink holds a seal the trail does not, it seals nothing,
+  counts `flux.mixer.record.sink_mismatches`, and `fluxrig record verify`
+  answers 409, also while the trail is empty. The sink never replaces another
+  seal under its key. A new `record.sink_prefix` starts a new chain beside the
+  old one.
+- Built with `nats-server` v2.15.3, which fixes a possible queue subscription
+  weight amplification and two races, and `nats.go` v1.56.0. Also
+  `fxamacker/cbor` v2.10.0, OpenTelemetry v1.48.0, and patch releases of the
+  moov modules.
 
 ## [v0.17.0] - 2026-12-07 {#v0170}
 
@@ -664,7 +681,8 @@ The payment-switch release: the **Conductor** transaction switch, a manifest sys
 - **Snake Protocol**: Secure tunneling implementation for Rack-to-Mixer connectivity.
 - **FluxMsg**: Canonical JSON schema for inter-gear communication.
 
-[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.17.1...HEAD
+[v0.17.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.17.1
 [v0.17.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.17.0
 [v0.16.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.16.0
 [v0.15.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.15.1
