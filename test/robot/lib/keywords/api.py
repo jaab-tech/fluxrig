@@ -91,6 +91,30 @@ class ApiKeywords:
         raise RuntimeError(f"Timeout waiting for Rack '{rack_name}' registration")
 
     @keyword
+    def wait_for_rack_active(self, mixer_port: int, rack_name: str, timeout: int = 30):
+        """Waits until the Mixer lists the Rack as active, which is after its
+        approval. A scenario imported before that can reach the Rack twice:
+        through the activation and through the push that follows the approval."""
+        url = f"http://127.0.0.1:{mixer_port}/api/v1/racks"
+        deadline = time.time() + float(timeout)
+        last = "no answer"
+        while time.time() < deadline:
+            result = subprocess.run(["curl", "-s", url], capture_output=True, text=True)
+            if result.returncode == 0:
+                try:
+                    racks = json.loads(result.stdout or "[]")
+                except ValueError:
+                    racks = []
+                for rack in racks or []:
+                    if rack.get("name") == rack_name:
+                        last = rack.get("status", "")
+                        if last == "active":
+                            logger.info(f"Rack '{rack_name}' is active.")
+                            return
+            time.sleep(0.5)
+        raise RuntimeError(f"Rack '{rack_name}' is not active after {timeout}s (status: {last})")
+
+    @keyword
     def import_scenario(self, mixer_port: int, file_path: str):
         """Imports a Scenario YAML via the Mixer API."""
         url = f"http://127.0.0.1:{mixer_port}/api/v1/scenario/import?activate=true"

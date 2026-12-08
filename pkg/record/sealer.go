@@ -16,8 +16,9 @@ import (
 // Sink writes each seal outside the bus, for the "sink" capability: a bucket
 // or object store that keeps the trail when the cluster does not.
 type Sink interface {
-	// PutSeal stores one seal under a key that names its first sequence, so a
-	// seal written twice by two holders replaces its own object.
+	// PutSeal stores one seal under a key that names its first sequence. The
+	// same seal written twice by two holders is a no-op the second time. An
+	// object store never replaces another seal under its key.
 	PutSeal(ctx context.Context, seal Seal, data []byte) error
 }
 
@@ -36,8 +37,14 @@ type Sealer struct {
 	// Held reports whether this Mixer still holds the lease between two
 	// batches. Required: a sealer that cannot tell would keep writing after
 	// losing the lease, and two chains would diverge.
-	Held            func() bool
-	Sink            Sink
+	Held func() bool
+	Sink Sink
+	// SinkHead reads the newest seal the sink holds, and false when it holds
+	// none. The sealer compares it with the trail before its first seal: a
+	// sink ahead of the trail, or with another seal at the same index, means
+	// the trail was lost or cut, and sealing would start a second chain in the
+	// same place. Nil for a sink that cannot be read back, such as OTLP.
+	SinkHead        func(ctx context.Context) (Seal, bool, error)
 	Checkpoint      SinkCheckpoint
 	SinkID          string
 	TrustedSigners  []string
@@ -173,8 +180,13 @@ func (s *Sealer) SealOnce(ctx context.Context) error {
 // syncSink copies any seals that the external sink has not taken yet. It runs
 // on startup and every sealing tick. If a request fails, it leaves the
 // watermark before that seal and retries on the next tick. A restart starts at
-// zero and replays the chain. S3/NATS/local replace the same per-seal key. OTLP
-// has no replace operation, so a lost response can deliver one seal twice.
+// zero and replays the chain: S3, NATS and local find each seal they already
+// hold and leave it. OTLP has no such check, so a lost response can deliver one
+// seal twice.
+//
+// Until the sink head matches the trail, syncSink returns an error, and
+// SealOnce seals nothing. It reads the head again on each tick, so a sink that
+// was unreachable at start does not stop the trail for good.
 func (s *Sealer) syncSink(ctx context.Context) error {
 	if s.Sink == nil || s.Checkpoint == nil || s.SinkID == "" {
 		return nil
@@ -182,6 +194,9 @@ func (s *Sealer) syncSink(ctx context.Context) error {
 	s.sinkMu.Lock()
 	defer s.sinkMu.Unlock()
 	if !s.sinkInitialized {
+		if err := s.checkSinkHead(ctx); err != nil {
+			return err
+		}
 		index, lastSeq, hash, found, err := s.Checkpoint.LoadRecordSinkCheckpoint(ctx, s.SinkID)
 		if err != nil {
 			return fmt.Errorf("record: load sink checkpoint: %w", err)
@@ -242,6 +257,45 @@ func (s *Sealer) syncSink(ctx context.Context) error {
 			return fmt.Errorf("record: save the sink checkpoint for seal %d: %w", seal.Index, err)
 		}
 		s.sinkThrough, s.sinkHash, s.sinkLastSeq = seal.Index, seal.Hash, seal.LastSeq
+	}
+	return nil
+}
+
+// checkSinkHead refuses to go on when the sink holds a seal the trail does
+// not: past the trail's end, or another seal at the same index. An empty
+// trail with a sink that holds seals is the case a lost JetStream store makes.
+func (s *Sealer) checkSinkHead(ctx context.Context) error {
+	if s.SinkHead == nil {
+		return nil
+	}
+	head, found, err := s.SinkHead(ctx)
+	if err != nil {
+		return fmt.Errorf("record: read the sink head before sealing: %w", err)
+	}
+	if !found {
+		return nil
+	}
+	last, ok, err := s.Store.LastSeal(ctx)
+	if err != nil {
+		return err
+	}
+	var localLast uint64
+	hashes := map[uint64]string{}
+	if ok {
+		localLast = last.Index
+		if head.Index <= last.Index {
+			seal, err := s.Store.SealAt(ctx, head.Index)
+			if err != nil {
+				return err
+			}
+			hashes[head.Index] = seal.Hash
+		}
+	}
+	if err := CheckSinkHead(hashes, localLast, head, s.TrustedSigners); err != nil {
+		if s.Metrics != nil {
+			s.Metrics.SinkMismatch()
+		}
+		return fmt.Errorf("record: not sealing, the sink does not match the trail (set a new record.sink_prefix to start a new chain and keep the old one): %w", err)
 	}
 	return nil
 }

@@ -75,6 +75,10 @@ Start Two Racks
     Start Rack    config_file=${CURDIR}/../conductor/configs/rack/rack.toml    work_dir=${WORK_DIR}/rack    mixer_home=${WORK_DIR}/mixer    alias=rack
     Wait For Rack Registration    mixer_port=${MIXER_PORT}    rack_name=${RACK_A}
     Start Second Rack
+    # Both Racks approved before the first import: an import during an approval
+    # reaches the Rack twice, and its listener on port 0 moves.
+    Wait For Rack Active    mixer_port=${MIXER_PORT}    rack_name=${RACK_A}
+    Wait For Rack Active    mixer_port=${MIXER_PORT}    rack_name=${RACK_B}
 
 Start Second Rack
     Start Rack    config_file=${CURDIR}/configs/rack/rack_b.toml    work_dir=${WORK_DIR}/rack_b    mixer_home=${WORK_DIR}/mixer    alias=rack_b

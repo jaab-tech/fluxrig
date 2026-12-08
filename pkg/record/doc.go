@@ -63,15 +63,16 @@ named as such.
     Wasm import and trust), reads of the trail, and writes to it are recorded.
     An action that cannot be recorded is refused. Reads of other data are not
     recorded.
-  - CCC.Core.CN09 Integrity of access logs, partial. Seals are signed and
-    chained, so an altered entry fails verification. Verification also reads
-    the newest seal of the object sink and compares it with the trail: a trail
-    cut below that seal, or a seal with another hash, answers 409. The check
-    needs an object sink (S3 or NATS). An OTLP sink cannot be read back, and a
-    local copy sits on the same host as the trail. A Mixer that loses its
-    store starts a new chain whose seals replace the old ones in the sink when
-    their first entries fall on the same day, and verification then passes:
-    the sink keeps the trail's copy only while the chain is not restarted.
+  - CCC.Core.CN09 Integrity of access logs, met for object stores. Seals are
+    signed and chained, so an altered entry fails verification. Verification
+    also reads the newest seal of the object sink and compares it with the
+    trail: a trail cut below that seal, a seal with another hash, or an empty
+    trail beside a sink that holds seals answers 409. The sealer makes the
+    same check before its first seal and seals nothing while it fails, and an
+    object sink never replaces another seal under its key, so a Mixer that
+    lost its trail cannot write a second chain over the copy. The check needs
+    an object sink (S3 or NATS). An OTLP sink cannot be read back, and a local
+    copy sits on the same host as the trail.
   - CCC.Core.CN11 Protect encryption keys, operator. The private signing key is
     a file the operator mounts. The Mixer does not check its permissions.
   - CCC.Core.CN16 Alert on protective configuration changes, not met.

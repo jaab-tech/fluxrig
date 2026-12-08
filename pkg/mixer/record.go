@@ -105,6 +105,11 @@ func (a *App) startRecordSealer(ctx context.Context, b *bus.NatsBus, store *duck
 	sealer.Sink = sink
 	sealer.Checkpoint = store
 	sealer.SinkID = sinkID
+	if a.recordRemote != nil {
+		// An object store copy is read back before the first seal, so a Mixer
+		// that lost its trail does not start a second chain over the first.
+		sealer.SinkHead = a.recordSinkReader().Head
+	}
 	go sealer.Run(ctx)
 	a.log.Info("audit trail sealer started", "stream", rc.Stream, "seals", rc.SealStream,
 		"interval", interval.String(), "lease_enabled", lease != nil,
