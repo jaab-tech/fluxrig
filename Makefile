@@ -41,7 +41,7 @@ GO_LIB := $(shell find pkg -name "*.go" -not -path "pkg/mixer/api/docs/*")
 bin/fluxrig: catalog $(shell find cmd/fluxrig -name "*.go") $(GO_LIB)
 	@echo "Building fluxrig..."
 	@mkdir -p bin
-	go build $(GO_FLAGS) -ldflags "$(LDFLAGS)" -o bin/fluxrig ./cmd/fluxrig
+	CGO_ENABLED=0 go build $(GO_FLAGS) -ldflags "$(LDFLAGS)" -o bin/fluxrig ./cmd/fluxrig
 
 bin/fluxrig-mixer: catalog openapi $(shell find cmd/fluxrig-mixer -name "*.go") $(GO_LIB)
 	@echo "Building fluxrig-mixer..."
@@ -54,14 +54,14 @@ bin/iso8583-tool: $(shell find cmd/iso8583-tool -name "*.go") $(GO_LIB)
 	go build -o bin/iso8583-tool ./cmd/iso8583-tool
 
 # ── Lean variant (-tags nobento) ─────────────────────────────────────────────
-# The Bento gear is ~18MB of the ~32MB stripped Rack binary (~57%) and pulls
-# protobuf, cue, avro and gojq transitively. Deployments that do not use the
+# The Bento gear is ~15 MiB of the ~39 MiB stripped Rack binary (~39%, linux/amd64)
+# and pulls protobuf, cue, avro and gojq transitively. Deployments that do not use the
 # `bento` gear can ship these instead. A scenario declaring `type: bento` fails
 # loudly ("unknown gear type: bento") on a lean binary rather than misbehaving.
 bin/fluxrig-lite: catalog $(shell find cmd/fluxrig -name "*.go")
 	@echo "Building fluxrig-lite (no bento)..."
 	@mkdir -p bin
-	go build $(GO_FLAGS) -tags nobento -ldflags "$(LDFLAGS)" -o bin/fluxrig-lite ./cmd/fluxrig
+	CGO_ENABLED=0 go build $(GO_FLAGS) -tags nobento -ldflags "$(LDFLAGS)" -o bin/fluxrig-lite ./cmd/fluxrig
 
 # Only the Rack has a lean variant. The Mixer links pkg/gears too, for the gear
 # catalog it serves, so it carries Bento as well and a `nobento` Mixer is a
@@ -130,7 +130,18 @@ check-no-binaries: ## Fail if a compiled executable is tracked in git
 check-no-internal-leaks: ## Fail if a mirrored file names internal-only infrastructure
 	@./scripts/check_no_internal_leaks.sh
 
-lint: check-no-binaries check-no-internal-leaks ## Run golangci-lint
+# The Rack is built with CGO_ENABLED=0 so it runs from a scratch container and
+# on any Linux. One import of the DuckDB store, however indirect, breaks that and
+# triples its size, and nothing else fails: the guard names the chain instead.
+check-rack-no-cgo: ## Fail if the Rack binary links a package that needs cgo
+	@if go list -deps ./cmd/fluxrig | grep -q 'duckdb'; then \
+		echo "check-rack-no-cgo: cmd/fluxrig links DuckDB. Find the import with:"; \
+		echo "  go list -deps -f '{{.ImportPath}}: {{join .Imports \" \"}}' ./cmd/fluxrig | grep store/duckdb"; \
+		exit 1; \
+	fi
+	@CGO_ENABLED=0 go build -o /dev/null ./cmd/fluxrig
+
+lint: check-no-binaries check-no-internal-leaks check-rack-no-cgo ## Run golangci-lint
 	@echo "Linting..."
 	@if command -v golangci-lint >/dev/null; then \
 		golangci-lint run ./...; \
@@ -342,6 +353,11 @@ test-robot-topology: robot-prep build-bin ## Run Robot Topology Suite
 	@echo "Running Topology Test..."
 	@cd test/robot && ./run.sh suites/topology/cross_rack.robot
 
+test-robot-reload: robot-prep build-bin ## Run Robot Reload Suite (a scenario reload loses no message on a guaranteed wire)
+	@$(PORTS_FREE) 4222 8090
+	@echo "Running Reload Test..."
+	@cd test/robot && ./run.sh suites/reload/reload.robot
+
 test-robot-specs: robot-prep build-bin ## Run Robot Spec Suite (the contract a spec states, and the documents derived from it)
 	@$(PORTS_FREE) 4222 4232 4233 8090 8095 8096
 	@echo "Running Spec Suite..."
@@ -414,7 +430,7 @@ test-robot-roaming-stress: robot-prep build-bin ## Run Robot Roaming Stress Suit
 	@echo "Running Roaming Stress Suite..."
 	@cd test/robot && ./run.sh suites/roaming/stress_load.robot
 
-test-robot: test-robot-iso test-robot-tlv test-robot-coatcheck test-robot-topology test-robot-telemetry test-robot-roaming test-robot-specs test-robot-validation-rules test-robot-billpay test-robot-conn-events ## Run the functional Robot suites (the performance and chaos suites run on their own)
+test-robot: test-robot-iso test-robot-tlv test-robot-coatcheck test-robot-topology test-robot-reload test-robot-telemetry test-robot-roaming test-robot-specs test-robot-validation-rules test-robot-billpay test-robot-conn-events ## Run the functional Robot suites (the performance and chaos suites run on their own)
 
 # The hermetic subset: fast suites with hermetic dependencies only (pip
 # packages, no zig, no toxiproxy, no duckdb CLI, no external simulator).

@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/jaab-tech/fluxrig/pkg/bus"
 	"github.com/jaab-tech/fluxrig/pkg/gears"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/runtime"
@@ -46,7 +47,9 @@ func TestWritePermissions_LoadsIntoNATS(t *testing.T) {
 		require.NotNil(t, u.Permissions, u.Username)
 		assert.True(t, u.Permissions.Response != nil, "%s answers requests", u.Username)
 		if u.Username == "CN=rack-b,O=test" {
-			assert.Contains(t, u.Permissions.Publish.Allow, "$JS.API.CONSUMER.CREATE.flux-msg.*.flux.msg.rack-a.src.out")
+			name := bus.WireConsumerName("rack-b", "flux.msg.rack-a.src.out", "dst.in")
+			assert.Contains(t, u.Permissions.Publish.Allow, "$JS.API.CONSUMER.CREATE.flux-msg."+name+".flux.msg.rack-a.src.out")
+			assert.Contains(t, u.Permissions.Publish.Allow, "$JS.API.CONSUMER.RESET.flux-msg."+name)
 		}
 	}
 }

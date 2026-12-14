@@ -51,6 +51,12 @@ type RackResponse struct {
 	Name string `json:"name" example:"rack-01"`
 	// Status of the rack (active, inactive, pending).
 	Status string `json:"status" example:"active"`
+	// Online reports whether a heartbeat arrived within registry.liveness_ttl.
+	// It is presence, separate from Status: a suspended Rack can be online and
+	// an active one offline.
+	Online bool `json:"online" example:"true"`
+	// Version of the Rack's binary.
+	Version string `json:"version" example:"v0.17.1"`
 	// IP address of the Rack.
 	IP string `json:"ip" example:"192.168.1.50"`
 	// Port the Rack listens on.

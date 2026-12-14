@@ -6,6 +6,7 @@ package fluxmsg
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/google/uuid"
@@ -182,6 +183,15 @@ type ScenarioPayload struct {
 	// often the push is delivered (Timestamp tells them apart).
 	Reapply bool `cbor:"reapply,omitempty"`
 
+	// ActivatedAt is when the Mixer activated the scenario, in Unix
+	// nanoseconds, sent with every push. A Rack that creates the consumer of
+	// a wire on the bus starts it at this time, not at new messages: what
+	// another Rack sent before this one subscribed is then delivered. The
+	// bus stamps messages with the clock of its server, so the Mixer and
+	// the bus servers keep one time (NTP). Zero when the Mixer does not know
+	// it: such a consumer starts at new messages.
+	ActivatedAt int64 `cbor:"activated_at,omitempty"`
+
 	// Specs are the spec artefacts this scenario names, carried with it.
 	//
 	// They travel in the same message rather than in one of their own so that a
@@ -208,6 +218,15 @@ func (s *ScenarioPayload) ToData() (map[string]any, error) {
 }
 
 // ParseScenarioPayload extracts ScenarioPayload from FluxMsg.Data
+// ActivatedTime is ActivatedAt as a time, zero when it is not set. It is
+// safe on a nil payload.
+func (p *ScenarioPayload) ActivatedTime() time.Time {
+	if p == nil || p.ActivatedAt <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, p.ActivatedAt)
+}
+
 func ParseScenarioPayload(data map[string]any) (*ScenarioPayload, error) {
 	var s ScenarioPayload
 	if err := fromMap(data, &s); err != nil {

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jaab-tech/fluxrig/pkg/ingest"
+	"github.com/jaab-tech/fluxrig/pkg/ingest/transport"
 )
 
 // OTLPSink sends one seal per OTLP log request. A collector may take a request
@@ -28,7 +28,7 @@ type OTLPSink struct {
 // NewOTLPSink uses the same CA, headers and client timeout settings as the
 // telemetry committer. It sends one seal as one OTLP log record.
 func NewOTLPSink(endpoint, caFile, headersFile string, timeout time.Duration) (*OTLPSink, error) {
-	client, headers, err := ingest.OTLPClient(caFile, headersFile, timeout)
+	client, headers, err := transport.OTLPClient(caFile, headersFile, timeout)
 	if err != nil {
 		return nil, err
 	}

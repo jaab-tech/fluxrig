@@ -17,7 +17,7 @@ import (
 	"github.com/johannesboyne/gofakes3/backend/s3mem"
 	"github.com/stretchr/testify/require"
 
-	"github.com/jaab-tech/fluxrig/pkg/ingest"
+	"github.com/jaab-tech/fluxrig/pkg/ingest/transport"
 	"github.com/jaab-tech/fluxrig/pkg/record"
 	"github.com/jaab-tech/fluxrig/pkg/store/duckdb"
 )
@@ -27,7 +27,7 @@ func TestRemoteSinkWritesAVerifiableSealToS3(t *testing.T) {
 	srv := httptest.NewServer(backend)
 	t.Cleanup(srv.Close)
 
-	remote, err := ingest.NewS3Remote(context.Background(), ingest.S3Options{
+	remote, err := transport.NewS3Remote(context.Background(), transport.S3Options{
 		Endpoint:  strings.TrimPrefix(srv.URL, "http://"),
 		Bucket:    "audit",
 		Region:    "us-east-1",

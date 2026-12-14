@@ -165,26 +165,39 @@ func (s *Server) handleSpecDoc(w http.ResponseWriter, r *http.Request) {
 	// Public by default, and complete only when asked for. This endpoint carries
 	// no authentication of its own, and `scope: private` marks what a spec's
 	// author decided not to publish.
-	scope := protodoc.Scope(defaultQuery(r, "scope", string(protodoc.ScopePublic)))
+	scope, format, ok := docParams(w, r, protodoc.ScopePublic)
+	if !ok {
+		return
+	}
+	content, ok := s.resolveSpec(w, r)
+	if !ok {
+		return
+	}
+	writeSpecDoc(w, content, scope, format)
+}
+
+// docParams reads the scope and the format a request asks for, or answers the
+// request itself and reports that it did.
+func docParams(w http.ResponseWriter, r *http.Request, defaultScope protodoc.Scope) (protodoc.Scope, string, bool) {
+	scope := protodoc.Scope(defaultQuery(r, "scope", string(defaultScope)))
 	switch scope {
 	case protodoc.ScopePublic, protodoc.ScopeComplete:
 	default:
 		http.Error(w, fmt.Sprintf("unknown scope %q; use public or complete", scope), http.StatusBadRequest)
-		return
+		return "", "", false
 	}
 	format := defaultQuery(r, "format", "html")
 	switch format {
 	case "html", "markdown":
 	default:
 		http.Error(w, fmt.Sprintf("unknown format %q; use html or markdown", format), http.StatusBadRequest)
-		return
+		return "", "", false
 	}
+	return scope, format, true
+}
 
-	content, ok := s.resolveSpec(w, r)
-	if !ok {
-		return
-	}
-
+// writeSpecDoc renders the reference of a spec.
+func writeSpecDoc(w http.ResponseWriter, content []byte, scope protodoc.Scope, format string) {
 	// A stored spec that no longer resolves would render a reference to a
 	// protocol nobody can serve. Saying so is more use than the document.
 	if _, _, err := sdl.LoadSpecContent(content, ""); err != nil {

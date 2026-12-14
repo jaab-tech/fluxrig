@@ -215,7 +215,7 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 	cleanupTimeout, drainTimeout, convTimeout := limits.cleanup, limits.drain, limits.convergence
 	handshakeInterval, subRetryWait, opTimeout := limits.handshake, limits.subscriptionRetry, limits.operation
 	initialRetryWait, offlineStartTimeout := limits.initialRetryWait, limits.offlineStart
-	offlineRetryInterval, laneSendTimeout := limits.offlineRetry, limits.laneSend
+	offlineRetryInterval := limits.offlineRetry
 	connectTimeout, reconnectWait := limits.connect, limits.reconnectWait
 	enrollTimeout, enrollInterval := limits.enrollTimeout, limits.enrollInterval
 	hbInterval, inactiveThreshold := limits.heartbeat, limits.inactiveThreshold
@@ -260,6 +260,8 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 		// elapses (up to ~37s by default, longer with a configured timeout).
 		Ctx: ctx,
 	}
+	// The consumers of the wires are durable and named for this Rack.
+	opts.WireConsumerInactiveThreshold = limits.wireInactive
 	opts.DLQEnabled = cfg.Snake.DLQEnabled
 	opts.DLQSubject = cfg.Snake.DLQSubject
 	opts.DLQPublishTimeout = limits.dlqPublish
@@ -353,10 +355,7 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 
 		logger.Info("Initializing Runtime Manager", "id", nodeID, "name", nodeName)
 		rtManager = rt.NewManager(nodeID, nodeName, managedBus, nodeGen, specMgr, opTimeout, convTimeout, handshakeInterval, cfg.Logging.Trace, cfg.Logging.Debug, pubKey)
-		rtManager.SetLaneConfig(cfg.Rack.LaneQueueSize, laneSendTimeout)
-		rtManager.SetEventAckWait(limits.ackWait)
-		_ = rtManager.SetOutboxConfig(cfg.Rack.OutboxMaxMessages, cfg.Rack.OutboxDrainRetries, cfg.Rack.OutboxOrder) // order validated at startup
-		rtManager.SetOutboxBackpressure(limits.outboxBackpressure)
+		configureManager(rtManager, cfg, limits)
 	}
 
 	// Initial Init (might be 0/pending)
@@ -501,10 +500,7 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 							// 4. Initialize Data Plane. Gears a previous session left running stay.
 							if !adopted {
 								rtManager = rt.NewManager(cfg.Rack.MachineID, cfg.Base.Name, natsBus, gen, specMgr, opTimeout, convTimeout, handshakeInterval, cfg.Logging.Trace, cfg.Logging.Debug, mixerPublicKey(statePath))
-								rtManager.SetLaneConfig(cfg.Rack.LaneQueueSize, laneSendTimeout)
-								rtManager.SetEventAckWait(limits.ackWait)
-								_ = rtManager.SetOutboxConfig(cfg.Rack.OutboxMaxMessages, cfg.Rack.OutboxDrainRetries, cfg.Rack.OutboxOrder) // order validated at startup
-								rtManager.SetOutboxBackpressure(limits.outboxBackpressure)
+								configureManager(rtManager, cfg, limits)
 							}
 							if errStart := rtManager.Start(); errStart != nil {
 								logger.Error("Failed to start runtime (resume)", "error", errStart)
@@ -809,7 +805,10 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 					logger.Info("Scenario from the Mixer is the one already running; gears keep running", "version", payload.Version)
 					return nil
 				}
-				if errApply := rtManager.ApplyScenario(ctx, &sc); errApply != nil {
+				// A wire whose consumer this Rack creates now starts at the
+				// activation: what a Rack that applied it first sent is not
+				// skipped here. A consumer that exists keeps its own place.
+				if errApply := rtManager.ApplyScenarioAt(ctx, &sc, payload.ActivatedTime()); errApply != nil {
 					scenarios.running = nil
 					logger.Error("Failed to apply scenario", "error", errApply)
 					return errApply
@@ -974,7 +973,7 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 			// Apply Cached Scenario (with mandatory convergence handshake)
 			if lastScenario != nil {
 				logger.Info("Applying Cached Scenario upon Promotion", "name", lastScenario.Meta.Name)
-				if errApply := rtManager.ApplyScenario(ctx, lastScenario); errApply != nil {
+				if errApply := rtManager.ApplyScenarioAt(ctx, lastScenario, pendingPayload.ActivatedTime()); errApply != nil {
 					logger.Error("Data-plane convergence failure. Aborting promotion.", "error", errApply)
 					isSessionActive = false
 					runtimeStarted = false

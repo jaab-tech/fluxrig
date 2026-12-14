@@ -5,6 +5,7 @@ package observer
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -194,6 +195,24 @@ func (c *capReports) Publish(subject string, data []byte) error {
 	return nil
 }
 
+func (c *capReports) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.subjects)
+}
+
+func (c *capReports) last() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.subjects[len(c.subjects)-1]
+}
+
+func (c *capReports) lastBody() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bodies[len(c.bodies)-1]
+}
+
 func TestStopSendsTheRunReportOnItsRacksSubject(t *testing.T) {
 	g, _, _, clk := newObserver(t, nil)
 	reports := &capReports{}
@@ -222,6 +241,71 @@ func TestStopSendsTheRunReportOnItsRacksSubject(t *testing.T) {
 	require.NotNil(t, got.Latency)
 	require.Equal(t, uint64(1), got.Latency.Count)
 	require.Equal(t, 20*time.Millisecond, got.Window())
+}
+
+// A run that asked for progress gets the counts so far, marked interim, while
+// the run goes on, and the run goes on counting: the report at the end is the
+// whole run.
+func TestAnInterimReportCarriesTheCountsSoFarAndDoesNotEndTheRun(t *testing.T) {
+	g, _, _, clk := newObserver(t, nil)
+	reports := &capReports{}
+	g.reports, g.rack = reports, "rack-a"
+	ctx := context.Background()
+
+	g.handleCommand(ctrl.Command{Cmd: ctrl.CmdSimStart, Src: "sim-load", Args: map[string]string{runstats.RunKey: "run-1"}})
+	require.NoError(t, g.ProcessPort(ctx, "in", req("000001")))
+	clk.advance(10 * time.Millisecond)
+	require.NoError(t, g.ProcessPort(ctx, "in_reply", rep("000001", "00")))
+
+	g.reportInterim(g.current)
+	require.Len(t, reports.subjects, 1)
+	_, first, err := runstats.Decode("sim-load", reports.subjects[0], reports.bodies[0])
+	require.NoError(t, err)
+	require.True(t, first.Interim)
+	require.Equal(t, "run-1", first.RunID)
+	require.Equal(t, uint64(1), first.Matched)
+
+	// The run goes on: more traffic is counted, and the end report has it all.
+	require.NoError(t, g.ProcessPort(ctx, "in", req("000002")))
+	clk.advance(10 * time.Millisecond)
+	require.NoError(t, g.ProcessPort(ctx, "in_reply", rep("000002", "00")))
+	g.handleCommand(ctrl.Command{Cmd: ctrl.CmdSimStop, Src: "sim-load"})
+	require.Len(t, reports.subjects, 2)
+	_, last, err := runstats.Decode("sim-load", reports.subjects[1], reports.bodies[1])
+	require.NoError(t, err)
+	require.False(t, last.Interim, "the report that ends the run is not interim")
+	require.Equal(t, uint64(2), last.Matched)
+	require.Equal(t, uint64(2), last.Latency.Count)
+}
+
+// An interim report is sent only to a controller that asked for progress, and
+// stops when the run does.
+func TestProgressIsSentOnlyWhenAskedAndStopsWithTheRun(t *testing.T) {
+	g, _, _, _ := newObserver(t, nil)
+	reports := &capReports{}
+	g.reports, g.rack = reports, "rack-a"
+
+	// Not asked: nothing but the report at the end.
+	g.handleCommand(ctrl.Command{Cmd: ctrl.CmdSimStart, Src: "sim-load", Args: map[string]string{runstats.RunKey: "run-1"}})
+	require.Nil(t, g.stopProgress)
+	g.handleCommand(ctrl.Command{Cmd: ctrl.CmdSimStop, Src: "sim-load"})
+	require.Len(t, reports.subjects, 1)
+
+	// Asked: reports arrive while the run goes on, and none after it stops.
+	g.handleCommand(ctrl.Command{Cmd: ctrl.CmdSimStart, Src: "sim-load", Args: map[string]string{runstats.RunKey: "run-2", runstats.ProgressKey: "100ms"}})
+	require.NotNil(t, g.stopProgress)
+	deadline := time.Now().Add(10 * time.Second)
+	for reports.count() < 3 {
+		require.True(t, time.Now().Before(deadline), "no interim report arrived")
+		runtime.Gosched()
+	}
+	g.handleCommand(ctrl.Command{Cmd: ctrl.CmdSimStop, Src: "sim-load"})
+	require.Nil(t, g.stopProgress)
+	total := reports.count()
+	_, final, err := runstats.Decode("sim-load", reports.last(), reports.lastBody())
+	require.NoError(t, err)
+	require.False(t, final.Interim)
+	require.Equal(t, total, reports.count(), "nothing is sent after the run stops")
 }
 
 // Without its Rack name the observer cannot say who it is, so it sends nothing

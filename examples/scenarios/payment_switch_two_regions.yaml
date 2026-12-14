@@ -28,12 +28,12 @@ gears:
     type: "codec_iso8583"
     deploy: "rack-east"
     config:
-      spec_path: "specs/switch_v87.yaml"
+      spec_path: "examples/specs/iso8583-v87-ascii.yaml"
       direction: "decode"
       on_error: "reject"
 
   - name: "conductor-east"
-    type: "conductor"          # [Roadmap]
+    type: "conductor"
     deploy: "rack-east"
     config:
       # This Conductor's name in the mesh. Stamped in-band (conductor.origin)
@@ -42,7 +42,7 @@ gears:
       origin: "east"
       # Correlation engine (valet). One store per Conductor.
       valet:
-        store: "memory"          # memory | local_durable [Roadmap] | shared
+        store: "memory"          # memory only; local_durable and shared are [Roadmap]
         default_ttl: "30s"       # open-ticket timeout (transaction deadline)
         retain_after_close: "5s" # replay window for a lost-response retransmission
       # The tuple that identifies one transaction (never a bare STAN, which wraps
@@ -76,7 +76,7 @@ gears:
   - name: "encode-scheme-a-east"
     type: "codec_iso8583"
     deploy: "rack-east"
-    config: { spec_path: "specs/switch_v87.yaml", direction: "encode", on_error: "reject" }
+    config: { spec_path: "examples/specs/iso8583-v87-ascii.yaml", direction: "encode", on_error: "reject" }
 
   - name: "uplink-scheme-a-east"
     type: "io_iso8583"
@@ -99,7 +99,7 @@ gears:
   - name: "encode-scheme-a2-east"
     type: "codec_iso8583"
     deploy: "rack-east"
-    config: { spec_path: "specs/switch_v87.yaml", direction: "encode", on_error: "reject" }
+    config: { spec_path: "examples/specs/iso8583-v87-ascii.yaml", direction: "encode", on_error: "reject" }
 
   - name: "uplink-scheme-a2-east"
     type: "io_iso8583"
@@ -120,7 +120,7 @@ gears:
   - name: "encode-scheme-b-east"
     type: "codec_iso8583"
     deploy: "rack-east"
-    config: { spec_path: "specs/switch_v87.yaml", direction: "encode", on_error: "reject" }
+    config: { spec_path: "examples/specs/iso8583-v87-ascii.yaml", direction: "encode", on_error: "reject" }
 
   - name: "uplink-scheme-b-east"
     type: "io_iso8583"
@@ -146,17 +146,17 @@ gears:
   - name: "decode-scheme-a-east"
     type: "codec_iso8583"
     deploy: "rack-east"
-    config: { spec_path: "specs/switch_v87.yaml", direction: "decode", on_error: "reject" }
+    config: { spec_path: "examples/specs/iso8583-v87-ascii.yaml", direction: "decode", on_error: "reject" }
 
   - name: "decode-scheme-b-east"
     type: "codec_iso8583"
     deploy: "rack-east"
-    config: { spec_path: "specs/switch_v87.yaml", direction: "decode", on_error: "reject" }
+    config: { spec_path: "examples/specs/iso8583-v87-ascii.yaml", direction: "decode", on_error: "reject" }
 
   - name: "encode-replies-east"
     type: "codec_iso8583"
     deploy: "rack-east"
-    config: { spec_path: "specs/switch_v87.yaml", direction: "encode", on_error: "reject" }
+    config: { spec_path: "examples/specs/iso8583-v87-ascii.yaml", direction: "encode", on_error: "reject" }
 
   # Exception path: the Conductor emits the ORIGINAL structured message on its
   # `error` port (never an authored message), with the reason in metadata
@@ -211,12 +211,12 @@ gears:
     type: "codec_iso8583"
     deploy: "rack-west"
     config:
-      spec_path: "specs/switch_v87.yaml"
+      spec_path: "examples/specs/iso8583-v87-ascii.yaml"
       direction: "decode"
       on_error: "reject"
 
   - name: "conductor-west"
-    type: "conductor"          # [Roadmap]
+    type: "conductor"
     deploy: "rack-west"
     config:
       origin: "west"
@@ -243,7 +243,7 @@ gears:
   - name: "encode-scheme-a-west"
     type: "codec_iso8583"
     deploy: "rack-west"
-    config: { spec_path: "specs/switch_v87.yaml", direction: "encode", on_error: "reject" }
+    config: { spec_path: "examples/specs/iso8583-v87-ascii.yaml", direction: "encode", on_error: "reject" }
 
   - name: "uplink-scheme-a-west"
     type: "io_iso8583"
@@ -264,7 +264,7 @@ gears:
   - name: "encode-scheme-b-west"
     type: "codec_iso8583"
     deploy: "rack-west"
-    config: { spec_path: "specs/switch_v87.yaml", direction: "encode", on_error: "reject" }
+    config: { spec_path: "examples/specs/iso8583-v87-ascii.yaml", direction: "encode", on_error: "reject" }
 
   - name: "uplink-scheme-b-west"
     type: "io_iso8583"
@@ -286,17 +286,17 @@ gears:
   - name: "decode-scheme-a-west"
     type: "codec_iso8583"
     deploy: "rack-west"
-    config: { spec_path: "specs/switch_v87.yaml", direction: "decode", on_error: "reject" }
+    config: { spec_path: "examples/specs/iso8583-v87-ascii.yaml", direction: "decode", on_error: "reject" }
 
   - name: "decode-scheme-b-west"
     type: "codec_iso8583"
     deploy: "rack-west"
-    config: { spec_path: "specs/switch_v87.yaml", direction: "decode", on_error: "reject" }
+    config: { spec_path: "examples/specs/iso8583-v87-ascii.yaml", direction: "decode", on_error: "reject" }
 
   - name: "encode-replies-west"
     type: "codec_iso8583"
     deploy: "rack-west"
-    config: { spec_path: "specs/switch_v87.yaml", direction: "encode", on_error: "reject" }
+    config: { spec_path: "examples/specs/iso8583-v87-ascii.yaml", direction: "encode", on_error: "reject" }
 
   - name: "decline-builder-west"
     type: "bento"

@@ -5,87 +5,155 @@
 
 <p align="center">
   <a href="https://fluxrig.org">
-    <img src="https://fluxrig.org/assets/fluxrig_logo.svg" alt="fluxrig Logo" width="600">
+    <img src="https://fluxrig.org/assets/fluxrig_logo.svg" alt="fluxrig logo" width="600">
   </a>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
-  <img src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white" alt="Go Version">
-  <a href="https://github.com/jaab-tech/fluxrig/releases"><img src="https://img.shields.io/github/v/tag/jaab-tech/fluxrig?label=Version&color=green" alt="Version"></a>
+  <img src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white" alt="Go version">
+  <a href="https://fluxrig.org/docs/changelog"><img src="https://img.shields.io/github/v/tag/jaab-tech/fluxrig?label=version&color=green" alt="Version"></a>
 </p>
 
-> **The connectivity and protocol orchestration platform for distributed mission-critical infrastructure.**
+**Chain the blocks. Orchestrate the flow.**
 
-**fluxrig** is an open-source engine designed to route, transform, and monitor data streams across heterogeneous environments. Whether you are modernizing legacy payment systems (ISO8583), orchestrating industrial IoT fleets (Modbus/MQTT), or building high-speed microservice bridges (JSON/Protobuf), **fluxrig** provides a unified control plane to harmonize your data flow.
+fluxrig builds protocol flows from blocks that each do one job. One YAML file
+chains them, and a control plane orchestrates the chains across your sites over
+NATS JetStream. Payments come first, it is already useful for other protocols,
+and Robot Framework tests it. Apache 2.0, written in Go.
 
-## Key Capabilities
+## A flow is a chain of blocks
 
-*   **Protocol Agnostic**: Native support for ISO8583, JSON, XML, Protobuf, and raw binary protocols.
-*   **Edge resilience**: A Rack keeps its identity and last scenario in local state, reconnects to the Mixer by itself after an outage, keeps running the flows that stay inside it, and can start without the Mixer.
-*   **Unified Control**: A centralized Mixer for fleet-wide policy, identity management, and real-time telemetry.
-*   **High-Fidelity Observability**: Native OpenTelemetry (OTel) integration for deep tracing and metrics without sidecars.
-*   **Extensible Logic**: Custom processing modules (Gears) written in Go or WebAssembly (Wasm).
+Each block does one job. Chain blocks in YAML to build a flow, and swap a block to
+change it, with no code to write. Payments come first: these three chains ship as
+example files, each with a tutorial that walks through it:
 
-## Core Architecture
+| Flow | The chain | Example |
+|:--|:--|:--|
+| [A card payment switch](https://fluxrig.org/docs/tutorials/payment-switch-conductor) | terminals in → decode ISO 8583 → route by BIN → encode → out to a scheme | [`payment_switch_two_regions.yaml`](examples/scenarios/payment_switch_two_regions.yaml) |
+| [A bill payment from a terminal onto a real-time rail](https://fluxrig.org/docs/tutorials/iso8583_iso20022_bridge) | terminals in → decode ISO 8583 → translate → encode pacs.008 → out to the rail | [`billpay_rtp.yaml`](examples/scenarios/billpay_rtp.yaml) |
+| [An authorization enriched with a network signal](https://fluxrig.org/docs/tutorials/roaming-enrichment) | scheme in → decode ISO 8583 → ask the operator over HTTP → keep context for the reply → out to the authorizer | [`roaming_enrichment.yaml`](examples/scenarios/roaming_enrichment.yaml) |
 
-fluxrig uses a modular architecture inspired by the precision of a **Recording Studio** and the scale of a **Live Event Stage**:
+### Already useful beyond payments
 
-1.  **The Mixer**: The central Front of House (FOH) control plane and entity registry.
-2.  **The Rack**: The edge node that hosts and executes processing logic (Gears).
-3.  **The Gear**: Modular units of logic (codecs, adapters, transformations) that run inside a Rack.
+Only the ISO 8583 and ISO 20022 blocks are about payments. Everything else works the same for any traffic: orchestration across sites, persisted wires, telemetry, the audit trail, failover and the Robot Framework suites.
 
-## Getting Started
+- [Bento](https://warpstreamlabs.github.io/bento/) connects HTTP clients and servers, WebSocket, TCP, UDP and Unix sockets, files and CSV, with Bloblang to map and transform. Plain TCP with delimiters and your own decoding in WebAssembly cover the rest.
+- Every message travels between blocks in one envelope encoded in CBOR, whatever protocol it arrived in, so a chain mixes protocols freely.
+- A node sits today behind what already terminates other protocols: an [IoT](https://fluxrig.org/docs/use_cases/iot) network server or an [industrial](https://fluxrig.org/docs/use_cases/industrial) gateway that publishes over TCP, HTTP or WebSocket, a webhook, an internal API. The [quickstart](https://fluxrig.org/docs/tutorials/quickstart) runs a flow with no payment in it. Direct Modbus, LoRaWAN and Zigbee gears are on the [roadmap](https://fluxrig.org/docs/reference/gears/overview#roadmap).
 
-> [!TIP]
-> Want to see it in action immediately? Check out the **[5-Minute Quickstart](https://fluxrig.org/docs/tutorials/quickstart)** guide!
+## Orchestrated from one place
 
-### Prerequisites
-*   **Go 1.26+**
-*   **Make**
-*   **GCC/Clang** (Required for Mixer/DuckDB)
-*   **swag** (Regenerates the Mixer's OpenAPI spec during the build):
-    `go install github.com/swaggo/swag/cmd/swag@v1.16.6`
-*   **golangci-lint** (For contributors)
+One YAML file places every chain on the node that runs it:
 
-### 1. Build from source
+- The control plane keeps the file and sends each node the chains it runs.
+- Change the file and the running nodes start and stop blocks to match it.
+- Telemetry from every block comes back to the control plane.
+- While the control plane is away, a node keeps running the chains that need nothing outside it.
+- Wires between nodes need the bus. Run your own NATS cluster and several control planes, and no single one of them is needed.
+
+<p align="center">
+  <a href="https://fluxrig.org/docs/tutorials/payment-switch-conductor">
+    <img src=".github/readme/payment_switch_topology.png" alt="Topology of a payment switch in two regions, generated from its scenario by fluxrig scenario viz" width="900">
+  </a>
+  <br>
+  <em>A payment switch with one edge node in each of two regions and the control plane in green, drawn by <code>fluxrig scenario viz</code> from its YAML file.</em>
+</p>
+
+In the code and the docs, a block is a **Gear**, an edge node is a **Rack**, the
+control plane is the **Mixer**, and the YAML file is a **scenario**.
+
+## What ships today
+
+| Gear (`type:` in a scenario) | What it does | Read more |
+|:--|:--|:--|
+| `io_iso8583`, `codec_iso8583` | ISO 8583 over TCP with length-prefixed framing, parsed by a spec file: a new dialect is a YAML file, not a code change | [Gears](https://fluxrig.org/docs/reference/gears/overview) |
+| `codec_iso20022`, `translate` | An ISO 8583 financial request becomes a `pacs.008` credit transfer, and the `pacs.002` status becomes an ISO 8583 response | [Bridge ISO 8583 and ISO 20022](https://fluxrig.org/docs/tutorials/iso8583_iso20022_bridge) |
+| `conductor` | Routes each request by its fields, a BIN for example, and returns every reply to the connection that sent it | [Build a payment switch](https://fluxrig.org/docs/tutorials/payment-switch-conductor) |
+| `coatcheck` | Parks values on the request path and restores the same values on the reply, in a NATS key-value bucket any Rack can read | [Coat check](https://fluxrig.org/docs/reference/gears/coatcheck) |
+| `io_tcp`, `bento` | Delimited TCP, and Bento for HTTP, WebSocket, sockets, files and CSV | [Gears](https://fluxrig.org/docs/reference/gears/overview) |
+| `wasm` | Your own logic in WebAssembly, as a filter | [A gear in Zig](https://fluxrig.org/docs/tutorials/building_wasm_gears_zig) |
+| `observer` (experimental) | Watches requests and replies pass, unchanged, and measures the round trip | [Observer](https://fluxrig.org/docs/reference/gears/observer) |
+
+The platform around the gears:
+
+- **Audit trail** (optional): the Mixer records control-plane changes and test evidence in signed, hash-chained seals that a reader can verify. [Audit trail](https://fluxrig.org/docs/reference/platform/audit-trail).
+- **Several Mixers**: a write lease picks the Mixer that writes, and another takes over when it stops. [Verify failover in a lab](https://fluxrig.org/docs/tutorials/ha-failover-lab).
+- **Telemetry**: OpenTelemetry is built into both binaries, with no sidecar.
+
+## Built on NATS
+
+NATS JetStream is the base everything else stands on:
+
+- A Rack connects outbound to the bus. The Mixer never opens a connection to a Rack.
+- Wires between Racks are JetStream streams: a message is persisted before it is acknowledged, and delivered at least once.
+- Because the bus persists messages, a bus that carries card data is in scope for [PCI DSS](https://www.pcisecuritystandards.org/) like any other store of it. fluxrig does not tokenize card data.
+- The registry, the coat check and the scenario store are key-value buckets on the bus.
+- Telemetry and the audit trail reach the Mixer over the bus.
+- The Mixer embeds a NATS server. Several Mixers, client certificates and a user for each Rack use a NATS cluster you run. See [high availability](https://fluxrig.org/docs/reference/platform/high-availability).
+
+A Rack starts from its own identity when the Mixer is away, and keeps running what stays inside it.
+
+## Run it
+
+You need Go 1.27.5 or later, make, a C compiler (the Mixer stores its telemetry in DuckDB), and swag, which regenerates the Mixer's OpenAPI spec during the build:
+
+```bash
+go install github.com/swaggo/swag/cmd/swag@v1.16.6
+```
+
+`make build-bin` builds the binaries. `make build` also runs the linters first, so it needs [golangci-lint](https://golangci-lint.run/) too. Build the binaries, then start a Mixer with the getting-started scenario and a Rack beside it. The Mixer does not start without an API token. The Rack does not need it:
+
 ```bash
 git clone https://github.com/jaab-tech/fluxrig.git
 cd fluxrig
-make build
-```
-
-### 2. Start the Control Plane
-```bash
-# Starts the Mixer and imports the getting_started scenario
+make build-bin
+export FLUXRIG_API_AUTH_TOKEN=$(openssl rand -hex 16)
 ./bin/fluxrig-mixer --auto-adopt examples/scenarios/getting_started.yaml
 ```
 
-### 3. Connect an Edge Node
-Open a new terminal and start the Rack:
+In a second terminal:
+
 ```bash
 ./bin/fluxrig rack
 ```
 
-For the complete breakdown of this topology, how the declarative `bento` configuration works, and how to query the real-time telemetry, please follow the **[5-Minute Quickstart](https://fluxrig.org/docs/tutorials/quickstart)**.
+The Rack then prints a JSON message every two seconds:
 
-### Automated Testing
-For complete end-to-end working topologies, refer to our automated test suites:
-*   **[test/e2e/](test/e2e/)**: High-fidelity Go-based integration scenarios (ISO8583, Telemetry, TLS).
-*   **[test/robot/](test/robot/)**: Comprehensive acceptance tests and performance benchmarks.
+```text
+{"flux_id":"...","metrics":{"cpu_pct":42,"mem_mb":1024},"message":"Hello from fluxrig Getting Started!"}
+```
+
+The [quickstart](https://fluxrig.org/docs/tutorials/quickstart) explains what runs, how the `bento` configuration works, and how to read the telemetry.
+
+fluxrig is before 1.0 and follows [Semantic Versioning](https://semver.org/), so a minor version can change the scenario format or the API. The [changelog](https://fluxrig.org/docs/changelog) lists every change.
+
+## Testing with Robot Framework
+
+The repository carries Robot Framework suites in [`test/robot/`](test/robot/). Each suite starts a real Mixer and Racks and drives protocol traffic through them: functional cases, load, and chaos, with Toxiproxy cutting links mid-load. `make` builds the binaries first:
+
+```bash
+make test-robot             # the functional suites
+make test-robot-conductor   # the payment switch under load and chaos
+```
+
+One result, with the conditions that produced it: **9,000 transactions from 60 terminals, 0 replies cross-wired, 0 failed**, at about 1,000 transactions a second with a p99 of about 110 ms. With one scheme link cut mid-load, only that scheme's BIN fell back to declines, no reply went to the wrong terminal, and approvals came back when the link did.
+
+That is one run of `make test-robot-conductor` on an Apple M2 (8 cores): one machine over loopback, simulators sharing the CPU, telemetry on, commit `cac3432`, 2026-07-30. It is evidence of correctness under load, not a capacity benchmark. [The run and its caveats](https://fluxrig.org/docs/tutorials/payment-switch-conductor#results-from-a-real-run).
+
+[Robot Framework testing](https://fluxrig.org/docs/tutorials/iso8583_robot_suite) shows how to write a suite. `make regression` runs the shell-based end-to-end scenarios in [`test/e2e/`](test/e2e/).
+
+### Traffic from the spec
+
+The spec that parses a message can also produce and answer it. The `sim_source` and `sim_responder` gears generate load and play the authorizer, and the `observer` gear above measures the round trips. The two simulation gears are commercial: they live in [fluxrig-ent](https://github.com/jaab-tech/fluxrig-ent) under the Business Source License 1.1, free to read, copy and use non-production. See [Traffic from the spec](https://fluxrig.org/docs/tutorials/simulation).
 
 ## Documentation
 
-Full documentation, including architecture guides and Gear references, is available at **[fluxrig.org/docs](https://fluxrig.org/docs)**.
+Everything is at [fluxrig.org/docs](https://fluxrig.org/docs): the [architecture](https://fluxrig.org/docs/architecture/overview), the [gear reference](https://fluxrig.org/docs/reference/gears/overview), the [tutorials](https://fluxrig.org/docs/tutorials), and the [changelog](https://fluxrig.org/docs/changelog), which carries the release notes.
 
 ## Contributing
 
-We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) and [Code of Conduct](CODE_OF_CONDUCT.md).
-
-## Community
-
-*   **Discussions**: [GitHub Discussions](https://github.com/jaab-tech/fluxrig/discussions) — Questions, ideas, announcements.
-*   **Discord**: Join our engineering community on [Discord](https://discord.gg/drwSCCWFV7).
+See the [contributing guide](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Questions and help are on [Discord](https://discord.gg/drwSCCWFV7).
 
 ## Acknowledgments
 

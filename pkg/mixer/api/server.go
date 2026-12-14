@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,6 +40,7 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/record"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/registry/kvstore"
+	"github.com/jaab-tech/fluxrig/pkg/runstats"
 	"github.com/jaab-tech/fluxrig/pkg/security"
 	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 	"github.com/jaab-tech/fluxrig/pkg/version"
@@ -87,6 +89,9 @@ type Server struct {
 	sink *record.SinkReader
 	// recordMetrics counts writes, queries, and verification failures.
 	recordMetrics *record.Metrics
+
+	// sessions are the browser sessions that POST /api/v1/session made.
+	sessions sessions
 }
 
 // SetRecordSink gives verification the reader of the object sink. Called once
@@ -187,7 +192,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/config", s.handleConfig)
 	mux.HandleFunc("GET /api/v1/racks", s.handleRacks)
-	mux.HandleFunc("DELETE /api/v1/racks/{id}", s.handleRackAction)
+	mux.HandleFunc("DELETE /api/v1/racks/{id}", s.handleRackRemove)
 	mux.HandleFunc("POST /api/v1/racks/{id}/{action}", s.handleRackAction)
 	mux.HandleFunc("GET /api/v1/telemetry/{type}", s.handleTelemetry)
 	mux.HandleFunc("GET /api/v1/records", s.handleRecords)
@@ -199,6 +204,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/scenario/active", s.handleScenarioActive)
 	mux.HandleFunc("GET /api/v1/topology/status", s.handleTopologyStatus)
 	mux.HandleFunc("GET /api/v1/topology/list", s.handleTopologyList)
+	mux.HandleFunc("GET /api/v1/topology/calm", s.handleTopologyCalm)
+	mux.HandleFunc("GET /api/v1/scenario/active/gears/{gear}/spec/doc", s.handleGearSpecDoc)
 	mux.HandleFunc("POST /api/v1/wasm/import", s.handleWasmImport)
 	mux.HandleFunc("GET /api/v1/wasm/catalog", s.handleWasmCatalog)
 	mux.HandleFunc("GET /api/v1/wasm/keys", s.handleWasmKeys)
@@ -208,6 +215,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/gears/{type}", s.handleGearManifest)
 	mux.HandleFunc("GET /api/v1/specs", s.handleSpecs)
 	mux.HandleFunc("POST /api/v1/specs", s.handleSpecUpload)
+	mux.HandleFunc("POST /api/v1/scenarios", s.handleScenarioUpload)
+	mux.HandleFunc("POST /api/v1/scenarios/validate", s.handleScenarioValidate)
+	mux.HandleFunc("GET /api/v1/scenarios", s.handleScenarioList)
+	mux.HandleFunc("GET /api/v1/scenarios/{name}", s.handleScenarioHistory)
+	mux.HandleFunc("GET /api/v1/scenarios/{name}/{tag}", s.handleScenarioSource)
+	mux.HandleFunc("POST /api/v1/scenarios/{name}/{tag}/activate", s.handleScenarioActivate)
 	mux.HandleFunc("GET /api/v1/specs/{name}", s.handleSpecHistory)
 	mux.HandleFunc("GET /api/v1/specs/{name}/{tag}", s.handleSpecSource)
 	mux.HandleFunc("GET /api/v1/specs/{name}/{tag}/doc", s.handleSpecDoc)
@@ -218,7 +231,18 @@ func (s *Server) Handler() http.Handler {
 	// Swagger UI
 	mux.Handle("/swagger/", httpSwagger.WrapHandler)
 
-	return s.authMiddleware(mux)
+	// The routes of registered extensions sit beside the API, each behind
+	// its own authentication, and get the API past authentication to call it
+	// in process. POST /api/v1/session takes the token in its body.
+	outer := http.NewServeMux()
+	outer.HandleFunc("POST /api/v1/session", s.handleSessionCreate)
+	outer.HandleFunc("GET /api/v1/session", s.handleSessionCheck)
+	outer.HandleFunc("DELETE /api/v1/session", s.handleSessionEnd)
+	s.mountExtensions(outer, mux)
+	// The whole API takes the bearer token or a browser session. A write made
+	// with a session must also send the console header.
+	outer.Handle("/", s.sessionAuth(mux))
+	return outer
 }
 
 // authMiddleware requires "Authorization: Bearer <api.auth_token>" on every
@@ -444,6 +468,19 @@ func (s *Server) handleRacks(w http.ResponseWriter, r *http.Request) {
 	}
 	// POST: Manual Registration (if needed)
 	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+}
+
+// handleRackRemove godoc
+// @Summary Remove a Rack
+// @Description Removes a Rack from the registry. The Rack is named by its machine ID or by its name. The same handler as the other Rack actions answers it, so the removal is recorded in the audit trail as "rack.remove".
+// @Tags registry
+// @Produce json
+// @Param id path string true "Rack machine ID or name"
+// @Success 200 {object} ActionResponse
+// @Failure 404 {string} string "Rack not found"
+// @Router /racks/{id} [delete]
+func (s *Server) handleRackRemove(w http.ResponseWriter, r *http.Request) {
+	s.handleRackAction(w, r)
 }
 
 // handleRackAction godoc
@@ -894,31 +931,9 @@ func (s *Server) handleScenarioImport(w http.ResponseWriter, r *http.Request) {
 
 	// Activate if requested and not dry-run
 	if shouldActivate && !dryRun {
-		if err := s.scenarioCtrl.Activate(r.Context(), name); err != nil {
-			if errors.Is(err, controller.ErrNoRackReached) {
-				// The scenario is active; delivery to a still-disconnected Rack
-				// is pending, not failed, and a Rack that enrolls afterwards
-				// still gets it. Neither a client nor a server fault.
-				slog.Info("Activated with no Rack currently reachable", "scenario", name, "detail", err)
-				s.emit(r.Context(), record.Event{Action: "scenario.activate", Object: name,
-					Outcome: "pending_delivery", Reason: "no Rack currently reachable"})
-				http.Error(w, fmt.Sprintf("Imported and active, but not yet delivered: %v", err), http.StatusAccepted)
-				return
-			}
-
-			// A deploy target that is not an active Rack is a state the caller can
-			// fix by enrolling it, not a fault of the Mixer. A control write
-			// with no lease holder is retryable, not a server fault.
-			status := http.StatusInternalServerError
-			if errors.Is(err, controller.ErrUnknownDeployTarget) {
-				status = http.StatusConflict
-			}
-			status = errorStatus(err, status)
-			slog.Error("Activation failed", "scenario", name, "error", err)
-			http.Error(w, fmt.Sprintf("Imported but activation failed: %v", err), status)
+		if s.activateScenario(w, r, name, name, nil, "Imported") {
 			return
 		}
-		s.emit(r.Context(), record.Event{Action: "scenario.activate", Object: name})
 	}
 
 	w.WriteHeader(http.StatusOK)
@@ -932,6 +947,40 @@ func (s *Server) handleScenarioImport(w http.ResponseWriter, r *http.Request) {
 		resp.Status = "imported_and_activated"
 	}
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// activateScenario activates a scenario by name, and writes the answer when the
+// activation did not complete: 202 when it is active but not yet delivered, and
+// the error otherwise. stored is how the answer says the scenario was kept ("Imported"
+// or "Stored"). object and attrs are what the audit record names. It reports
+// whether it wrote an answer.
+func (s *Server) activateScenario(w http.ResponseWriter, r *http.Request, name, object string, attrs map[string]string, stored string) bool {
+	if err := s.scenarioCtrl.Activate(r.Context(), name); err != nil {
+		if errors.Is(err, controller.ErrNoRackReached) {
+			// The scenario is active; delivery to a still-disconnected Rack
+			// is pending, not failed, and a Rack that enrolls afterwards
+			// still gets it. Neither a client nor a server fault.
+			slog.Info("Activated with no Rack currently reachable", "scenario", name, "detail", err)
+			s.emit(r.Context(), record.Event{Action: "scenario.activate", Object: object, Attrs: attrs,
+				Outcome: "pending_delivery", Reason: "no Rack currently reachable"})
+			http.Error(w, fmt.Sprintf("%s and active, but not yet delivered: %v", stored, err), http.StatusAccepted)
+			return true
+		}
+
+		// A deploy target that is not an active Rack is a state the caller can
+		// fix by enrolling it, not a fault of the Mixer. A control write
+		// with no lease holder is retryable, not a server fault.
+		status := http.StatusInternalServerError
+		if errors.Is(err, controller.ErrUnknownDeployTarget) {
+			status = http.StatusConflict
+		}
+		status = errorStatus(err, status)
+		slog.Error("Activation failed", "scenario", name, "error", err)
+		http.Error(w, fmt.Sprintf("%s but activation failed: %v", stored, err), status)
+		return true
+	}
+	s.emit(r.Context(), record.Event{Action: "scenario.activate", Object: object, Attrs: attrs})
+	return false
 }
 
 // handleScenarioActive godoc
@@ -1312,11 +1361,22 @@ type SimControlArgs struct {
 	From  float64 `json:"from,omitempty"`
 	To    float64 `json:"to,omitempty"`
 	Over  string  `json:"over,omitempty"`
+	// RunID names the run that a start opens, for a gear that controls runs
+	// (sim_load): it is used instead of the run id the gear is configured with,
+	// so every start is a run of its own. Letters, digits, "-" and "_", at most 64.
+	RunID string `json:"run_id,omitempty" example:"smoke-20261209-1"`
+	// TestCase names the test case a start runs, instead of the active one of
+	// the gear's configuration.
+	TestCase string `json:"test_case,omitempty" example:"smoke"`
 }
+
+// runIDPattern is what a run id may be: it ends the NATS subject that the
+// evidence of the run is filed under, so it is one token.
+var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 // handleSimControl godoc
 // @Summary Simulator control
-// @Description Sends a start, stop, rate, or reset command to a named gear and waits for it to acknowledge receiving the command. The gear must be running on an enrolled Rack and subscribed to its control plane; the response reflects delivery, not that the gear finished acting on the command.
+// @Description Sends a start, stop, rate, or reset command to a named gear and waits for it to acknowledge receiving the command. The gear must be running on an enrolled Rack and subscribed to its control plane; the response reflects delivery, not that the gear finished acting on the command. A start also carries the URN and the hash of the active scenario when it is one of the content store, so a run can say what it ran against; run_id and test_case select the run and its test case on a gear that controls runs.
 // @Tags control
 // @Accept json
 // @Produce json
@@ -1367,6 +1427,25 @@ func (s *Server) handleSimControl(w http.ResponseWriter, r *http.Request) {
 		}
 		if args.Seed != 0 {
 			cmd.Args["seed"] = fmt.Sprintf("%d", args.Seed)
+		}
+		if args.RunID != "" {
+			if !runIDPattern.MatchString(args.RunID) {
+				http.Error(w, `run_id must be letters, digits, "-" and "_", at most 64`, http.StatusBadRequest)
+				return
+			}
+			cmd.Args[runstats.RunKey] = args.RunID
+		}
+		if args.TestCase != "" {
+			if len(args.TestCase) > 128 {
+				http.Error(w, "test_case is longer than 128 characters", http.StatusBadRequest)
+				return
+			}
+			cmd.Args[runstats.TestCaseKey] = args.TestCase
+		}
+		// The scenario the run is made against, as the activation recorded it.
+		if urn, hash := s.activeScenarioIdentity(r.Context()); urn != "" {
+			cmd.Args[runstats.ScenarioURNKey] = urn
+			cmd.Args[runstats.ScenarioHashKey] = hash
 		}
 	case "stop":
 		cmd = ctrl.Command{

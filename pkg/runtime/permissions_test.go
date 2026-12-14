@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/jaab-tech/fluxrig/pkg/bus"
 	"github.com/jaab-tech/fluxrig/pkg/gears"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/sdk"
@@ -49,11 +50,14 @@ func TestRackPermissions_EachRackGetsItsOwn(t *testing.T) {
 		assert.NotContains(t, b.Publish, s)
 	}
 	// rack-b reads rack-a's server events through its own durable reader, and
-	// consumes the wire from rack-a.
+	// consumes the wire from rack-a through the durable consumer of that wire.
+	wire := bus.WireConsumerName("rack-b", "flux.msg.rack-a.cc_store.out", "module.in")
 	for _, s := range []string{
 		"$JS.API.CONSUMER.CREATE.flux-events.rack-b_on_connect_server_io.flux.evt.conn.rack-a.server_io",
 		"$JS.API.CONSUMER.MSG.NEXT.flux-events.rack-b_on_connect_server_io",
-		"$JS.API.CONSUMER.CREATE.flux-msg.*.flux.msg.rack-a.cc_store.out",
+		"$JS.API.CONSUMER.CREATE.flux-msg." + wire + ".flux.msg.rack-a.cc_store.out",
+		"$JS.API.CONSUMER.INFO.flux-msg." + wire,
+		"$JS.API.CONSUMER.RESET.flux-msg." + wire,
 		// the sync probe on the wire it consumes
 		"flux.msg.rack-a.cc_store.out",
 		"$JS.API.STREAM.INFO.KV_modules",

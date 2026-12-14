@@ -45,7 +45,7 @@ const docTemplate = `{
         },
         "/control/sim/{action}": {
             "post": {
-                "description": "Sends a start, stop, rate, or reset command to a named gear and waits for it to acknowledge receiving the command. The gear must be running on an enrolled Rack and subscribed to its control plane; the response reflects delivery, not that the gear finished acting on the command.",
+                "description": "Sends a start, stop, rate, or reset command to a named gear and waits for it to acknowledge receiving the command. The gear must be running on an enrolled Rack and subscribed to its control plane; the response reflects delivery, not that the gear finished acting on the command. A start also carries the URN and the hash of the active scenario when it is one of the content store, so a run can say what it ran against; run_id and test_case select the run and its test case on a gear that controls runs.",
                 "consumes": [
                     "application/json"
                 ],
@@ -261,6 +261,41 @@ const docTemplate = `{
                 }
             }
         },
+        "/racks/{id}": {
+            "delete": {
+                "description": "Removes a Rack from the registry. The Rack is named by its machine ID or by its name. The same handler as the other Rack actions answers it, so the removal is recorded in the audit trail as \"rack.remove\".",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "registry"
+                ],
+                "summary": "Remove a Rack",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Rack machine ID or name",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.ActionResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Rack not found",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
         "/racks/{id}/{action}": {
             "post": {
                 "description": "Perform actions on Racks (Approve, Suspend, Activate, Remove, Log-Level). Note: This single endpoint handles multiple actions for simplicity in this Alpha version.",
@@ -350,6 +385,12 @@ const docTemplate = `{
                         "type": "integer",
                         "description": "Maximum entries",
                         "name": "limit",
+                        "in": "query"
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "When the limit is reached, keep the latest matching entries and not the first",
+                        "name": "latest",
                         "in": "query"
                     }
                 ],
@@ -557,6 +598,66 @@ const docTemplate = `{
                 }
             }
         },
+        "/scenario/active/gears/{gear}/spec/doc": {
+            "get": {
+                "description": "Renders, for a person, the messages and the data elements of the spec that a gear of the active scenario names in its configuration (spec_path, or spec). The spec is read from the store when the scenario names it as name:tag or by hash, and from a file where the Mixer runs when it names a path inside that directory. The complete variant, which includes what the spec marks ` + "`" + `scope: private` + "`" + `, is the default: this route requires the API token or a session.",
+                "produces": [
+                    "text/html",
+                    "text/plain"
+                ],
+                "tags": [
+                    "specs"
+                ],
+                "summary": "The protocol reference of the spec a gear uses",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Name of the gear in the active scenario",
+                        "name": "gear",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "html (default) or markdown",
+                        "name": "format",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "complete (default) or public",
+                        "name": "scope",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "the protocol reference",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "400": {
+                        "description": "unknown scope or format",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "404": {
+                        "description": "no active scenario, no such gear, the gear names no spec, or the spec is not where the Mixer can read it",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "422": {
+                        "description": "the spec does not load",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
         "/scenario/import": {
             "post": {
                 "description": "Upload a YAML scenario definition to update the topology.",
@@ -626,6 +727,411 @@ const docTemplate = `{
                     },
                     "503": {
                         "description": "No Mixer holds the write lease, or the cluster cannot answer yet: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios": {
+            "get": {
+                "description": "Every version of every scenario, by name and then newest first, with its hash. The version that the Mixer runs as its active scenario has \"active\": true.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "List the scenarios in the content store",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/api.ScenarioSummary"
+                            }
+                        }
+                    },
+                    "501": {
+                        "description": "this store holds no scenarios in the content store",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "description": "Validates the scenario and its gear configs, then files it under name:tag. The scenario declares its meta.name and meta.version; the query parameters override them. The name is normalised as the registry names a scenario: a character outside letters, digits, \"-\" and \"_\" becomes \"_\" (so \"Getting Started\" is filed as \"Getting_Started\"). A tag that already names other content is refused: change the version. In a cluster the upload goes to the lease holder, which files it in the shared store. A store that holds no scenarios answers 501.",
+                "consumes": [
+                    "application/yaml"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "Upload a scenario into the content store",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Name to file under. Overrides meta.name.",
+                        "name": "name",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag (e.g. v1.0.0). Overrides meta.version.",
+                        "name": "tag",
+                        "in": "query"
+                    },
+                    {
+                        "description": "The scenario document, as YAML",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/api.ScenarioUploaded"
+                        }
+                    },
+                    "400": {
+                        "description": "the scenario does not validate",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "409": {
+                        "description": "name:tag already names other content",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "413": {
+                        "description": "larger than mixer.max_payload_size",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "this store holds no scenarios in the content store",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "no spec store, or the store is unavailable: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios/validate": {
+            "post": {
+                "description": "Runs the checks of the upload (YAML, structure, wires, gear configs, name and version, a version that already names other content) and reports every finding with the line it is about. It also warns of what an upload accepts but an activation would refuse, or that looks wrong: a Rack that is not active, a gear type this Mixer does not know, a wire to a port a gear does not declare, a spec that is not in the store. Nothing is stored or changed. The structure checks stop at the first error; the others report all they find. The answer is 200 whether the document is valid or not.",
+                "consumes": [
+                    "application/yaml"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "Check a scenario document without storing it",
+                "parameters": [
+                    {
+                        "description": "The scenario document, as YAML",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.ScenarioValidation"
+                        }
+                    },
+                    "413": {
+                        "description": "larger than mixer.max_payload_size",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios/{name}": {
+            "get": {
+                "description": "Every version of one scenario in the content store, newest first, with its hash. The name is normalised as an upload normalises it.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "List the versions of a scenario",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Scenario name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/api.ScenarioSummary"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario of that name",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios/{name}/{tag}": {
+            "get": {
+                "description": "The scenario document as uploaded, byte for byte.",
+                "produces": [
+                    "text/plain"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "Fetch a stored scenario",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Scenario name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag, or 'latest'",
+                        "name": "tag",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "the scenario document",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario of that name and tag",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "this store holds no scenarios in the content store",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios/{name}/{tag}/activate": {
+            "post": {
+                "description": "Activates one version of a scenario in the content store, by its URN. The gear configs are checked as on an import. \"latest\" activates the highest version. The record of the activation names the URN and the hash of the bytes.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "Activate a stored scenario",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Scenario name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag, or 'latest'",
+                        "name": "tag",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.ScenarioActivated"
+                        }
+                    },
+                    "202": {
+                        "description": "active, but not yet delivered: no target Rack was reachable",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "400": {
+                        "description": "the stored scenario does not validate",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario of that name and tag",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "409": {
+                        "description": "a gear deploys to a name that is not an active Rack",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "this store holds no scenarios in the content store",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer, or no Mixer holds the write lease: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/session": {
+            "get": {
+                "description": "Answers {\"active\": true} when the cookie names a live session and {\"active\": false} otherwise, with 200 either way and no credentials.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "session"
+                ],
+                "summary": "Is there a live session",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "active": {
+                                    "type": "boolean"
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "post": {
+                "description": "Turns the API token into a session cookie (HttpOnly, SameSite=Strict) that lasts api.session_ttl. The token is not kept in the browser. A request that changes something and carries the cookie must also send the X-Fluxrig-Console: 1 header.",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "session"
+                ],
+                "summary": "Sign in with the API token",
+                "parameters": [
+                    {
+                        "description": "The API token",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "token": {
+                                    "type": "string"
+                                }
+                            }
+                        }
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "signed in; the cookie is set"
+                    },
+                    "400": {
+                        "description": "the body is not {\\\"token\\\": \\\"...\\\"}",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "401": {
+                        "description": "unauthorized",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Ends the session that the cookie names and clears the cookie. A live session must also send the X-Fluxrig-Console: 1 header. With no live session the answer is the same.",
+                "tags": [
+                    "session"
+                ],
+                "summary": "Sign out",
+                "responses": {
+                    "204": {
+                        "description": "signed out"
+                    },
+                    "403": {
+                        "description": "a live session must send the X-Fluxrig-Console header",
                         "schema": {
                             "type": "string"
                         }
@@ -913,6 +1419,38 @@ const docTemplate = `{
                                 "type": "object",
                                 "additionalProperties": true
                             }
+                        }
+                    }
+                }
+            }
+        },
+        "/topology/calm": {
+            "get": {
+                "description": "The topology of the active scenario (Racks, the gears deployed to them, wires, sockets and the Mixer) as a CALM 1.3 architecture document, the same one that ` + "`" + `fluxrig scenario calm` + "`" + ` writes. A node says what it stands for in metadata.fluxrig (its kind, and the name of the Rack or gear), so a client can show the state of each. Irregularities of the topology, such as a wire to a gear no one defines, are in metadata.fluxrig.problems.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "topology"
+                ],
+                "summary": "The active scenario as a CALM architecture",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/calm.Architecture"
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario is active",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the scenario controller is not ready",
+                        "schema": {
+                            "type": "string"
                         }
                     }
                 }
@@ -1283,6 +1821,11 @@ const docTemplate = `{
                     "type": "string",
                     "example": "rack-01"
                 },
+                "online": {
+                    "description": "Online reports whether a heartbeat arrived within registry.liveness_ttl.\nIt is presence, separate from Status: a suspended Rack can be online and\nan active one offline.",
+                    "type": "boolean",
+                    "example": true
+                },
                 "port": {
                     "description": "Port the Rack listens on.",
                     "type": "integer",
@@ -1300,6 +1843,11 @@ const docTemplate = `{
                     "description": "Status of the rack (active, inactive, pending).",
                     "type": "string",
                     "example": "active"
+                },
+                "version": {
+                    "description": "Version of the Rack's binary.",
+                    "type": "string",
+                    "example": "v0.17.1"
                 }
             }
         },
@@ -1384,7 +1932,7 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "truncated": {
-                    "description": "Truncated reports that the request hit its limit and older matching\nentries were left out.",
+                    "description": "Truncated reports that the request hit its limit and matching entries\nwere left out: the later ones, or the earlier ones with latest=true.",
                     "type": "boolean"
                 }
             }
@@ -1422,6 +1970,27 @@ const docTemplate = `{
                 }
             }
         },
+        "api.ScenarioActivated": {
+            "type": "object",
+            "properties": {
+                "hash": {
+                    "type": "string",
+                    "example": "5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb"
+                },
+                "name": {
+                    "type": "string",
+                    "example": "payment-switch"
+                },
+                "status": {
+                    "type": "string",
+                    "example": "active"
+                },
+                "urn": {
+                    "type": "string",
+                    "example": "payment-switch:v1.0.0"
+                }
+            }
+        },
         "api.ScenarioImportResponse": {
             "type": "object",
             "properties": {
@@ -1437,6 +2006,112 @@ const docTemplate = `{
                 }
             }
         },
+        "api.ScenarioIssue": {
+            "type": "object",
+            "properties": {
+                "line": {
+                    "description": "Line of the document the issue is about, from 1; 0 when it is about the whole.",
+                    "type": "integer",
+                    "example": 12
+                },
+                "message": {
+                    "type": "string",
+                    "example": "wire \"a.out\": target gear \"b\" is not defined"
+                },
+                "severity": {
+                    "type": "string",
+                    "enum": [
+                        "error",
+                        "warning"
+                    ],
+                    "example": "error"
+                }
+            }
+        },
+        "api.ScenarioSummary": {
+            "type": "object",
+            "properties": {
+                "active": {
+                    "description": "Active is set on the version that the Mixer runs as its active scenario.",
+                    "type": "boolean",
+                    "example": true
+                },
+                "hash": {
+                    "type": "string",
+                    "example": "5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb"
+                },
+                "imported_at": {
+                    "type": "string",
+                    "example": "2026-12-08T12:00:00Z"
+                },
+                "latest": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "name": {
+                    "type": "string",
+                    "example": "payment-switch"
+                },
+                "size": {
+                    "type": "integer",
+                    "example": 2048
+                },
+                "tag": {
+                    "type": "string",
+                    "example": "v1.0.0"
+                },
+                "urn": {
+                    "type": "string",
+                    "example": "payment-switch:v1.0.0"
+                }
+            }
+        },
+        "api.ScenarioUploaded": {
+            "type": "object",
+            "properties": {
+                "hash": {
+                    "type": "string",
+                    "example": "5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb"
+                },
+                "name": {
+                    "type": "string",
+                    "example": "payment-switch"
+                },
+                "tag": {
+                    "type": "string",
+                    "example": "v1.0.0"
+                },
+                "urn": {
+                    "type": "string",
+                    "example": "payment-switch:v1.0.0"
+                }
+            }
+        },
+        "api.ScenarioValidation": {
+            "type": "object",
+            "properties": {
+                "issues": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.ScenarioIssue"
+                    }
+                },
+                "name": {
+                    "description": "Name and Tag are what an upload would file the document under.",
+                    "type": "string",
+                    "example": "payment-switch"
+                },
+                "tag": {
+                    "type": "string",
+                    "example": "v1.0.1"
+                },
+                "valid": {
+                    "description": "Valid reports that no issue is an error: the upload would accept it.",
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
         "api.SimControlArgs": {
             "type": "object",
             "properties": {
@@ -1449,11 +2124,21 @@ const docTemplate = `{
                 "over": {
                     "type": "string"
                 },
+                "run_id": {
+                    "description": "RunID names the run that a start opens, for a gear that controls runs\n(sim_load): it is used instead of the run id the gear is configured with,\nso every start is a run of its own. Letters, digits, \"-\" and \"_\", at most 64.",
+                    "type": "string",
+                    "example": "smoke-20261209-1"
+                },
                 "seed": {
                     "type": "integer"
                 },
                 "shape": {
                     "type": "string"
+                },
+                "test_case": {
+                    "description": "TestCase names the test case a start runs, instead of the active one of\nthe gear's configuration.",
+                    "type": "string",
+                    "example": "smoke"
                 },
                 "to": {
                     "type": "number"
@@ -1565,6 +2250,128 @@ const docTemplate = `{
                 }
             }
         },
+        "calm.Architecture": {
+            "type": "object",
+            "properties": {
+                "$schema": {
+                    "type": "string"
+                },
+                "description": {
+                    "type": "string"
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "name": {
+                    "type": "string"
+                },
+                "nodes": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/calm.Node"
+                    }
+                },
+                "relationships": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/calm.Relationship"
+                    }
+                },
+                "unique-id": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.Connects": {
+            "type": "object",
+            "properties": {
+                "destination": {
+                    "$ref": "#/definitions/calm.NodeRef"
+                },
+                "source": {
+                    "$ref": "#/definitions/calm.NodeRef"
+                }
+            }
+        },
+        "calm.Container": {
+            "type": "object",
+            "properties": {
+                "container": {
+                    "type": "string"
+                },
+                "nodes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "calm.Node": {
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string"
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "name": {
+                    "type": "string"
+                },
+                "node-type": {
+                    "type": "string"
+                },
+                "unique-id": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.NodeRef": {
+            "type": "object",
+            "properties": {
+                "node": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.Relationship": {
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string"
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "protocol": {
+                    "type": "string"
+                },
+                "relationship-type": {
+                    "$ref": "#/definitions/calm.RelationshipType"
+                },
+                "unique-id": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.RelationshipType": {
+            "type": "object",
+            "properties": {
+                "composed-of": {
+                    "$ref": "#/definitions/calm.Container"
+                },
+                "connects": {
+                    "$ref": "#/definitions/calm.Connects"
+                },
+                "deployed-in": {
+                    "$ref": "#/definitions/calm.Container"
+                }
+            }
+        },
         "catalog.TrustedKey": {
             "type": "object",
             "properties": {
@@ -1622,6 +2429,11 @@ const docTemplate = `{
                     "description": "ReadHeaderTimeout for the HTTP server.",
                     "type": "string",
                     "example": "3s"
+                },
+                "sessionTTL": {
+                    "description": "SessionTTL is how long a browser session lasts. A session is made from\nthe auth token, once, and carried in a cookie, for the routes an\nextension serves to a browser (the event stream of a console cannot\nsend a header).",
+                    "type": "string",
+                    "example": "8h"
                 },
                 "tlscertFile": {
                     "description": "TLSCertFile path to server certificate.",
@@ -1842,6 +2654,11 @@ const docTemplate = `{
                 "startupScenario": {
                     "description": "StartupScenario reference to the scenario to load on startup.",
                     "type": "string"
+                },
+                "wireConsumerPruneInterval": {
+                    "description": "WireConsumerPruneInterval is how often the Mixer that holds the write\nlease deletes the consumers of Rack wires that the active scenario no\nlonger reads. \"0s\" turns it off: such a consumer then stays until its\ninactivity limit (the Rack's snake.wire_consumer_inactive_threshold).",
+                    "type": "string",
+                    "example": "1m"
                 }
             }
         },
@@ -1932,6 +2749,11 @@ const docTemplate = `{
                 "cleanupTimeout": {
                     "type": "string"
                 },
+                "controlQueueSize": {
+                    "description": "ControlQueueSize is how many commands each gear holds before it reads them.\nA command that finds the queue full is dropped and logged.",
+                    "type": "integer",
+                    "example": 100
+                },
                 "convergenceTimeout": {
                     "type": "string"
                 },
@@ -1944,6 +2766,10 @@ const docTemplate = `{
                 },
                 "enrollmentTimeout": {
                     "type": "string"
+                },
+                "handlerStopWait": {
+                    "type": "string",
+                    "example": "5s"
                 },
                 "handshakeInterval": {
                     "type": "string"
@@ -1996,6 +2822,11 @@ const docTemplate = `{
                     "description": "OutboxOrder is the drain order: \"subject\" (default) never forwards an\nemission ahead of an older one on the same subject, and \"none\" forwards\nwhatever the bus takes as it takes it.",
                     "type": "string",
                     "example": "subject"
+                },
+                "stopQuiesceTimeout": {
+                    "description": "StopQuiesceTimeout bounds how long a scenario reload or a shutdown waits for\nthe hot lane to empty before it stops the gears. HandlerStopWait bounds how\nlong removing a wire waits for a handler that is still running.",
+                    "type": "string",
+                    "example": "5s"
                 }
             }
         },
@@ -2454,6 +3285,11 @@ const docTemplate = `{
                 "url": {
                     "type": "string",
                     "example": "nats://localhost:4222"
+                },
+                "wireConsumerInactiveThreshold": {
+                    "description": "WireConsumerInactiveThreshold is how long the durable consumer of one\nwire of a Rack stays on the server with no Rack reading it. The Rack\nsets it when it creates the consumer. \"0s\" takes the stream's maximum\nage (stream_max_age). Rack-side only.",
+                    "type": "string",
+                    "example": "0s"
                 }
             }
         },

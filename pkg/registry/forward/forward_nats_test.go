@@ -150,8 +150,23 @@ func TestForwardOverNATS_RegisterReturnsTheIssuedSecret(t *testing.T) {
 // fakeSpecs records imports and refuses a second version with other bytes.
 type fakeSpecs struct {
 	manager.Manager
-	imports int
-	byTag   map[string]string
+	imports         int
+	scenarioImports int
+	byTag           map[string]string
+}
+
+// ImportScenarioContent keeps scenarios apart from specs, as the store does.
+func (f *fakeSpecs) ImportScenarioContent(_ context.Context, content []byte, name, tag string) (string, string, string, error) {
+	if f.byTag == nil {
+		f.byTag = map[string]string{}
+	}
+	key := "scenario:" + name + ":" + tag
+	if prev, ok := f.byTag[key]; ok && prev != string(content) {
+		return "", "", "", fmt.Errorf("%w: %s:%s", manager.ErrVersionExists, name, tag)
+	}
+	f.byTag[key] = string(content)
+	f.scenarioImports++
+	return "scenario-hash-" + name, name, tag, nil
 }
 
 func (f *fakeSpecs) ImportContent(_ context.Context, content []byte, name, tag string) (string, string, string, error) {
@@ -202,4 +217,33 @@ func TestCodeOf_Unavailable(t *testing.T) {
 	assert.Equal(t, CodeUnavailable, CodeOf(fmt.Errorf("kvstore: put: %w", jetstream.ErrNoStreamResponse)))
 	assert.True(t, errors.Is(ErrorOf(CodeUnavailable, "nats: no response from stream"), ErrUnavailable))
 	assert.Equal(t, CodeInternal, CodeOf(errors.New("disk full")))
+}
+
+// A scenario upload on a Mixer without the lease runs on the holder, and the
+// holder's refusal of a changed version comes back as the same sentinel.
+func TestForwardOverNATS_ImportScenario(t *testing.T) {
+	url := startNATS(t)
+	holderSpecs, followerSpecs := &fakeSpecs{}, &fakeSpecs{}
+	var conns []*nats.Conn
+	for i, specs := range []*fakeSpecs{holderSpecs, followerSpecs} {
+		nc, err := nats.Connect(url)
+		require.NoError(t, err)
+		t.Cleanup(nc.Close)
+		srv := NewServer(&memRegistry{}, nil, &staticHolder{held: i == 0}, slog.Default()).WithSpecs(specs)
+		require.NoError(t, srv.Start(nc))
+		t.Cleanup(srv.Stop)
+		require.NoError(t, nc.Flush())
+		conns = append(conns, nc)
+	}
+	s := NewSpecs(followerSpecs, NewForwarder(NewNATSTransport(conns[1]), 2*time.Second, slog.Default()), &staticHolder{held: false})
+
+	hash, name, tag, err := s.ImportScenarioContent(context.Background(), []byte("a"), "payments", "v1.0.0")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"scenario-hash-payments", "payments", "v1.0.0"}, []string{hash, name, tag})
+	assert.Equal(t, 1, holderSpecs.scenarioImports, "the upload ran on the holder")
+	assert.Zero(t, followerSpecs.scenarioImports, "nothing ran on the forwarding Mixer")
+	assert.Zero(t, holderSpecs.imports, "a scenario is not filed as a spec")
+
+	_, _, _, err = s.ImportScenarioContent(context.Background(), []byte("b"), "payments", "v1.0.0")
+	require.ErrorIs(t, err, manager.ErrVersionExists)
 }

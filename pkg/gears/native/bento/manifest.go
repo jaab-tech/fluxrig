@@ -20,6 +20,7 @@ func (g *Gear) Manifest() sdk.Manifest {
 		BusNeeds: busNeeds,
 		Ports: []sdk.Port{
 			{Name: "in", Dir: sdk.PortIn, Role: "message", Summary: "Message into the Bento pipeline (when an input port is declared)."},
+			{Name: "out", Dir: sdk.PortOut, Role: "message", Summary: "Message out of the pipeline, when no output port is declared."},
 			{Name: "out.<name>", Dir: sdk.PortOut, Role: "message", Dynamic: true, Summary: "Message out of a declared Bento output port."},
 		},
 		ConfigSchema: `{

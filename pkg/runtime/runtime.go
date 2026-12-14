@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,14 +34,11 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 )
 
-// stopAllQuiesceTimeout bounds how long stopAll waits for the hot lane to drain
-// before it unsubscribes and stops every gear, the same trade-off Drain's own
-// quiesce already makes against its caller-supplied deadline; past this,
-// stopAll proceeds anyway rather than wedging ApplyScenario or Shutdown over
-// gears that never stop producing. A var, not a rack.* config field yet, the
-// same treatment lane.go's unsubscribeWait already gets for the same reason:
-// making it operator-configurable is a reasonable follow-up, not done here.
-var stopAllQuiesceTimeout = 5 * time.Second
+// defaultStopQuiesce is the default of rack.stop_quiesce_timeout: how long
+// stopAll waits for the hot lane to drain before it unsubscribes and stops
+// every gear. Past it, stopAll proceeds anyway rather than wedging
+// ApplyScenario or Shutdown over gears that never stop producing.
+const defaultStopQuiesce = 5 * time.Second
 
 // Manager orchestrates the lifecycle of Gears on a Rack.
 type Manager struct {
@@ -55,12 +53,15 @@ type Manager struct {
 	timeout            time.Duration
 	convergenceTimeout time.Duration
 	handshakeInterval  time.Duration
+	stopQuiesce        time.Duration // rack.stop_quiesce_timeout; 0 takes defaultStopQuiesce
 
-	activeGears   map[string]sdk.NativeGear
-	gearPorts     map[string]map[string]uuid.UUID // gear -> port -> entityID
-	gearIDs       map[string]uuid.UUID            // gear -> entityID
-	activeSubs    []bus.Subscription
-	hotSubjects   map[string]chan struct{}
+	activeGears map[string]sdk.NativeGear
+	gearPorts   map[string]map[string]uuid.UUID // gear -> port -> entityID
+	gearIDs     map[string]uuid.UUID            // gear -> entityID
+	activeSubs  []bus.Subscription
+	// hotWires are the bus wires of the scenario being applied that have
+	// not delivered anything yet, by consumer name.
+	hotWires      map[string]*hotSignal
 	eventAckWait  time.Duration
 	lane          *localLane      // the hot lane: wires inside this Rack, through memory
 	busSubjects   map[string]bool // subjects that are also published to the bus; guarded by portsMu
@@ -74,6 +75,10 @@ type Manager struct {
 	eventRetrying atomic.Bool   // a loop retries the parked events
 	closing       chan struct{} // closed by Shutdown, ends that loop
 	closeOnce     sync.Once
+
+	// gate holds what the bus wires of the running scenario receive before
+	// its gears start.
+	gate *startGate
 }
 
 func NewManager(machineID uuid.UUID, name string, b bus.Bus, ig *idgen.IDGenerator, specMgr manager.Manager, opTimeout, convTimeout, handshakeInterval time.Duration, trace, debug bool, clusterPubKey []byte) *Manager {
@@ -96,7 +101,7 @@ func NewManager(machineID uuid.UUID, name string, b bus.Bus, ig *idgen.IDGenerat
 		activeGears:        make(map[string]sdk.NativeGear),
 		gearPorts:          make(map[string]map[string]uuid.UUID),
 		gearIDs:            make(map[string]uuid.UUID),
-		hotSubjects:        make(map[string]chan struct{}),
+		hotWires:           make(map[string]*hotSignal),
 		busSubjects:        make(map[string]bool),
 		outbox:             newOutbox(0, 0),
 	}
@@ -189,9 +194,6 @@ func (m *Manager) bindControlPlane() {
 	}
 }
 
-// SetLaneConfig sets the queue size of each hot lane wire and how long a gear that
-// emits waits for room in a full queue. A value that is not positive selects the
-// default. It applies to the wires made by the next ApplyScenario.
 // SetEventAckWait sets the ack wait of the event readers of the gears it
 // starts from now on (snake.ack_wait).
 func (m *Manager) SetEventAckWait(d time.Duration) {
@@ -200,8 +202,28 @@ func (m *Manager) SetEventAckWait(d time.Duration) {
 	m.eventAckWait = d
 }
 
+// SetLaneConfig sets the queue size of each hot lane wire and how long a gear that
+// emits waits for room in a full queue. A value that is not positive selects the
+// default. It applies to the wires made by the next ApplyScenario.
 func (m *Manager) SetLaneConfig(queueSize int, sendTimeout time.Duration) {
 	m.lane.configure(queueSize, sendTimeout)
+}
+
+// SetStopConfig sets how long a reload or a shutdown waits for the hot lane to
+// empty (rack.stop_quiesce_timeout) and how long removing a wire waits for a
+// handler that is still running (rack.handler_stop_wait). A value that is not
+// positive selects the default.
+func (m *Manager) SetStopConfig(quiesce, handlerWait time.Duration) {
+	m.mu.Lock()
+	m.stopQuiesce = quiesce
+	m.mu.Unlock()
+	m.lane.setUnsubscribeWait(handlerWait)
+}
+
+// SetControlQueueSize sets how many commands each gear holds before it reads
+// them (rack.control_queue_size), for the gears started from now on.
+func (m *Manager) SetControlQueueSize(n int) {
+	m.control.SetQueueSize(n)
 }
 
 // Start initiates the active lifecycle of the data-plane.
@@ -591,7 +613,17 @@ func (g *GearContextImpl) PublishEvent(ctx context.Context, subject string, data
 }
 
 // ApplyScenario diffs and applies the scenario.
-func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err error) {
+func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) error {
+	return m.ApplyScenarioAt(ctx, sc, time.Time{})
+}
+
+// ApplyScenarioAt applies sc as an activation made at activatedAt. Each wire
+// on the bus reads through a durable consumer of its own, which keeps its
+// place while the Rack reloads or restarts. A wire whose consumer does not
+// exist yet starts at activatedAt, so what a gear on another Rack sent after
+// the activation and before this Rack subscribed is delivered. A zero
+// activatedAt starts such a wire at new messages, as ApplyScenario does.
+func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, activatedAt time.Time) (err error) {
 	m.mu.Lock()
 	locked := true
 	defer func() {
@@ -727,6 +759,8 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 	}
 
 	// 5. Wire Up (Subscriptions)
+	gate := &startGate{}
+	m.gate = gate
 	for _, wire := range sc.Wires {
 		toRack, toGear, toPort := parsePortRef(wire.To)
 
@@ -777,23 +811,8 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 			wireLabel = fmt.Sprintf("%x", wire.ID)
 		}
 
-		handler := func(ctx context.Context, msg *fluxmsg.FluxMsg) error {
-			if msg == nil {
-				m.logger().Error("Subscribe Handler Triggered with nil msg", "subject", subject)
-				return nil
-			}
-			// PROBE HANDLING
-			if msg.Flags&fluxmsg.FlagSyncProbe != 0 {
-				m.mu.Lock()
-				if ch, ok := m.hotSubjects[subject]; ok {
-					close(ch)
-					delete(m.hotSubjects, subject)
-					m.logger().Debug("subject converged (path is hot)", "subject", subject)
-				}
-				m.mu.Unlock()
-				return nil
-			}
-
+		// deliver hands one message to the target gear.
+		deliver := func(ctx context.Context, msg *fluxmsg.FluxMsg) error {
 			// Append Hop (Arrival at Target Port)
 			msg.Path = append(msg.Path, &fluxmsg.Hop{
 				GearID: m.gearID(toGear),
@@ -895,23 +914,54 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 			return nil
 		}
 
+		// hot is fired by the first delivery on a bus wire: the path is
+		// hot. Any message proves it, not only the probe: a consumer that
+		// resumes with a backlog delivers that first, and the probe behind
+		// it may not come while the gate holds the backlog unacknowledged.
+		lane := registry.LaneGuaranteed
+		onLane := wireOnLane(wire, sourceRack, m.rackName)
+		consumer := ""
+		var hot *hotSignal
+		if !onLane {
+			consumer = bus.WireConsumerName(m.rackName, subject, wire.To)
+			hot = newHotSignal(subject)
+			m.hotWires[consumer] = hot
+		}
+
+		handler := func(ctx context.Context, msg *fluxmsg.FluxMsg) error {
+			if msg == nil {
+				m.logger().Error("Subscribe Handler Triggered with nil msg", "subject", subject)
+				return nil
+			}
+			if hot != nil {
+				hot.fire()
+			}
+			if msg.Flags&fluxmsg.FlagSyncProbe != 0 {
+				return nil
+			}
+			// Before the gears start, a message waits at the gate and does
+			// not hold up the probe behind it.
+			if gate.hold(ctx, msg, deliver) {
+				return nil
+			}
+			return deliver(ctx, msg)
+		}
+
 		// A wire inside this Rack goes through memory; one that comes from another
 		// Rack, or asked for the guaranteed lane, goes over the bus and has to be
 		// confirmed hot before gears start.
-		lane := registry.LaneGuaranteed
 		var sub bus.Subscription
-		if wireOnLane(wire, sourceRack, m.rackName) {
+		if onLane {
 			lane = registry.LaneHot
 			sub = m.lane.subscribe(subject, handler)
 		} else {
-			sub, err = m.bus.Subscribe(subject, handler)
+			sub, err = bus.SubscribeWire(m.bus, subject, consumer, activatedAt, handler)
 			if err != nil {
 				return fmt.Errorf("subscribe wire %s->%s error: %w", wire.From, wire.To, err)
 			}
-			m.hotSubjects[subject] = make(chan struct{})
 		}
 		m.activeSubs = append(m.activeSubs, sub)
-		m.logger().Info("wired", "wire", wireLabel, "subject", subject, "lane", lane)
+		m.logger().Info("wired", "wire", wireLabel, "subject", subject, "lane", lane, "consumer", consumer)
 	}
 
 	// 4. Wait for connectivity convergence
@@ -942,6 +992,8 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 		m.logger().Info("gear started", "name", name)
 	}
 
+	// What the wires received before the gears ran goes to them now.
+	gate.release()
 	return nil
 }
 
@@ -1033,7 +1085,11 @@ func (m *Manager) stopAll() {
 	// quiesce step exists to avoid. stopAll is Drain's sibling teardown path,
 	// used by ApplyScenario (between scenarios) and Shutdown, neither of which
 	// goes through Drain, so neither got this protection until now.
-	quiesceCtx, cancel := context.WithTimeout(context.Background(), stopAllQuiesceTimeout)
+	quiesce := m.stopQuiesce
+	if quiesce <= 0 {
+		quiesce = defaultStopQuiesce
+	}
+	quiesceCtx, cancel := context.WithTimeout(context.Background(), quiesce)
 	defer cancel()
 	if err := m.lane.quiesce(quiesceCtx); err != nil {
 		m.logger().Warn("stopAll: hot lane not empty", "error", err)
@@ -1043,6 +1099,12 @@ func (m *Manager) stopAll() {
 		_ = sub.Unsubscribe()
 	}
 	m.activeSubs = nil
+	// What the gate still holds is never acknowledged: the wire's durable
+	// consumer delivers it again when the next scenario binds it.
+	if m.gate != nil {
+		m.gate.close()
+		m.gate = nil
+	}
 
 	for name, g := range m.activeGears {
 		_ = g.Stop()
@@ -1058,8 +1120,21 @@ func (m *Manager) stopAll() {
 	m.gearIDs = make(map[string]uuid.UUID)
 	m.busSubjects = make(map[string]bool)
 	m.portsMu.Unlock()
-	m.hotSubjects = make(map[string]chan struct{})
+	m.hotWires = make(map[string]*hotSignal)
 }
+
+// hotSignal is closed by the first delivery on one bus wire.
+type hotSignal struct {
+	subject string
+	ch      chan struct{}
+	once    sync.Once
+}
+
+func newHotSignal(subject string) *hotSignal {
+	return &hotSignal{subject: subject, ch: make(chan struct{})}
+}
+
+func (h *hotSignal) fire() { h.once.Do(func() { close(h.ch) }) }
 
 // parsePortRef splits a wire endpoint into (rack, gear, port). Every segment is
 // dot-free (port names may not contain dots), so the level is unambiguous by
@@ -1083,16 +1158,15 @@ func parsePortRef(ref string) (rack, gear, port string) {
 }
 
 func (m *Manager) waitForConvergence(ctx context.Context) error {
-	// ApplyScenario calls this with m.mu released (see its own comment on why:
-	// handlers need to update state while this waits), and the probe handler
-	// mutates m.hotSubjects under m.mu from another goroutine as subjects
-	// converge. Snapshotting it into pending here, under the lock, is the only
-	// read of the field itself; everything after this reads pending, a local
-	// copy nothing else touches.
+	// ApplyScenario calls this with m.mu released, and a reload can replace
+	// m.hotWires meanwhile. Snapshotting it into pending here, under the lock,
+	// is the only read of the field itself; everything after this reads
+	// pending, a local copy nothing else touches. A wire's handler closes its
+	// signal without the lock.
 	m.mu.Lock()
-	pending := make(map[string]chan struct{}, len(m.hotSubjects))
-	for s, ch := range m.hotSubjects {
-		pending[s] = ch
+	pending := make(map[string]*hotSignal, len(m.hotWires))
+	for name, sig := range m.hotWires {
+		pending[name] = sig
 	}
 	m.mu.Unlock()
 
@@ -1100,18 +1174,23 @@ func (m *Manager) waitForConvergence(ctx context.Context) error {
 		return nil
 	}
 
-	m.logger().Info("waiting for data-plane convergence", "subjects", len(pending))
+	m.logger().Info("waiting for data-plane convergence", "wires", len(pending))
 
 	// 2. Relentless Probe Loop
-	// We re-emit probes every 500ms to handle NATS JetStream propagation lag.
-	ticker := time.NewTicker(500 * time.Millisecond)
+	// Probes are sent again every rack.handshake_interval, to cover the
+	// propagation lag of JetStream.
+	ticker := time.NewTicker(m.probeInterval())
 	defer ticker.Stop()
 
 	timeout := time.NewTimer(m.convergenceTimeout)
 	defer timeout.Stop()
 
 	emitProbes := func() {
-		for subject := range pending {
+		subjects := make(map[string]bool, len(pending))
+		for _, sig := range pending {
+			subjects[sig.subject] = true
+		}
+		for subject := range subjects {
 			probe := fluxmsg.New()
 			probe.Flags |= fluxmsg.FlagSyncProbe
 			id, _ := m.idGen.NextFluxID()
@@ -1135,29 +1214,30 @@ func (m *Manager) waitForConvergence(ctx context.Context) error {
 	converged := make(chan string, len(pending))
 	stop := make(chan struct{})
 	defer close(stop)
-	for s, ch := range pending {
-		go func(s string, ch chan struct{}) {
+	for name, sig := range pending {
+		go func(name string, ch chan struct{}) {
 			select {
 			case <-ch:
-				converged <- s
+				converged <- name
 			case <-stop:
 			}
-		}(s, ch)
+		}(name, sig.ch)
 	}
 
 	for len(pending) > 0 {
 		select {
-		case s := <-converged:
-			delete(pending, s)
-			m.logger().Debug("subject converged (path is hot)", "subject", s)
+		case name := <-converged:
+			m.logger().Debug("wire converged (path is hot)", "consumer", name, "subject", pending[name].subject)
+			delete(pending, name)
 		case <-ticker.C:
 			// Re-emit for all still pending
 			emitProbes()
 		case <-timeout.C:
 			var remaining []string
-			for s := range pending {
-				remaining = append(remaining, s)
+			for _, sig := range pending {
+				remaining = append(remaining, sig.subject)
 			}
+			sort.Strings(remaining)
 			return fmt.Errorf("timeout waiting for subject convergence: %v", remaining)
 		case <-ctx.Done():
 			return ctx.Err()
@@ -1166,6 +1246,18 @@ func (m *Manager) waitForConvergence(ctx context.Context) error {
 
 	m.logger().Info("all data-plane subjects hot. starting gears")
 	return nil
+}
+
+// defaultProbeInterval is the default of rack.handshake_interval, for a
+// Manager built without one.
+const defaultProbeInterval = 500 * time.Millisecond
+
+// probeInterval is how often waitForConvergence sends its probes again.
+func (m *Manager) probeInterval() time.Duration {
+	if m.handshakeInterval > 0 {
+		return m.handshakeInterval
+	}
+	return defaultProbeInterval
 }
 
 func formatHops(path []*fluxmsg.Hop) string {

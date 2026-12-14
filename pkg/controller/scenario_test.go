@@ -543,8 +543,9 @@ func TestScenarioController_LoadActiveWithNothingActive(t *testing.T) {
 
 // payloadBus records the scenario bytes each push carries.
 type payloadBus struct {
-	scenarios [][]byte
-	reapply   []bool
+	scenarios   [][]byte
+	reapply     []bool
+	activatedAt []int64
 }
 
 func (b *payloadBus) Publish(_ context.Context, _ string, msg *fluxmsg.FluxMsg) error {
@@ -554,6 +555,7 @@ func (b *payloadBus) Publish(_ context.Context, _ string, msg *fluxmsg.FluxMsg) 
 	}
 	b.scenarios = append(b.scenarios, p.Scenario)
 	b.reapply = append(b.reapply, p.Reapply)
+	b.activatedAt = append(b.activatedAt, p.ActivatedAt)
 	return nil
 }
 
@@ -595,6 +597,7 @@ wires:
     to: "codec.in"
 `), false)
 	require.NoError(t, err)
+	activating := time.Now()
 	require.NoError(t, first.Activate(ctx, name))
 	require.Len(t, before.scenarios, 1)
 	require.NoError(t, store.topo.ClearScenarioEntities(ctx))
@@ -610,6 +613,12 @@ wires:
 	// push of a Rack that connects does not.
 	assert.Equal(t, []bool{true}, before.reapply)
 	assert.Equal(t, []bool{false}, after.reapply)
+	// Every push carries the time of the activation, the push of a Rack that
+	// connects after a Mixer restart too: a Rack that creates the consumer of
+	// a wire then starts it there.
+	require.Len(t, before.activatedAt, 1)
+	assert.GreaterOrEqual(t, before.activatedAt[0], activating.UnixNano())
+	assert.Equal(t, before.activatedAt, after.activatedAt)
 }
 
 // Restoring at startup never waits for a Rack: the Mixer cannot answer a

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/warpstreamlabs/bento/public/service"
@@ -49,9 +50,29 @@ func normalizeValue(v any) any {
 			out[i] = normalizeValue(val)
 		}
 		return out
+	case json.Number:
+		return numberValue(t)
 	default:
 		return v
 	}
+}
+
+// numberValue turns a JSON number into a Go number. Bento parses JSON numbers
+// as json.Number, which is a string type, and CBOR would encode it as a text
+// string: the next gear would read "1234" where the sender wrote 1234. A whole
+// number becomes an int64 and any other number a float64. A whole number too
+// large for an int64 stays a string, because a float64 would round it silently.
+func numberValue(n json.Number) any {
+	if i, err := n.Int64(); err == nil {
+		return i
+	}
+	if !strings.ContainsAny(n.String(), ".eE") {
+		return n.String()
+	}
+	if f, err := n.Float64(); err == nil {
+		return f
+	}
+	return n.String()
 }
 
 func fmtKey(k any) string {
@@ -149,7 +170,7 @@ func FromBentoMessage(bm *service.Message) (*fluxmsg.FluxMsg, error) {
 	if err == nil {
 		// If it's a map, assign to Data
 		if asMap, ok := dataPart.(map[string]any); ok {
-			fm.Data = asMap
+			fm.Data = normalizeMap(asMap)
 		} else {
 			// If it's a list or scalar, we put it in a wrapped key or rely on Raw
 			bytes, _ := bm.AsBytes()

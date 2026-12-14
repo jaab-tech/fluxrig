@@ -564,6 +564,9 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	scenarioCtrl := controller.NewScenarioController(a.log, store, regDir, scenFace, idGen, mixerState.MachineID, scenarioWait)
 	scenarioCtrl.SetBus(managedBus)
+	// The Racks create the consumers of their wires; the Mixer deletes those
+	// of wires the active scenario dropped.
+	scenarioCtrl.SetWireConsumerPruner(natsBus)
 
 	// The store the Mixer resolves a scenario's spec references against, so the
 	// artefacts travel to the racks with the scenario that names them.
@@ -773,6 +776,11 @@ func (a *App) Run(ctx context.Context) error {
 			go scenarioCtrl.FollowActive(ctx, followerInterval(a.cfg.Mixer.FollowInterval))
 		}
 	}
+	// One Mixer deletes the consumers of dropped wires: the one that holds
+	// the lease, or the only one.
+	go scenarioCtrl.RunWireConsumerJanitor(ctx, a.pruneInterval(), func() bool {
+		return lease == nil || lease.Held()
+	})
 	if a.scenarioRef != "" {
 		a.log.Info("Executing startup scenario", "ref", a.scenarioRef)
 		// 1. Resolve Scenario (File path or Name)
@@ -1005,6 +1013,19 @@ func (a *App) sweepRegistry(ctx context.Context, reg *kvstore.Store, interval, g
 
 // followerInterval reads mixer.follow_interval; a non-positive or unparsable
 // value takes the 5s default.
+// pruneInterval is mixer.wire_consumer_prune_interval. 0 turns the pruning
+// off; a value that does not parse takes the default, with a warning.
+func (a *App) pruneInterval() time.Duration {
+	raw := a.cfg.Mixer.WireConsumerPruneInterval
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		def, _ := time.ParseDuration(config.DefaultWireConsumerPruneInterval)
+		a.log.Warn("invalid mixer.wire_consumer_prune_interval, using the default", "value", raw, "default", def)
+		return def
+	}
+	return d
+}
+
 func followerInterval(raw string) time.Duration {
 	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
 		return d

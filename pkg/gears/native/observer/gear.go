@@ -68,6 +68,8 @@ type Gear struct {
 	mu       sync.Mutex
 	inFlight map[string]entry
 	current  *run
+	// stopProgress ends the interim reports of the current run, if it asked for any.
+	stopProgress func()
 
 	cp ctrl.ControlPlane
 	// reports is where run reports go, and rack the Rack this observer runs
@@ -328,20 +330,58 @@ func (g *Gear) controlLoop(ch <-chan ctrl.Command) {
 func (g *Gear) handleCommand(cmd ctrl.Command) {
 	switch cmd.Cmd {
 	case ctrl.CmdSimStart:
+		g.endProgress()
 		g.mu.Lock()
 		g.current = g.newRun(cmd.Args[runstats.RunKey], cmd.Src)
+		r := g.current
 		g.mu.Unlock()
+		// A controller that wants to follow the run asks for interim reports.
+		if every := runstats.ProgressEvery(cmd.Args); every > 0 && cmd.Src != "" {
+			stop := runstats.Every(every, func() { g.reportInterim(r) })
+			g.mu.Lock()
+			g.stopProgress = stop
+			g.mu.Unlock()
+		}
 	case ctrl.CmdSimStop:
+		g.endProgress()
 		g.report(cmd.Src)
 	}
 }
 
-// report snapshots the current run and sends it to the controller. Requests of
-// the run still waiting are reported as in flight, not as expired: the run
-// ended before their TTL did.
-func (g *Gear) report(to string) {
+// endProgress stops the interim reports of the run that was going.
+func (g *Gear) endProgress() {
 	g.mu.Lock()
-	r := g.current
+	stop := g.stopProgress
+	g.stopProgress = nil
+	g.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
+
+// reportInterim sends the counts of run r so far, and goes on counting. A run
+// that is no longer the current one sends nothing.
+func (g *Gear) reportInterim(r *run) {
+	g.mu.Lock()
+	if g.current != r {
+		g.mu.Unlock()
+		return
+	}
+	rep := g.snapshotLocked(r)
+	rep.Interim = true
+	to := r.controller
+	g.mu.Unlock()
+	if to == "" || g.reports == nil || g.rack == "" {
+		return
+	}
+	if err := runstats.Send(g.reports, to, g.rack, rep); err != nil {
+		g.logger.Warn("observer: cannot send an interim report", "controller", to, "error", err)
+	}
+}
+
+// snapshotLocked copies the counts of run r as they stand. The caller holds mu.
+// Requests of the run still waiting are in flight, not expired.
+func (g *Gear) snapshotLocked(r *run) runstats.Report {
 	rep := r.report
 	rep.Gear = g.name
 	rep.Role = runstats.RoleObserver
@@ -362,6 +402,16 @@ func (g *Gear) report(to string) {
 	}
 	h := r.latency
 	rep.Latency = &h
+	return rep
+}
+
+// report snapshots the current run and sends it to the controller. Requests of
+// the run still waiting are reported as in flight, not as expired: the run
+// ended before their TTL did.
+func (g *Gear) report(to string) {
+	g.mu.Lock()
+	r := g.current
+	rep := g.snapshotLocked(r)
 	// Counting goes on into a fresh run, so the report just taken stays final.
 	g.current = g.newRun("", "")
 	g.mu.Unlock()

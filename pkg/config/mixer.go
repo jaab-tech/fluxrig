@@ -482,6 +482,11 @@ type MixerSettings struct {
 	// FollowInterval is how often a Mixer that does not hold the write lease
 	// checks the active-scenario pointer and reloads it when it changed.
 	FollowInterval string `koanf:"follow_interval" example:"5s"`
+	// WireConsumerPruneInterval is how often the Mixer that holds the write
+	// lease deletes the consumers of Rack wires that the active scenario no
+	// longer reads. "0s" turns it off: such a consumer then stays until its
+	// inactivity limit (the Rack's snake.wire_consumer_inactive_threshold).
+	WireConsumerPruneInterval string `koanf:"wire_consumer_prune_interval" example:"1m"`
 	// QueueGroup, when set, makes a Mixer's subscriptions a shared durable
 	// queue group: exactly one member handles each message. It is turned on
 	// automatically with the write lease, so several Mixers do not each
@@ -517,10 +522,19 @@ type ApiConfig struct {
 	// serving the management API unauthenticated is the exact failure mode
 	// this field exists to require an explicit, named opt-out from.
 	AuthDisabledDangerously bool `koanf:"auth_disabled_dangerously" example:"false"`
+	// SessionTTL is how long a browser session lasts. A session is made from
+	// the auth token, once, and carried in a cookie, for the routes an
+	// extension serves to a browser (the event stream of a console cannot
+	// send a header).
+	SessionTTL string `koanf:"session_ttl" example:"8h"`
 }
 
 // LoadMixer reads configuration from a TOML file and Environment Variables.
 // Priority: Env > File > Defaults. If path is empty, it returns the default configuration.
+// DefaultWireConsumerPruneInterval is the default of
+// mixer.wire_consumer_prune_interval.
+const DefaultWireConsumerPruneInterval = "1m"
+
 func LoadMixer(path string) (*MixerConfig, error) {
 	k := koanf.New(".")
 
@@ -546,12 +560,14 @@ func LoadMixer(path string) (*MixerConfig, error) {
 	_ = k.Set("mixer.forward_timeout", "5s")
 	_ = k.Set("mixer.queue_group", "fluxrig-mixers")
 	_ = k.Set("mixer.follow_interval", "5s")
+	_ = k.Set("mixer.wire_consumer_prune_interval", DefaultWireConsumerPruneInterval)
 	_ = k.Set("api.port", 8090)
 	_ = k.Set("api.read_header_timeout", "3s")
 	_ = k.Set("api.control_confirm_timeout", "2s")
 	_ = k.Set("api.approval_push_timeout", "10s")
 	_ = k.Set("api.auth_token", "")
 	_ = k.Set("api.auth_disabled_dangerously", false)
+	_ = k.Set("api.session_ttl", "8h")
 
 	// Defaults: Snake
 	_ = k.Set("snake.url", "nats://localhost:4222")

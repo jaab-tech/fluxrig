@@ -26,6 +26,10 @@ max_payload_size      = 2097152  # 2MB in bytes
 [api]
 port                = 8090
 read_header_timeout = "3s"
+# Required: the Mixer does not start without a bearer token. Set it here, or
+# leave it out of the file and export FLUXRIG_API_AUTH_TOKEN. CLI calls send
+# the same token with FLUXRIG_API_TOKEN or --api-token.
+# auth_token = ""
 # Optional TLS for the API server
 # tls_cert_file = "server.crt"
 # tls_key_file  = "server.key"

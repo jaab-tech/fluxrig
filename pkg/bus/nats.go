@@ -70,6 +70,7 @@ type NatsBus struct {
 	retryWait         time.Duration
 	retryAttempts     int
 	inactiveThreshold time.Duration
+	wireInactive      time.Duration // ConnectOptions.WireConsumerInactiveThreshold
 	keepConsumers     bool
 	opTimeout         time.Duration
 	ackWait           time.Duration
@@ -257,6 +258,7 @@ func (n *NatsBus) finalizeConnect(opts ConnectOptions) error {
 		n.retryAttempts = 1 // At least one attempt
 	}
 	n.inactiveThreshold = opts.InactiveThreshold
+	n.wireInactive = opts.WireConsumerInactiveThreshold
 	n.keepConsumers = opts.KeepConsumers
 	n.opTimeout = opts.OperationTimeout
 	n.ackWait = opts.AckWait
@@ -495,6 +497,37 @@ func (n *NatsBus) deadLetter(ctx context.Context, originSubject string, data []b
 	return true
 }
 
+// settleHandled acknowledges a delivery whose handler succeeded, and
+// redelivers one whose handler failed, or routes it to the dead letter stream
+// on its last delivery. It reports whether the message is settled.
+func (n *NatsBus) settleHandled(msg jetstream.Msg, subject string, fluxMsg *fluxmsg.FluxMsg, errHandle error) bool {
+	if errHandle != nil {
+		deliveries := deliveryCount(msg)
+		// On the last redelivery the server would stop anyway, leaving the
+		// message to age out unread. Route it to the dead letter stream and
+		// settle it, so the operator can find it, instead of Nak-ing into
+		// silence.
+		if int(deliveries) >= maxGuaranteedRedeliveries {
+			slog.Error("NATS Bus: Handler failed on the last redelivery, routing to dead letter queue",
+				"subject", subject,
+				"flux_id", fluxMsg.FluxID.String(),
+				"deliveries", deliveries,
+				"error", errHandle,
+			)
+			return n.settlePoison(msg, n.deadLetter(context.Background(), subject, msg.Data(), DLQReasonRedeliveryExhausted, deliveries))
+		}
+		slog.Error("NATS Bus: Handler failed, message will be redelivered",
+			"subject", subject,
+			"flux_id", fluxMsg.FluxID.String(),
+			"error", errHandle,
+		)
+		_ = msg.Nak()
+		return false
+	}
+	_ = msg.Ack()
+	return true
+}
+
 // settlePoison settles a message no consumer could process (undecodable,
 // invalid, or failed past redelivery). routed reports whether deadLetter
 // handed it to the DLQ. A DLQ write that failed Naks for redelivery instead
@@ -668,6 +701,19 @@ func (n *NatsBus) awaitAcks(ctx context.Context, subject string, acks []jetstrea
 // Subscribe listens for messages using a JetStream Consumer.
 // Basic Bus uses Ephemeral Ordered Consumer to mimic simple sub behavior.
 func (n *NatsBus) Subscribe(subject string, handler Handler) (Subscription, error) {
+	return n.subscribe(subject, nil, nil, handler)
+}
+
+// SubscribeFrom is Subscribe starting at from instead of at new messages: the
+// first message the previous subscription left unsettled, or, when it settled
+// nothing, everything published since it began.
+func (n *NatsBus) SubscribeFrom(subject string, from ResumePoint, handler Handler) (Subscription, error) {
+	return n.subscribe(subject, &from, nil, handler)
+}
+
+// subscribe starts an acknowledged subscription: at new messages, at from, or,
+// with wire, through that wire's durable consumer.
+func (n *NatsBus) subscribe(subject string, from *ResumePoint, wire *wireStart, handler Handler) (Subscription, error) {
 	if n.js == nil {
 		return nil, errors.New("nats bus not connected")
 	}
@@ -677,7 +723,9 @@ func (n *NatsBus) Subscribe(subject string, handler Handler) (Subscription, erro
 	slog.Info("NATS Subscribe Initiated", "stream", n.streamName, "subject", subject)
 
 	// The consumer is replaced if it is lost with its server (liveConsumer).
-	live := newLiveConsumer(n.js, n.noteRequest, n.streamName, "flux-sub", jetstream.ConsumerConfig{
+	// The handler below names live to settle a deferred delivery.
+	var live *liveConsumer
+	live = newLiveConsumer(n.js, n.noteRequest, n.streamName, "flux-sub", jetstream.ConsumerConfig{
 		FilterSubject:     subject,
 		AckPolicy:         jetstream.AckExplicitPolicy, // Reliable baseline
 		MaxAckPending:     10000,                       // Prevent stalls during high-TPS
@@ -724,31 +772,19 @@ func (n *NatsBus) Subscribe(subject string, handler Handler) (Subscription, erro
 		// used to, meant any failure afterward (a panic recovered further down
 		// the call chain, a downstream publish error) was unrecoverable: at-most-
 		// once delivery disguised as the guaranteed lane it was supposed to be.
-		if errHandle := handler(ctx, &fluxMsg); errHandle != nil {
-			deliveries := deliveryCount(msg)
-			// On the last redelivery the server would stop anyway, leaving the
-			// message to age out unread. Route it to the dead letter stream and
-			// settle it, so the operator can find it, instead of Nak-ing into
-			// silence.
-			if int(deliveries) >= maxGuaranteedRedeliveries {
-				slog.Error("NATS Bus: Handler failed on the last redelivery, routing to dead letter queue",
-					"subject", subject,
-					"flux_id", fluxMsg.FluxID.String(),
-					"deliveries", deliveries,
-					"error", errHandle,
-				)
-				return n.settlePoison(msg, n.deadLetter(ctx, subject, msg.Data(), DLQReasonRedeliveryExhausted, deliveries))
+		// A handler can defer the settlement (Defer) until its work is done;
+		// the consumer then learns of it from markSettled.
+		settled := false
+		deferred := RunDeferrable(ctx, func(ctx context.Context) error {
+			return handler(ctx, &fluxMsg)
+		}, func(errHandle error) {
+			ok := n.settleHandled(msg, subject, &fluxMsg, errHandle)
+			if ok && live != nil {
+				live.markSettled(msg)
 			}
-			slog.Error("NATS Bus: Handler failed, message will be redelivered",
-				"subject", subject,
-				"flux_id", fluxMsg.FluxID.String(),
-				"error", errHandle,
-			)
-			_ = msg.Nak()
-			return false
-		}
-		_ = msg.Ack()
-		return true
+			settled = ok
+		})
+		return !deferred && settled
 	})
 	// As many copies as the stream by default: a consumer with one lives on
 	// one Mixer, and a partition of that Mixer can make it skip messages its
@@ -757,8 +793,25 @@ func (n *NatsBus) Subscribe(subject string, handler Handler) (Subscription, erro
 	live.maxMissed = n.missedHeartbeats
 	live.keep = n.keepConsumers
 	live.busClosed = n.closed
+	if from != nil {
+		live.resumeFrom(*from)
+		slog.Info("NATS Subscribe resumes", "stream", n.streamName, "subject", subject,
+			"resume_seq", from.Seq, "since", from.Since)
+	}
+	kind := "ephemeral"
+	if wire != nil {
+		kind = "durable"
+		live.durable = wire.name
+		live.durableInactive = n.wireConsumerInactive
+		// The inactivity limit of a durable consumer is its own, set when it
+		// is created; the one of ephemeral consumers does not apply.
+		live.base.InactiveThreshold = 0
+		if !wire.since.IsZero() {
+			live.resumeFrom(ResumePoint{Since: wire.since})
+		}
+	}
 	if err := live.start(n.retryAttempts); err != nil {
-		return nil, fmt.Errorf("failed to create ephemeral consumer for %s: %w", subject, err)
+		return nil, fmt.Errorf("failed to create %s consumer for %s: %w", kind, subject, err)
 	}
 	return live, nil
 }

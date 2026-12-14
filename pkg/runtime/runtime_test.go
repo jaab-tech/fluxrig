@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,9 +34,13 @@ type MockBus struct {
 	// PublishDelay is how long each Publish takes, as a JetStream publish
 	// across a slow link does before its acknowledgement.
 	PublishDelay time.Duration
-	handlers     map[string]bus.Handler
-	pubMu        sync.Mutex
-	published    []string // subjects of non-probe Publishes, for assertions
+	// DropProbes is how many sync probes are lost before one comes back,
+	// as when a subject has not reached every server yet.
+	DropProbes int32
+	dropped    atomic.Int32
+	handlers   map[string]bus.Handler
+	pubMu      sync.Mutex
+	published  []string // subjects of non-probe Publishes, for assertions
 }
 
 func (m *MockBus) publishedSubjects() []string {
@@ -69,6 +74,9 @@ func (m *MockBus) Publish(ctx context.Context, subject string, msg *fluxmsg.Flux
 		panic("simulated publish panic")
 	}
 	// Simulated Reflection for Sync Probes
+	if msg.Flags&fluxmsg.FlagSyncProbe != 0 && m.dropped.Add(1) <= m.DropProbes {
+		return nil
+	}
 	if msg.Flags&fluxmsg.FlagSyncProbe != 0 && !m.DisableReflect {
 		if h, ok := m.handlers[subject]; ok {
 			// Deliver in goroutine to simulate real bus behavior and prevent deadlocks (m.mu)
@@ -510,15 +518,34 @@ func TestManager_ConvergesWhenAProbeTakesLongerThanItsInterval(t *testing.T) {
 	mgr.Shutdown()
 }
 
+// The probes are sent again every rack.handshake_interval. The loop used a
+// fixed 500 ms, so the setting had no effect: here three probes are lost, and
+// at 500 ms the fourth would come after the convergence timeout.
+func TestManager_ResendsProbesAtTheHandshakeInterval(t *testing.T) {
+	mockBus := &MockBus{DropProbes: 3}
+	mid := uuid.New()
+	gen, _ := idgen.New(mid)
+	mgr := NewManager(mid, "test-rack", mockBus, gen, &MockManager{}, time.Second, 400*time.Millisecond, 20*time.Millisecond, false, false, nil)
+
+	sc := &registry.Scenario{
+		Meta: registry.ScenarioMeta{Name: "test", Version: "1.0"},
+		Gears: []registry.GearSpec{
+			{Name: "g1", Type: "io_tcp", Deploy: "test-rack", Config: map[string]any{"mode": "server", "bind": ":0"}},
+		},
+		Wires: []registry.WireSpec{
+			{From: "g2.out", To: "g1.in", Lane: registry.LaneGuaranteed},
+		},
+	}
+	require.NoError(t, mgr.ApplyScenario(context.Background(), sc))
+	mgr.Shutdown()
+}
+
 // TestManager_WaitForConvergenceDoesNotRaceTheProbeHandler is a regression test
-// for a real race: waitForConvergence read m.hotSubjects directly, unlocked, to
-// build its initial snapshot, while the wire handler's probe branch mutates the
-// same map under m.mu on another goroutine as subjects converge (a real
-// Subscribe callback fires from the bus client's own consumer goroutine, exactly
-// like the one this test drives by hand). A goroutine that keeps mutating
-// hotSubjects under lock for the whole time waitForConvergence runs makes the
-// overlap with its snapshot loop near-certain, rather than leaving it to
-// scheduler luck on a single pass.
+// for a real race: waitForConvergence read the map of pending wires directly,
+// unlocked, to build its initial snapshot, while another goroutine changed it
+// under m.mu. A goroutine that keeps mutating hotWires under lock for the
+// whole time waitForConvergence runs makes the overlap with its snapshot loop
+// near-certain, rather than leaving it to scheduler luck on a single pass.
 func TestManager_WaitForConvergenceDoesNotRaceTheProbeHandler(t *testing.T) {
 	mockBus := &MockBus{}
 	mid := uuid.New()
@@ -528,9 +555,9 @@ func TestManager_WaitForConvergenceDoesNotRaceTheProbeHandler(t *testing.T) {
 	// race matters here, not the outcome.
 	mgr := NewManager(mid, "test-rack", mockBus, gen, &MockManager{}, time.Second, 50*time.Millisecond, 10*time.Millisecond, false, false, nil)
 
-	mgr.hotSubjects = make(map[string]chan struct{}, 200)
+	mgr.hotWires = make(map[string]*hotSignal, 200)
 	for i := 0; i < 200; i++ {
-		mgr.hotSubjects[fmt.Sprintf("s%d", i)] = make(chan struct{})
+		mgr.hotWires[fmt.Sprintf("s%d", i)] = newHotSignal(fmt.Sprintf("s%d", i))
 	}
 
 	stop := make(chan struct{})
@@ -546,11 +573,11 @@ func TestManager_WaitForConvergenceDoesNotRaceTheProbeHandler(t *testing.T) {
 			default:
 			}
 			mgr.mu.Lock()
-			for k := range mgr.hotSubjects {
-				delete(mgr.hotSubjects, k)
+			for k := range mgr.hotWires {
+				delete(mgr.hotWires, k)
 				break
 			}
-			mgr.hotSubjects[fmt.Sprintf("s%d", next)] = make(chan struct{})
+			mgr.hotWires[fmt.Sprintf("s%d", next)] = newHotSignal(fmt.Sprintf("s%d", next))
 			next++
 			mgr.mu.Unlock()
 		}
@@ -614,14 +641,11 @@ func TestManager_PublishPortConcurrentEmitsOfTheSameMessageDoNotRace(t *testing.
 // this reason; stopAll did not, so replacing a scenario or shutting down could
 // silently drop messages Drain would have delivered.
 func TestManager_StopAllQuiescesTheHotLaneBeforeTearingDown(t *testing.T) {
-	original := stopAllQuiesceTimeout
-	stopAllQuiesceTimeout = 50 * time.Millisecond
-	defer func() { stopAllQuiesceTimeout = original }()
-
 	mockBus := &MockBus{}
 	mid := uuid.New()
 	gen, _ := idgen.New(mid)
 	mgr := NewManager(mid, "test-rack", mockBus, gen, &MockManager{}, time.Second, time.Second, 100*time.Millisecond, false, false, nil)
+	mgr.SetStopConfig(50*time.Millisecond, 0)
 
 	// Simulates a message still queued or being handled on the hot lane: nothing
 	// in this test ever brings it back to zero, so a stopAll that actually

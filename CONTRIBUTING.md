@@ -86,4 +86,4 @@ By participating in this project, you agree to abide by our **[Code of Conduct](
 
 ## Questions?
 
-If you have questions or need help, please open a discussion on **[GitHub Discussions](https://github.com/jaab-tech/fluxrig/discussions)**.
+If you have questions or need help, ask on **[Discord](https://discord.gg/drwSCCWFV7)**. The project does not use GitHub Discussions.

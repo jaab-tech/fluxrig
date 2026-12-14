@@ -146,11 +146,14 @@ func (s *LogShipper) loop() {
 			// Periodic Cleanup: truncate the WAL segments fully processed,
 			// each time the cursor passes a thousand.
 			if index/1000 > before/1000 {
-				s.cleanup(index)
+				index = s.cleanup(index)
 			}
 		}
 		if err != nil {
 			slog.Error("Failed to process log", "error", err)
+			// The bus is refusing, so nothing is truncated as shipped and the
+			// WAL grows for as long as the outage lasts. Hold it to its cap.
+			index = s.enforceCap(index)
 			select {
 			case <-s.stopCh:
 				return
@@ -201,20 +204,59 @@ func (s *LogShipper) ship(ctx context.Context, entries [][]byte) (int, error) {
 	return handled, flush()
 }
 
-// cleanup truncates the WAL before index, and warns when it is still over
-// its size.
-func (s *LogShipper) cleanup(index uint64) {
+// cleanup truncates the shipped part of the WAL, before index, then holds
+// what is left to its cap. It returns the index to read after.
+func (s *LogShipper) cleanup(index uint64) uint64 {
 	if err := s.wal.TruncateFront(index); err != nil {
 		slog.Warn("Failed to truncate WAL", "error", err)
 	}
+	return s.enforceCap(index)
+}
+
+// capDropDivisor sets how much enforceCap drops in one step: a tenth of the
+// entries left. Small steps keep as many of the newest lines as the cap allows.
+const capDropDivisor = 10
+
+// enforceCap drops the oldest entries while the WAL is larger than
+// store.wal_max_size_mb, shipped or not. A long outage then costs the oldest
+// log lines and not the disk of the Rack. It returns the index to read after,
+// moved past what it dropped, because a read of a dropped index finds nothing
+// and would look like the end of the log.
+func (s *LogShipper) enforceCap(index uint64) uint64 {
 	if s.maxSizeMB <= 0 {
-		return
+		return index
 	}
-	if sizeBytes, err := s.wal.Size(); err == nil {
-		if sizeMB := int(sizeBytes / 1024 / 1024); sizeMB > s.maxSizeMB {
-			slog.Warn("WAL exceeded max size, forcing truncate", "current_mb", sizeMB, "max_mb", s.maxSizeMB)
+	limit := int64(s.maxSizeMB) * 1024 * 1024
+	var dropped uint64
+	for {
+		size, err := s.wal.Size()
+		if err != nil || size <= limit {
+			break
 		}
+		first, errFirst := s.wal.FirstIndex()
+		last, errLast := s.wal.LastIndex()
+		if errFirst != nil || errLast != nil || last <= first {
+			break
+		}
+		cut := first + (last-first)/capDropDivisor
+		if cut == first {
+			cut = first + 1
+		}
+		if err = s.wal.TruncateFront(cut); err != nil {
+			slog.Warn("Failed to truncate WAL to its cap", "error", err)
+			break
+		}
+		dropped += cut - first
 	}
+	if dropped == 0 {
+		return index
+	}
+	slog.Warn("WAL over its cap: dropped the oldest log lines", "dropped", dropped, "max_mb", s.maxSizeMB)
+	if first, err := s.wal.FirstIndex(); err == nil && first > index+1 {
+		index = first - 1
+		s.cursor.Update(index)
+	}
+	return index
 }
 
 // route returns the subject and the ID of a WAL entry. An entry that does not

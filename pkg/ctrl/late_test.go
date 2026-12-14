@@ -202,6 +202,20 @@ func TestLateControlPlane_AFullQueueDropsInsteadOfBlocking(t *testing.T) {
 		"a blocked delivery leaves the commands past the queue waiting in the subscription")
 }
 
+// rack.control_queue_size sets how many commands a gear holds; without it the
+// queue holds DefaultQueueSize.
+func TestLateControlPlane_QueueSizeIsConfigurable(t *testing.T) {
+	cp := NewLateControlPlane()
+	ch, err := cp.Subscribe("default")
+	require.NoError(t, err)
+	assert.Equal(t, DefaultQueueSize, cap(ch))
+
+	cp.SetQueueSize(7)
+	ch, err = cp.Subscribe("configured")
+	require.NoError(t, err)
+	assert.Equal(t, 7, cap(ch))
+}
+
 // A subscription that cannot be made with a connection bound is an error the gear
 // hears, and one that failed to attach is tried again at the next Bind.
 func TestLateControlPlane_SubscribeReportsAFailureAndBindRetries(t *testing.T) {

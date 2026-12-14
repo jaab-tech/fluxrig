@@ -190,6 +190,11 @@ fi
 DB="$WORK_DIR/mixer/data/flux.duckdb"
 [ -f "$DB" ] || fail "The Mixer left no DuckDB database."
 ROWS=0
+# A database file is readable only by a DuckDB as new as the one that created it. A
+# command line tool older than the DuckDB the Mixer links fails here, not in the search.
+if ! duckdb -readonly "$DB" -c "SELECT 1" > /dev/null 2> "$WORK_DIR/duckdb_open.err"; then
+    fail "The duckdb command line tool ($(duckdb --version 2>/dev/null)) cannot open the Mixer's database: $(head -1 "$WORK_DIR/duckdb_open.err" | sed 's/\.$//'). Install the DuckDB release that go.mod names through duckdb-go."
+fi
 TABLES=$(duckdb -readonly "$DB" -noheader -list -c "SELECT table_name FROM information_schema.tables WHERE table_schema='main'" 2>/dev/null)
 [ -n "$TABLES" ] || fail "The DuckDB database has no tables to read."
 for t in $TABLES; do

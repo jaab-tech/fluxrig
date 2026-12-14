@@ -163,8 +163,9 @@ func TestRouter_Run(t *testing.T) {
 
 	// Wait for result (should complete quickly after close)
 	select {
-	case <-done:
-		// Success - Run exited
+	case err := <-done:
+		// Success - Run exited. Its error after Close is not what this checks.
+		t.Logf("Run returned %v", err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("Timeout waiting for Run to complete")
 	}

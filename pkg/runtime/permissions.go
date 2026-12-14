@@ -140,13 +140,20 @@ func RackPermissions(sc *registry.Scenario, rack string, names PermissionSubject
 		}
 	}
 
-	for subject := range busConsumeSubjects(sc, rack, deploy) {
-		api("CONSUMER.CREATE.%s.*.%s", stream, subject)
+	for _, w := range sc.BusWires(rack) {
+		// Each wire reads through a durable consumer named for this Rack and
+		// that wire. The Rack creates it, looks it up, and resets it to its
+		// ack floor when it binds it again after a restart or a reload; the
+		// Mixer deletes it.
+		name := bus.WireConsumerName(rack, w.Subject, w.To)
+		api("CONSUMER.CREATE.%s.%s.%s", stream, name, w.Subject)
+		api("CONSUMER.INFO.%s.%s", stream, name)
+		api("CONSUMER.RESET.%s.%s", stream, name)
 		// Before its gears start, the Rack publishes a sync probe on each
 		// subject it consumes and waits to read it back (waitForConvergence),
 		// so a wire from another Rack needs that Rack's subject too. Every
 		// other consumer of the subject skips a probe.
-		pub[subject] = true
+		pub[w.Subject] = true
 	}
 	return Permissions{Publish: sortedKeys(pub), Subscribe: sortedKeys(sub)}
 }

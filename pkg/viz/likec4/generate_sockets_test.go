@@ -6,16 +6,18 @@ package likec4
 import (
 	"strings"
 	"testing"
+
+	"github.com/jaab-tech/fluxrig/pkg/viz/topology"
 )
 
 // TestSocketBetweenRacksIsDrawnOnce pins the behaviour a multi-rack scenario
 // depends on: when one gear dials an address another gear in the same scenario
 // listens on, that is one relationship, not two strangers.
 func TestSocketBetweenRacksIsDrawnOnce(t *testing.T) {
-	sc := &Scenario{
-		Meta:  Meta{Name: "two_racks"},
-		Racks: []Rack{{Name: "rack-a"}, {Name: "rack-b"}},
-		Gears: []Gear{
+	sc := &topology.Scenario{
+		Meta:  topology.Meta{Name: "two_racks"},
+		Racks: []topology.Rack{{Name: "rack-a"}, {Name: "rack-b"}},
+		Gears: []topology.Gear{
 			{Name: "caller", Type: "io_iso8583", Deploy: "rack-a",
 				Config: map[string]any{"mode": "client", "connect": "127.0.0.1:9100"}},
 			{Name: "listener", Type: "io_iso8583", Deploy: "rack-b",

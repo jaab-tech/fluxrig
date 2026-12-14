@@ -23,7 +23,7 @@ gears:
   - name: "scheme-in"
     type: "io_iso8583"
     labels:
-      peer: "Sello (card scheme)"
+      peer: "Card scheme"
       peer_played_by: "the Robot suite, which packs each message"
     deploy: "rack-issuer"
     config:
@@ -318,7 +318,7 @@ gears:
   - name: "authorizer-out"
     type: "io_iso8583"
     labels:
-      peer: "Emisor (issuer authorizer)"
+      peer: "Issuer authorizer"
       peer_played_by: "iso8583-tool"
     deploy: "rack-issuer"
     config:

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"gopkg.in/yaml.v3"
@@ -22,7 +23,7 @@ import (
 
 // scenarioApplier is what a Rack needs from its runtime to start a scenario.
 type scenarioApplier interface {
-	ApplyScenario(ctx context.Context, sc *registry.Scenario) error
+	ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, activatedAt time.Time) error
 	// NeedsBus reports whether the scenario uses the bus for its wires.
 	NeedsBus(sc *registry.Scenario) bool
 }
@@ -66,7 +67,7 @@ func resumeLocalScenario(ctx context.Context, logger *slog.Logger, store *rt.Loc
 		return nil
 	}
 
-	if err := applier.ApplyScenario(ctx, &sc); err != nil {
+	if err := applier.ApplyScenarioAt(ctx, &sc, payload.ActivatedTime()); err != nil {
 		logger.Error("Failed to resume the saved scenario", "name", payload.Name, "version", payload.Version, "error", err)
 		return nil
 	}
