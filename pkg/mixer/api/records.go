@@ -113,8 +113,8 @@ type RecordsResponse struct {
 	// before the sealer could read them. The response never hides these gaps.
 	MissingRanges    int    `json:"missing_ranges"`
 	MissingSequences uint64 `json:"missing_sequences"`
-	// Truncated reports that the request hit its limit and older matching
-	// entries were left out.
+	// Truncated reports that the request hit its limit and matching entries
+	// were left out: the later ones, or the earlier ones with latest=true.
 	Truncated bool `json:"truncated"`
 }
 
@@ -154,6 +154,7 @@ type RecordsVerifyResponse struct {
 //	@Param			subject	query		string	false	"Subject prefix"
 //	@Param			attr	query		[]string	false	"key=value, repeatable"
 //	@Param			limit	query		int		false	"Maximum entries"
+//	@Param			latest	query		bool	false	"When the limit is reached, keep the latest matching entries and not the first"
 //	@Success		200		{object}	RecordsResponse
 //	@Failure		409		{string}	string	"the chain does not verify"
 //	@Failure		501		{string}	string	"the audit trail is off"
@@ -182,6 +183,15 @@ func (s *Server) handleRecords(w http.ResponseWriter, r *http.Request) {
 		byteLimit = 64 * 1024 * 1024
 	}
 
+	// A reader of what just happened wants the end of a long answer, not its start.
+	latest := false
+	if v := q.Get("latest"); v != "" {
+		if latest, err = strconv.ParseBool(v); err != nil {
+			http.Error(w, "latest must be true or false", http.StatusBadRequest)
+			return
+		}
+	}
+
 	finish, err := s.auditRead(r.Context(), "record.query", filter, limit)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
@@ -198,7 +208,11 @@ func (s *Server) handleRecords(w http.ResponseWriter, r *http.Request) {
 			if !filter.Match(e) {
 				continue
 			}
-			if len(resp.Entries) >= limit || resultBytes+len(e.Data) > byteLimit {
+			if !latest && (len(resp.Entries) >= limit || resultBytes+len(e.Data) > byteLimit) {
+				resp.Truncated = true
+				continue
+			}
+			if latest && len(e.Data) > byteLimit {
 				resp.Truncated = true
 				continue
 			}
@@ -210,6 +224,13 @@ func (s *Server) handleRecords(w http.ResponseWriter, r *http.Request) {
 				out.RecordRaw = string(e.Data)
 			}
 			resp.Entries = append(resp.Entries, out)
+			// The oldest of those kept makes room for this one. Reached only
+			// with latest: otherwise nothing is appended past the limits.
+			for len(resp.Entries) > limit || resultBytes > byteLimit {
+				resultBytes -= len(resp.Entries[0].Record) + len(resp.Entries[0].RecordRaw)
+				resp.Entries = resp.Entries[1:]
+				resp.Truncated = true
+			}
 		}
 		return nil
 	})

@@ -22,7 +22,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
-	"github.com/jaab-tech/fluxrig/pkg/ingest"
+	"github.com/jaab-tech/fluxrig/pkg/ingest/transport"
 )
 
 func main() {
@@ -33,11 +33,11 @@ func main() {
 	kind, addr, bucket, prefix := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	var remote ingest.Remote
+	var remote transport.Remote
 	var err error
 	switch kind {
 	case "s3":
-		remote, err = ingest.NewS3Remote(ctx, ingest.S3Options{
+		remote, err = transport.NewS3Remote(ctx, transport.S3Options{
 			Endpoint: addr, Bucket: bucket, Region: "us-east-1", AccessKey: "key", SecretKey: "secret", Plaintext: true,
 		})
 	case "nats":
@@ -48,7 +48,7 @@ func main() {
 			var js jetstream.JetStream
 			js, err = jetstream.New(nc)
 			if err == nil {
-				remote, err = ingest.NewNATSRemote(ctx, js, bucket, 1)
+				remote, err = transport.NewNATSRemote(ctx, js, bucket, 1)
 			}
 		}
 	default:

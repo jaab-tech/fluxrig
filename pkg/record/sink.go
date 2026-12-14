@@ -10,16 +10,16 @@ import (
 	"os"
 	"time"
 
-	"github.com/jaab-tech/fluxrig/pkg/ingest"
+	"github.com/jaab-tech/fluxrig/pkg/ingest/transport"
 )
 
-// Remote is the object-store surface a sink needs. It is pkg/ingest.Remote
+// Remote is the object-store surface a sink needs. It is pkg/transport.Remote
 // narrowed to what a copy of the trail uses, so the configured telemetry
 // bucket can back the audit sink too. List and Get let the sink look at a key
 // before it writes it.
 type Remote interface {
 	Put(ctx context.Context, key, path string) (string, error)
-	List(ctx context.Context, prefix string) ([]ingest.RemoteObject, error)
+	List(ctx context.Context, prefix string) ([]transport.RemoteObject, error)
 	Get(ctx context.Context, key, path string) error
 }
 

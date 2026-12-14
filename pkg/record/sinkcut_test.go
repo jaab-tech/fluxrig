@@ -17,15 +17,15 @@ import (
 	"github.com/johannesboyne/gofakes3/backend/s3mem"
 	"github.com/stretchr/testify/require"
 
-	"github.com/jaab-tech/fluxrig/pkg/ingest"
+	"github.com/jaab-tech/fluxrig/pkg/ingest/transport"
 	"github.com/jaab-tech/fluxrig/pkg/record"
 )
 
-func s3Remote(t *testing.T) ingest.Remote {
+func s3Remote(t *testing.T) transport.Remote {
 	t.Helper()
 	srv := httptest.NewServer(gofakes3.New(s3mem.New()).Server())
 	t.Cleanup(srv.Close)
-	remote, err := ingest.NewS3Remote(context.Background(), ingest.S3Options{
+	remote, err := transport.NewS3Remote(context.Background(), transport.S3Options{
 		Endpoint: strings.TrimPrefix(srv.URL, "http://"), Bucket: "audit", Region: "us-east-1",
 		AccessKey: "key", SecretKey: "secret", Plaintext: true,
 	})
@@ -33,7 +33,7 @@ func s3Remote(t *testing.T) ingest.Remote {
 	return remote
 }
 
-func readerFor(remote ingest.Remote, prefix string) record.SinkReader {
+func readerFor(remote transport.Remote, prefix string) record.SinkReader {
 	return record.SinkReader{
 		Prefix: prefix,
 		Keys: func(ctx context.Context, p string) ([]string, error) {
@@ -51,7 +51,7 @@ func readerFor(remote ingest.Remote, prefix string) record.SinkReader {
 	}
 }
 
-func heldSeal(t *testing.T, remote ingest.Remote, key string) record.Seal {
+func heldSeal(t *testing.T, remote transport.Remote, key string) record.Seal {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "held.json")
 	require.NoError(t, remote.Get(context.Background(), key, path))

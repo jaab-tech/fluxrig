@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jaab-tech/fluxrig/pkg/config"
+	rt "github.com/jaab-tech/fluxrig/pkg/runtime"
 )
 
 // rackTimeouts are the durations a Rack session reads from its configuration and
@@ -23,6 +24,8 @@ type rackTimeouts struct {
 	offlineStart      time.Duration
 	offlineRetry      time.Duration
 	laneSend          time.Duration
+	stopQuiesce       time.Duration
+	handlerStopWait   time.Duration
 	// outboxBackpressure: zero parks a live emission behind its subject's
 	// backlog at once, without waiting; negative selects the default.
 	outboxBackpressure time.Duration
@@ -32,8 +35,11 @@ type rackTimeouts struct {
 	enrollInterval     time.Duration
 	heartbeat          time.Duration
 	inactiveThreshold  time.Duration
-	dlqPublish         time.Duration
-	ackWait            time.Duration
+	// wireInactive is snake.wire_consumer_inactive_threshold; 0 takes the
+	// stream's maximum age.
+	wireInactive time.Duration
+	dlqPublish   time.Duration
+	ackWait      time.Duration
 }
 
 // The documented defaults from pkg/config's LoadRack, repeated here so a
@@ -57,6 +63,8 @@ const (
 	defaultInactiveThreshold  = 30 * time.Second
 	defaultDLQPublishTimeout  = 5 * time.Second
 	defaultAckWait            = 10 * time.Second
+	defaultStopQuiesce        = 5 * time.Second
+	defaultHandlerStopWait    = 5 * time.Second
 )
 
 // parseRackTimeouts reads them, and names the setting that is not a duration.
@@ -78,6 +86,12 @@ func parseRackTimeouts(cfg *config.RackConfig) (rackTimeouts, error) {
 	// telemetry.VerifyConnectivity and panic; clamped like every other
 	// interval below that ends up as a ticker's period.
 	if out.handshake, err = parseTimeout("rack.handshake_interval", cfg.Rack.HandshakeInterval, defaultHandshakeInterval); err != nil {
+		return out, err
+	}
+	if out.stopQuiesce, err = parseTimeout("rack.stop_quiesce_timeout", cfg.Rack.StopQuiesceTimeout, defaultStopQuiesce); err != nil {
+		return out, err
+	}
+	if out.handlerStopWait, err = parseTimeout("rack.handler_stop_wait", cfg.Rack.HandlerStopWait, defaultHandlerStopWait); err != nil {
 		return out, err
 	}
 	if out.subscriptionRetry, err = parseTimeout("snake.subscription_retry_wait", cfg.Snake.SubscriptionRetryWait, defaultSubscriptionRetry); err != nil {
@@ -143,6 +157,9 @@ func parseRackTimeouts(cfg *config.RackConfig) (rackTimeouts, error) {
 	if out.inactiveThreshold, err = parseTimeout("snake.inactive_threshold", cfg.Snake.InactiveThreshold, defaultInactiveThreshold); err != nil {
 		return out, err
 	}
+	if out.wireInactive, err = parseOptionalDuration("snake.wire_consumer_inactive_threshold", cfg.Snake.WireConsumerInactiveThreshold); err != nil {
+		return out, err
+	}
 	if out.dlqPublish, err = parseTimeout("snake.dlq_publish_timeout", cfg.Snake.DLQPublishTimeout, defaultDLQPublishTimeout); err != nil {
 		return out, err
 	}
@@ -167,4 +184,33 @@ func parseTimeout(field, raw string, def time.Duration) (time.Duration, error) {
 		return def, nil
 	}
 	return d, nil
+}
+
+// parseOptionalDuration parses raw as a duration where 0 has a meaning of its
+// own (a default resolved later), so it is kept instead of replaced. An empty
+// value is 0; a negative one is an error.
+func parseOptionalDuration(field, raw string) (time.Duration, error) {
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", field, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("invalid %s: %s is negative", field, raw)
+	}
+	return d, nil
+}
+
+// configureManager gives a new runtime Manager the settings of the Rack that
+// it does not take in its constructor. Both places that build one call it, so
+// a setting added here reaches every Manager.
+func configureManager(m *rt.Manager, cfg *config.RackConfig, limits rackTimeouts) {
+	m.SetLaneConfig(cfg.Rack.LaneQueueSize, limits.laneSend)
+	m.SetStopConfig(limits.stopQuiesce, limits.handlerStopWait)
+	m.SetControlQueueSize(cfg.Rack.ControlQueueSize)
+	m.SetEventAckWait(limits.ackWait)
+	_ = m.SetOutboxConfig(cfg.Rack.OutboxMaxMessages, cfg.Rack.OutboxDrainRetries, cfg.Rack.OutboxOrder) // order validated at startup
+	m.SetOutboxBackpressure(limits.outboxBackpressure)
 }

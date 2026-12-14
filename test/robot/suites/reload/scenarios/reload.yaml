@@ -1,0 +1,52 @@
+# Copyright (c) 2026 JAAB Tech SAS, Uruguay
+# SPDX-License-Identifier: Apache-2.0
+#
+# A guaranteed wire between two Racks, for the reload suite. The sender on
+# rack-a numbers its messages; the receiver on rack-b writes the FluxID of each
+# message it handles to received.jsonl, in the directory of the Rack. The suite
+# activates this scenario again while traffic runs, so both Racks reload, and
+# checks that every message the stream holds reached the receiver.
+
+meta:
+  name: "reload_guaranteed_wire"
+  version: "1.0.0"
+
+racks:
+  - name: "rack-a"
+  - name: "rack-b"
+
+gears:
+  - name: "sender"
+    type: "bento"
+    deploy: "rack-a"
+    config:
+      ports:
+        outputs: ["out"]
+      bento:
+        input:
+          generate:
+            interval: "50ms"
+            count: 300
+            mapping: |
+              root.n = count("reload_sender")
+
+  - name: "receiver"
+    type: "bento"
+    deploy: "rack-b"
+    config:
+      ports:
+        inputs: ["in"]
+      bento:
+        pipeline:
+          processors:
+            - mapping: |
+                root = {"flux_id": meta("flux_id")}
+        output:
+          file:
+            path: "received.jsonl"
+            codec: lines
+
+wires:
+  - from: "sender.out"
+    to: "receiver.in"
+    lane: "guaranteed"

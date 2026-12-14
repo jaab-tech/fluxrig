@@ -132,8 +132,25 @@ func (ib *InstrumentedBus) PublishRaw(ctx context.Context, subject string, data 
 }
 
 func (ib *InstrumentedBus) Subscribe(subject string, handler bus.Handler) (bus.Subscription, error) {
-	// Wrap handler to measure RX metrics & Extract Traces
-	wrappedHandler := func(ctx context.Context, msg *fluxmsg.FluxMsg) error {
+	return ib.next.Subscribe(subject, traced(subject, handler))
+}
+
+// SubscribeFrom is Subscribe starting at a resume point, when the bus
+// underneath can resume.
+func (ib *InstrumentedBus) SubscribeFrom(subject string, from bus.ResumePoint, handler bus.Handler) (bus.Subscription, error) {
+	return bus.SubscribeFrom(ib.next, subject, from, traced(subject, handler))
+}
+
+// SubscribeWire is Subscribe through a wire's durable consumer, when the bus
+// underneath has them.
+func (ib *InstrumentedBus) SubscribeWire(subject, name string, since time.Time, handler bus.Handler) (bus.Subscription, error) {
+	return bus.SubscribeWire(ib.next, subject, name, since, traced(subject, handler))
+}
+
+// traced wraps a handler to count received messages and continue the trace
+// that the message carries.
+func traced(subject string, handler bus.Handler) bus.Handler {
+	return func(ctx context.Context, msg *fluxmsg.FluxMsg) error {
 		// 1. Extract Tracing Context
 		// NATS doesn't pass context over wire natively as header in our wrapper (cbor setup),
 		// so we rely on msg.Metadata carrying the W3C traceparent.
@@ -165,7 +182,6 @@ func (ib *InstrumentedBus) Subscribe(subject string, handler bus.Handler) (bus.S
 		// Call original handler with the TRACED context
 		return handler(handlerCtx, msg)
 	}
-	return ib.next.Subscribe(subject, wrappedHandler)
 }
 
 func (ib *InstrumentedBus) SubscribeRaw(subject string, streamName string, handler bus.RawHandler) (bus.Subscription, error) {

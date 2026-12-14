@@ -15,6 +15,11 @@
 // against the Rack it expected. Nothing in the report body is trusted for
 // that.
 //
+// A controller that wants to follow a run asks for progress in the sim.start
+// (ProgressKey), and the gears then also send interim reports on the same
+// subject while the run goes on, each marked Interim. The report that ends the
+// run is not interim, and a controller that does not ask never sees an interim.
+//
 // The report is protocol-neutral. Counts and latencies mean the same thing
 // for any protocol, and result codes are carried as the protocol states them.
 package runstats
@@ -24,8 +29,27 @@ import (
 	"time"
 )
 
-// RunKey names the run, both in the command that starts it and in the report.
-const RunKey = "run_id"
+// The arguments of the sim.start that opens a run, and the key of a run in its
+// report. A run controller passes them on to the gears it starts.
+const (
+	// RunKey names the run, both in the command that starts it and in the report.
+	RunKey = "run_id"
+	// TestCaseKey names the test case a run controller runs, instead of the
+	// one its configuration marks as active.
+	TestCaseKey = "test_case"
+	// ScenarioURNKey and ScenarioHashKey name the scenario that was active when
+	// the run was started, as name:tag and as the hash of its bytes. The Mixer
+	// adds them to a start it sends, so a run says what it was run against.
+	ScenarioURNKey  = "scenario_urn"
+	ScenarioHashKey = "scenario_hash"
+	// ProgressKey asks a gear for interim reports while the run goes on, one
+	// every so often: a Go duration. Absent, a gear reports once, at the end.
+	ProgressKey = "progress_every"
+)
+
+// MinProgressEvery is the shortest interval between interim reports that a gear
+// honours. A shorter one would turn the reports into the traffic.
+const MinProgressEvery = 100 * time.Millisecond
 
 // Version is the report format this build writes. A report with a higher
 // version is refused rather than misread.
@@ -84,6 +108,10 @@ func upperBound(i int) time.Duration {
 }
 
 // Observe records one latency. A negative latency counts as zero.
+// UpperBound is the upper bound of bucket i, the value a quantile in that
+// bucket reports. A reader draws a histogram with it.
+func UpperBound(i int) time.Duration { return upperBound(i) }
+
 func (h *Histogram) Observe(d time.Duration) {
 	us := uint64(0)
 	if d > 0 {
@@ -132,6 +160,10 @@ type Report struct {
 	RunID     string `json:"run_id"`
 	StartedAt int64  `json:"started_at"` // Unix nanoseconds
 	StoppedAt int64  `json:"stopped_at"` // Unix nanoseconds
+	// Interim marks a report sent while the run goes on: the counts so far.
+	// The report that ends the run is not interim, and a run controller keeps
+	// only that one.
+	Interim bool `json:"interim,omitempty"`
 
 	Sent       uint64 `json:"sent"`       // messages the gear originated
 	Received   uint64 `json:"received"`   // requests that reached the gear

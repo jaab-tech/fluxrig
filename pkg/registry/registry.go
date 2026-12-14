@@ -77,6 +77,11 @@ type ActiveScenario struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 	Content []byte `json:"content,omitempty"`
+	// ActivatedAt is when the scenario was activated, in Unix nanoseconds.
+	// The Mixer sends it with every push, so a Rack that first creates the
+	// consumer of a bus wire long after the activation starts it there.
+	// Zero for a pointer written before the field existed.
+	ActivatedAt int64 `json:"activated_at,omitempty"`
 }
 
 // HashSecret returns the form the registry stores a secret in: the hex

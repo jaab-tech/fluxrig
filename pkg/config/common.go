@@ -175,6 +175,11 @@ type SnakeConfig struct {
 	// cluster still lists it or cannot answer. A heartbeat is due every
 	// operation_timeout. Rack-side only.
 	ConsumerMissedHeartbeats int `koanf:"consumer_missed_heartbeats" example:"2"`
+	// WireConsumerInactiveThreshold is how long the durable consumer of one
+	// wire of a Rack stays on the server with no Rack reading it. The Rack
+	// sets it when it creates the consumer. "0s" takes the stream's maximum
+	// age (stream_max_age). Rack-side only.
+	WireConsumerInactiveThreshold string `koanf:"wire_consumer_inactive_threshold" example:"0s"`
 }
 
 // TelemetryConfig configures self-reporting metrics and logs.

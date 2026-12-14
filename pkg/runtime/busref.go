@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -81,6 +82,24 @@ func (r *busRef) Subscribe(subject string, handler bus.Handler) (bus.Subscriptio
 		return nil, errNoBus
 	}
 	return b.Subscribe(subject, handler)
+}
+
+// SubscribeFrom forwards a resuming subscribe to the current bus.
+func (r *busRef) SubscribeFrom(subject string, from bus.ResumePoint, handler bus.Handler) (bus.Subscription, error) {
+	b := r.current()
+	if b == nil {
+		return nil, errNoBus
+	}
+	return bus.SubscribeFrom(b, subject, from, handler)
+}
+
+// SubscribeWire forwards a wire subscribe to the current bus.
+func (r *busRef) SubscribeWire(subject, name string, since time.Time, handler bus.Handler) (bus.Subscription, error) {
+	b := r.current()
+	if b == nil {
+		return nil, errNoBus
+	}
+	return bus.SubscribeWire(b, subject, name, since, handler)
 }
 
 func (r *busRef) SubscribeRaw(subject, streamName string, handler bus.RawHandler) (bus.Subscription, error) {

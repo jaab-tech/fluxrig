@@ -19,22 +19,13 @@ import (
 )
 
 // Defaults for the hot lane, used when the Rack's configuration leaves them unset
-// (rack.lane_queue_size and rack.lane_send_timeout).
+// (rack.lane_queue_size, rack.lane_send_timeout and rack.handler_stop_wait).
 const (
 	defaultLaneQueueSize   = 1024
 	defaultLaneSendTimeout = 5 * time.Second
+	defaultHandlerStopWait = 5 * time.Second
 	laneQuiescePoll        = 5 * time.Millisecond
 )
-
-// unsubscribeWait bounds how long Unsubscribe waits for a handler that was
-// already running to finish. Unsubscribe is called from Manager.stopAll while
-// m.mu is held, so a handler that never returns must not be allowed to wedge
-// every future ApplyScenario/Drain/Shutdown on the Rack: past this wait,
-// Unsubscribe gives up on it and returns anyway, the same trade-off Drain
-// makes against its own caller-supplied deadline. A var, not a rack.* config
-// field yet, so a test can shorten it; making it operator-configurable is a
-// reasonable follow-up, not done here.
-var unsubscribeWait = 5 * time.Second
 
 // ErrLaneFull is returned to the emitting gear when a subscriber's queue stays full
 // for the whole send timeout: the consumer is not keeping up.
@@ -64,13 +55,19 @@ type localLane struct {
 	subs        map[string][]*laneSub
 	queueSize   int
 	sendTimeout time.Duration
-	log         func() *slog.Logger
+	// unsubscribeWait bounds how long Unsubscribe waits for a handler that was
+	// already running to finish (rack.handler_stop_wait). Unsubscribe is called
+	// from Manager.stopAll while m.mu is held, so a handler that never returns
+	// must not wedge every later ApplyScenario, Drain or Shutdown: past this
+	// wait, Unsubscribe gives up on it.
+	unsubscribeWait time.Duration
+	log             func() *slog.Logger
 
 	pending atomic.Int64 // queued, plus being handled
 }
 
 func newLocalLane(queueSize int, sendTimeout time.Duration, log func() *slog.Logger) *localLane {
-	l := &localLane{subs: make(map[string][]*laneSub), log: log}
+	l := &localLane{subs: make(map[string][]*laneSub), log: log, unsubscribeWait: defaultHandlerStopWait}
 	l.configure(queueSize, sendTimeout)
 	return l
 }
@@ -87,6 +84,23 @@ func (l *localLane) configure(queueSize int, sendTimeout time.Duration) {
 	l.mu.Lock()
 	l.queueSize, l.sendTimeout = queueSize, sendTimeout
 	l.mu.Unlock()
+}
+
+// setUnsubscribeWait sets rack.handler_stop_wait. A value that is not positive
+// selects the default.
+func (l *localLane) setUnsubscribeWait(d time.Duration) {
+	if d <= 0 {
+		d = defaultHandlerStopWait
+	}
+	l.mu.Lock()
+	l.unsubscribeWait = d
+	l.mu.Unlock()
+}
+
+func (l *localLane) handlerStopWait() time.Duration {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.unsubscribeWait
 }
 
 type laneItem struct {
@@ -149,18 +163,19 @@ func (s *laneSub) Unsubscribe() error {
 	// alone would block here for as long as that handler runs, and Unsubscribe
 	// is called from Manager.stopAll while m.mu is held, so an unbounded wait
 	// here would deadlock every future ApplyScenario/Drain/Shutdown on the
-	// Rack over a single stuck gear. Past unsubscribeWait, give up on it: the
+	// Rack over a single stuck gear. Past rack.handler_stop_wait, give up on it: the
 	// same trade-off Drain makes against its own deadline, two functions above.
 	stopped := make(chan struct{})
 	go func() {
 		s.stopped.Wait()
 		close(stopped)
 	}()
+	wait := s.lane.handlerStopWait()
 	select {
 	case <-stopped:
-	case <-time.After(unsubscribeWait):
+	case <-time.After(wait):
 		s.lane.log().Error("hot lane: handler still running past the unsubscribe wait, giving up on it",
-			"subject", s.subject, "wait", unsubscribeWait)
+			"subject", s.subject, "wait", wait)
 	}
 
 	// Whatever was queued and never handled is no longer pending.

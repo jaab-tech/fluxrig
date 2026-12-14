@@ -46,6 +46,33 @@ type Manager interface {
 	History(ctx context.Context, kind Kind, name string) ([]ArtifactInfo, error)
 }
 
+// ScenarioContentImporter is implemented by a store that files scenarios in the
+// content store. A store that does not implement it (the shared spec store of a
+// cluster, which keeps scenarios in the registry) refuses a scenario upload.
+type ScenarioContentImporter interface {
+	// ImportScenarioContent stores a scenario that arrived as bytes. The name
+	// and tag come from the document, or from the arguments when they are set.
+	ImportScenarioContent(ctx context.Context, content []byte, name, tag string) (hash string, finalName string, finalTag string, err error)
+}
+
+// ErrNotFound reports a name or tag the store does not hold.
+var ErrNotFound = errors.New("artifact not found")
+
+// ScenarioReader is implemented by a store that reads a scenario of the content
+// store by name and tag, with "latest" for the highest version. Specs are read
+// through Load; this reads scenarios only, so a spec and a scenario of one name
+// are never confused.
+type ScenarioReader interface {
+	LoadScenario(ctx context.Context, name, tag string) ([]byte, error)
+}
+
+// ScenarioLister is implemented by a store that lists every version of every
+// scenario it holds. List answers for specs in the shared store of a cluster and
+// for every kind in a local one; this answers for scenarios in both.
+type ScenarioLister interface {
+	ListScenarios(ctx context.Context) ([]ArtifactInfo, error)
+}
+
 // Kind is what an artifact is. The store holds specs and scenarios in one index
 // and they are not interchangeable.
 type Kind string

@@ -106,7 +106,12 @@ type ScenarioController struct {
 	// YAML does not round-trip every value (a "\n" delimiter comes back
 	// empty), and a Rack keeps its gears only when a push matches its copy
 	// byte for byte.
-	activeYAML  []byte
+	activeYAML []byte
+	// activatedAt is when the active scenario was activated, sent with every
+	// push. Zero when the pointer predates it.
+	activatedAt time.Time
+	// pruner deletes the consumers of wires the active scenario dropped.
+	pruner      WireConsumerPruner
 	mixerID     uuid.UUID
 	waitTimeout time.Duration
 	specs       manager.Manager // resolves the spec artefacts a scenario names
@@ -185,8 +190,8 @@ func (c *ScenarioController) CurrentName() string {
 // holder moves the pointer, and every follower must converge on it so the API
 // reports the same scenario everywhere and each Mixer's topology rows match.
 // It polls at interval (a follower need not react instantly) and reloads only
-// when the pointer names a different scenario, so a steady state costs one
-// read per tick.
+// when the pointer names a different scenario or a new activation, so a
+// steady state costs one read per tick.
 func (c *ScenarioController) FollowActive(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 5 * time.Second
@@ -202,7 +207,7 @@ func (c *ScenarioController) FollowActive(ctx context.Context, interval time.Dur
 			if err != nil {
 				continue // no pointer, or a transient read error: try again
 			}
-			if active.Name == c.CurrentName() {
+			if active.Name == c.CurrentName() && active.ActivatedAt == c.activatedNanos() {
 				continue
 			}
 			if errLoad := c.LoadActive(ctx); errLoad != nil {
@@ -212,6 +217,17 @@ func (c *ScenarioController) FollowActive(ctx context.Context, interval time.Dur
 			}
 		}
 	}
+}
+
+// activatedNanos is when the active scenario was activated, in Unix
+// nanoseconds, or 0 when that is not known.
+func (c *ScenarioController) activatedNanos() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.activatedAt.IsZero() {
+		return 0
+	}
+	return c.activatedAt.UnixNano()
 }
 
 // GetActiveScenario returns the currently active scenario.
@@ -325,7 +341,7 @@ func (c *ScenarioController) PushActiveToRack(ctx context.Context, rackName stri
 // for nothing. A zero since always pushes.
 func (c *ScenarioController) PushActiveToRackSince(ctx context.Context, rackName string, since time.Time) error {
 	c.mu.Lock()
-	active, content := c.active, c.activeYAML
+	active, content, activatedAt := c.active, c.activeYAML, c.activatedAt
 	c.mu.Unlock()
 
 	if active == nil {
@@ -347,7 +363,7 @@ func (c *ScenarioController) PushActiveToRackSince(ctx context.Context, rackName
 		return fmt.Errorf("scenario bus not initialized")
 	}
 
-	return c.pushScenarioToRacks(ctx, active, content, rackName, false)
+	return c.pushScenarioToRacks(ctx, active, content, activatedAt, rackName, false)
 }
 
 func (c *ScenarioController) Activate(ctx context.Context, name string) error {
@@ -407,13 +423,15 @@ func (c *ScenarioController) Activate(ctx context.Context, name string) error {
 	if errEnc != nil {
 		return fmt.Errorf("failed to encode the registered scenario: %w", errEnc)
 	}
-	if err := c.repo.SetActive(ctx, registry.ActiveScenario{Name: safeName, Version: s.Meta.Version, Content: registered}); err != nil {
+	activatedAt := time.Now()
+	if err := c.repo.SetActive(ctx, registry.ActiveScenario{Name: safeName, Version: s.Meta.Version, Content: registered, ActivatedAt: activatedAt.UnixNano()}); err != nil {
 		return fmt.Errorf("failed to move the active scenario pointer: %w", err)
 	}
 
 	// 4. Set as active scenario in memory
 	c.active = &s
 	c.activeYAML = registered
+	c.activatedAt = activatedAt
 	c.deliveryMu.Lock()
 	c.activation++
 	c.deliveryMu.Unlock()
@@ -436,7 +454,7 @@ func (c *ScenarioController) Activate(ctx context.Context, name string) error {
 	c.mu.Unlock()
 
 	if bus != nil {
-		if err := c.pushScenarioToRacks(ctx, &push, content, "", true); err != nil {
+		if err := c.pushScenarioToRacks(ctx, &push, content, activatedAt, "", true); err != nil {
 			c.log.Warn("failed to push scenario to racks", "error", err)
 			return fmt.Errorf("scenario %q is active but was not delivered: %w", safeName, err)
 		}
@@ -510,6 +528,10 @@ func (c *ScenarioController) LoadActive(ctx context.Context) error {
 	}
 	c.active = &s
 	c.activeYAML = content
+	c.activatedAt = time.Time{}
+	if active.ActivatedAt > 0 {
+		c.activatedAt = time.Unix(0, active.ActivatedAt)
+	}
 	c.log.Info("active scenario restored", "name", name, "version", s.Meta.Version)
 	return nil
 }
@@ -719,8 +741,14 @@ func (c *ScenarioController) registerScenarioEntities(ctx context.Context, s *re
 // If specificRack is provided, it only pushes to that one.
 // Otherwise, it iterates over s.Racks.
 // reapply marks an activation: see fluxmsg.ScenarioPayload.Reapply.
-func (c *ScenarioController) pushScenarioToRacks(ctx context.Context, s *registry.Scenario, content []byte, specificRack string, reapply bool) error {
+// activatedAt is when the scenario was activated; every push carries it, so a
+// Rack that creates the consumer of a wire later starts it there.
+func (c *ScenarioController) pushScenarioToRacks(ctx context.Context, s *registry.Scenario, content []byte, activatedAt time.Time, specificRack string, reapply bool) error {
 	now := time.Now().Unix()
+	var activatedNanos int64
+	if !activatedAt.IsZero() {
+		activatedNanos = activatedAt.UnixNano()
+	}
 	scenarioName := s.Meta.Name
 	if scenarioName == "" {
 		scenarioName = fmt.Sprintf("scenario-%s", s.Meta.Version)
@@ -796,6 +824,8 @@ func (c *ScenarioController) pushScenarioToRacks(ctx context.Context, s *registr
 			MachineID: machineID,
 			Timestamp: now,
 			Reapply:   reapply,
+
+			ActivatedAt: activatedNanos,
 		}
 
 		// content is the scenario as registered, IDs included, encoded once

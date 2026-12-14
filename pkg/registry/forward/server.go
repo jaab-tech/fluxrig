@@ -55,7 +55,7 @@ func (s *Server) Start(nc *nats.Conn) error {
 	}
 	ops := []string{
 		OpRegisterEntity, OpApprove, OpRemoveEntity, OpRemoveByName, OpUpdateStatusEntity,
-		OpPutScenario, OpSetActive, OpImportSpec,
+		OpPutScenario, OpSetActive, OpImportSpec, OpImportScenario,
 	}
 	for _, op := range ops {
 		subject := SubjectPrefix + op
@@ -109,6 +109,10 @@ func (s *Server) handle(m *nats.Msg) {
 		s.importSpec(ctx, m, req)
 		return
 	}
+	if req.Op == OpImportScenario {
+		s.importScenario(ctx, m, req)
+		return
+	}
 	rack, err := s.execute(ctx, req)
 	if err != nil {
 		s.log.Warn("forwarded control write failed", "op", req.Op, "error", err)
@@ -159,6 +163,33 @@ func (s *Server) importSpec(ctx context.Context, m *nats.Msg, req Request) {
 	hash, name, tag, err := s.specs.ImportContent(ctx, req.SpecContent, req.SpecName, req.SpecTag)
 	if err != nil {
 		s.log.Warn("forwarded spec import failed", "spec", req.SpecName, "error", err)
+		s.reply(m, Response{ErrorCode: CodeOf(err), ErrorText: err.Error()})
+		return
+	}
+	s.reply(m, Response{SpecHash: hash, SpecName: name, SpecTag: tag})
+}
+
+// ScenarioImporter is what the holder runs a forwarded scenario upload against.
+// A store that holds no scenarios does not implement it, and the upload is
+// refused rather than filed somewhere it is not read.
+type ScenarioImporter interface {
+	ImportScenarioContent(ctx context.Context, content []byte, name, tag string) (hash, finalName, finalTag string, err error)
+}
+
+// importScenario runs a forwarded scenario upload and replies with what was stored.
+func (s *Server) importScenario(ctx context.Context, m *nats.Msg, req Request) {
+	if s.specs == nil {
+		s.reply(m, Response{ErrorCode: CodeNotLeaseHolder, ErrorText: ErrForbiddenNoHolder.Error()})
+		return
+	}
+	imp, ok := s.specs.(ScenarioImporter)
+	if !ok {
+		s.reply(m, Response{ErrorCode: CodeInternal, ErrorText: "this holder keeps no scenarios in its content store"})
+		return
+	}
+	hash, name, tag, err := imp.ImportScenarioContent(ctx, req.SpecContent, req.SpecName, req.SpecTag)
+	if err != nil {
+		s.log.Warn("forwarded scenario upload failed", "scenario", req.SpecName, "error", err)
 		s.reply(m, Response{ErrorCode: CodeOf(err), ErrorText: err.Error()})
 		return
 	}

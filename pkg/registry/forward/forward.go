@@ -43,6 +43,7 @@ const (
 	OpPutScenario        = "put_scenario"
 	OpSetActive          = "set_active"
 	OpImportSpec         = "import_spec"
+	OpImportScenario     = "import_scenario"
 )
 
 // Error codes that cross the hop. A caller maps the code back to the sentinel

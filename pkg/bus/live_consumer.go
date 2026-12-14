@@ -64,6 +64,22 @@ type liveConsumer struct {
 	// replay starts from the last message of each subject instead of from
 	// new messages on.
 	replay bool
+	// resumed starts the first consumer at a ResumePoint instead of at new
+	// messages: at floor when it is set, otherwise at started.
+	resumed bool
+	// floor is the first stream sequence to deliver when nothing has been
+	// settled yet; 0 when the start is by time or by new messages.
+	floor uint64
+
+	// durable, when set, names a consumer that outlives the subscription:
+	// the consumer of one wire of a Rack. It is bound when it exists, and
+	// created otherwise; Unsubscribe leaves it on the server, where it keeps
+	// the wire's place while the Rack restarts or reloads its scenario.
+	durable string
+	// durableInactive gives the inactivity limit of a durable consumer when
+	// it is created: the server deletes it after that long without a Rack
+	// reading it. 0 sets none.
+	durableInactive func(ctx context.Context) (time.Duration, error)
 
 	mu      sync.Mutex
 	cc      jetstream.ConsumeContext
@@ -106,8 +122,16 @@ func newLiveConsumer(js jetstream.JetStream, note func(string, error), stream, p
 func (l *liveConsumer) start(attempts int) error {
 	cfg := l.base
 	cfg.DeliverPolicy = jetstream.DeliverNewPolicy
-	if l.replay {
+	switch {
+	case l.replay:
 		cfg.DeliverPolicy = jetstream.DeliverLastPerSubjectPolicy
+	case l.resumed && l.floor > 0:
+		cfg.DeliverPolicy = jetstream.DeliverByStartSequencePolicy
+		cfg.OptStartSeq = l.floor
+	case l.resumed:
+		cfg.DeliverPolicy = jetstream.DeliverByStartTimePolicy
+		started := l.started
+		cfg.OptStartTime = &started
 	}
 	var err error
 	for i := 0; i < max(attempts, 1); i++ {
@@ -126,23 +150,22 @@ func (l *liveConsumer) start(attempts int) error {
 	return err
 }
 
-// consume creates one consumer with cfg and starts consuming it.
+// consume creates one consumer with cfg, or binds the durable one, and
+// starts consuming it.
 func (l *liveConsumer) consume(cfg jetstream.ConsumerConfig) error {
-	cfg.Name = fmt.Sprintf("%s-%s", l.prefix, uuid.New().String())
 	ctx, cancel := context.WithTimeout(context.Background(), l.opTimeout)
 	defer cancel()
-	if l.replicas != nil {
-		r, err := l.replicas(ctx)
-		l.note(cfg.FilterSubject, err)
-		if err != nil {
-			return fmt.Errorf("bus: replica count of the consumer for %s: %w", cfg.FilterSubject, err)
-		}
-		cfg.Replicas = r
+	var cons jetstream.Consumer
+	var err error
+	if l.durable != "" {
+		cfg.Name, cfg.Durable = l.durable, l.durable
+		cons, err = l.bindOrCreate(ctx, cfg)
+	} else {
+		cfg.Name = fmt.Sprintf("%s-%s", l.prefix, uuid.New().String())
+		cons, err = l.create(ctx, cfg, l.js.CreateOrUpdateConsumer)
 	}
-	cons, err := l.js.CreateOrUpdateConsumer(ctx, l.stream, cfg)
-	l.note(cfg.FilterSubject, err)
 	if err != nil {
-		return fmt.Errorf("bus: create consumer for %s: %w", cfg.FilterSubject, err)
+		return err
 	}
 	// The server sends a heartbeat every operation timeout on an idle pull,
 	// so a consumer lost with its server is noticed after two of them
@@ -151,7 +174,9 @@ func (l *liveConsumer) consume(cfg jetstream.ConsumerConfig) error {
 	cc, err := cons.Consume(l.deliver, jetstream.ConsumeErrHandler(l.onError),
 		jetstream.PullHeartbeat(l.opTimeout), jetstream.PullExpiry(4*l.opTimeout))
 	if err != nil {
-		l.deleteConsumer(cfg.Name)
+		if l.durable == "" {
+			l.deleteConsumer(cfg.Name)
+		}
 		return fmt.Errorf("bus: consume %s: %w", cfg.FilterSubject, err)
 	}
 	l.mu.Lock()
@@ -159,6 +184,73 @@ func (l *liveConsumer) consume(cfg jetstream.ConsumerConfig) error {
 	l.mu.Unlock()
 	go l.watch(cc)
 	return nil
+}
+
+type createFunc func(context.Context, string, jetstream.ConsumerConfig) (jetstream.Consumer, error)
+
+// create creates the consumer cfg describes, with its replica count.
+func (l *liveConsumer) create(ctx context.Context, cfg jetstream.ConsumerConfig, fn createFunc) (jetstream.Consumer, error) {
+	if l.replicas != nil {
+		r, err := l.replicas(ctx)
+		l.note(cfg.FilterSubject, err)
+		if err != nil {
+			return nil, fmt.Errorf("bus: replica count of the consumer for %s: %w", cfg.FilterSubject, err)
+		}
+		cfg.Replicas = r
+	}
+	cons, err := fn(ctx, l.stream, cfg)
+	l.note(cfg.FilterSubject, err)
+	if err != nil {
+		return nil, fmt.Errorf("bus: create consumer for %s: %w", cfg.FilterSubject, err)
+	}
+	return cons, nil
+}
+
+// bindOrCreate binds the durable consumer when the server has it, and creates
+// it with cfg otherwise. A bound consumer is reset to its ack floor: what the
+// previous holder received and did not acknowledge comes again now, in stream
+// order, instead of after its ack wait. Messages acknowledged above the floor
+// come again too, which the guaranteed lane allows.
+func (l *liveConsumer) bindOrCreate(ctx context.Context, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
+	cons, err := l.js.Consumer(ctx, l.stream, l.durable)
+	l.note(cfg.FilterSubject, err)
+	if errors.Is(err, jetstream.ErrConsumerNotFound) {
+		if l.durableInactive != nil {
+			d, errInactive := l.durableInactive(ctx)
+			l.note(cfg.FilterSubject, errInactive)
+			if errInactive != nil {
+				return nil, fmt.Errorf("bus: inactivity limit of the consumer for %s: %w", cfg.FilterSubject, errInactive)
+			}
+			cfg.InactiveThreshold = d
+		}
+		cons, err = l.create(ctx, cfg, l.js.CreateConsumer)
+		if err == nil {
+			slog.Info("NATS Bus: created the consumer of a wire", "stream", l.stream, "consumer", l.durable,
+				"subject", cfg.FilterSubject, "deliver", cfg.DeliverPolicy.String())
+			return cons, nil
+		}
+		if !errors.Is(err, jetstream.ErrConsumerExists) {
+			return nil, err
+		}
+		// Created by another attempt in the meantime: bind that one.
+		cons, err = l.js.Consumer(ctx, l.stream, l.durable)
+		l.note(cfg.FilterSubject, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("bus: bind consumer %s for %s: %w", l.durable, cfg.FilterSubject, err)
+	}
+	// A reset that fails costs time, not messages: the server delivers what
+	// was left unacknowledged once its ack wait passes.
+	_, errReset := l.js.ResetConsumer(ctx, l.stream, l.durable)
+	l.note(cfg.FilterSubject, errReset)
+	if errReset != nil {
+		slog.Warn("NATS Bus: could not reset the consumer of a wire to its ack floor; unacknowledged messages come after the ack wait",
+			"stream", l.stream, "consumer", l.durable, "error", errReset)
+	} else {
+		slog.Info("NATS Bus: resumed the consumer of a wire at its ack floor", "stream", l.stream, "consumer", l.durable,
+			"subject", cfg.FilterSubject)
+	}
+	return cons, nil
 }
 
 // watch signals when cc ends while it is still the current one: the client
@@ -197,6 +289,24 @@ func (l *liveConsumer) deliver(msg jetstream.Msg) {
 	if seq == 0 || !settled {
 		return
 	}
+	l.mu.Lock()
+	delete(l.pending, seq)
+	if seq > l.settled {
+		l.settled = seq
+	}
+	l.mu.Unlock()
+}
+
+// markSettled records msg as settled after deliver returned: its handler
+// deferred the settlement (Defer). Until then it counts as pending, so a
+// replacement consumer, or the next subscription of the wire, delivers it
+// again.
+func (l *liveConsumer) markSettled(msg jetstream.Msg) {
+	md, err := msg.Metadata()
+	if err != nil || md.Sequence.Stream == 0 {
+		return
+	}
+	seq := md.Sequence.Stream
 	l.mu.Lock()
 	delete(l.pending, seq)
 	if seq > l.settled {
@@ -317,18 +427,60 @@ func (l *liveConsumer) missedLimit() int {
 // constant for it.
 const errCodeConsumerOffline jetstream.ErrorCode = 10119
 
+// resumeFrom makes the subscription start at from instead of at new
+// messages. Call it before start.
+func (l *liveConsumer) resumeFrom(from ResumePoint) {
+	l.resumed = true
+	l.floor = from.Seq
+	if from.Seq == 0 && !from.Since.IsZero() {
+		l.started = from.Since
+	}
+}
+
+// ResumePoint reports where the subscription stopped: the first stream
+// sequence not settled, or, when nothing was settled, where it began. A
+// replaying subscription has none: it starts over by design. Neither has a
+// durable one: its consumer keeps the place on the server.
+func (l *liveConsumer) ResumePoint() (ResumePoint, bool) {
+	if l.replay || l.durable != "" {
+		return ResumePoint{}, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if from := l.firstUnsettled(); from > 0 {
+		return ResumePoint{Seq: from}, true
+	}
+	return ResumePoint{Since: l.started}, true
+}
+
+// firstUnsettled is the first stream sequence not settled: the lowest one
+// delivered and pending, or the one after the highest settled. Before any
+// message is settled the next one is unknown, so only the pending ones and the
+// floor count: settled+1 would be sequence 1, a replay of the whole stream. 0
+// means nothing is known: no floor, nothing delivered. Call it with l.mu held.
+func (l *liveConsumer) firstUnsettled() uint64 {
+	var from uint64
+	switch {
+	case l.settled > 0:
+		from = l.settled + 1
+	case l.floor > 0:
+		from = l.floor
+	}
+	for seq := range l.pending {
+		if from == 0 || seq < from {
+			from = seq
+		}
+	}
+	return from
+}
+
 // resumeConfig starts a replacement at the first message not settled.
 func (l *liveConsumer) resumeConfig() (jetstream.ConsumerConfig, uint64) {
 	cfg := l.base
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	from := l.settled + 1
-	for seq := range l.pending {
-		if seq < from {
-			from = seq
-		}
-	}
-	if l.settled == 0 && len(l.pending) == 0 {
+	from := l.firstUnsettled()
+	if from == 0 {
 		if l.replay {
 			// Nothing delivered yet: the replay starts over.
 			cfg.DeliverPolicy = jetstream.DeliverLastPerSubjectPolicy
@@ -403,7 +555,9 @@ func (l *liveConsumer) deleteConsumer(name string) {
 	}
 }
 
-// Unsubscribe stops the subscription and deletes its consumer.
+// Unsubscribe stops the subscription and deletes its consumer. A durable
+// consumer stays: the next subscription of the wire binds it, and the Mixer
+// deletes it when the wire leaves the scenario.
 func (l *liveConsumer) Unsubscribe() error {
 	l.closeOnce.Do(func() { close(l.done) })
 	l.mu.Lock()
@@ -412,8 +566,13 @@ func (l *liveConsumer) Unsubscribe() error {
 	if cc != nil {
 		cc.Stop()
 	}
-	if name != "" {
+	if name != "" && l.durable == "" {
 		l.deleteConsumer(name)
 	}
 	return nil
 }
+
+var (
+	_ Resumable          = (*liveConsumer)(nil)
+	_ ResumingSubscriber = (*NatsBus)(nil)
+)

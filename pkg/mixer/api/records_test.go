@@ -147,6 +147,52 @@ func TestRecordAPIQueryExportAndVerifyUseTrustedStreamingChain(t *testing.T) {
 	require.NotContains(t, export.Body.String(), `"seq":2`)
 }
 
+// At the limit an answer holds the first entries, or with latest the last ones,
+// in both cases oldest first and saying that something was left out.
+func TestRecordQueryKeepsTheFirstOrTheLatestEntriesAtTheLimit(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	pub := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
+	base := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	var entries []record.Entry
+	for i := uint64(1); i <= 5; i++ {
+		entries = append(entries, record.Entry{Subject: "flux.record.mixer", Seq: i, Time: base.Add(time.Duration(i) * time.Minute), Data: []byte(`{"action":"a"}`)})
+	}
+	first, err := record.BuildSeal(1, record.ZeroHash, entries[:3], nil, 1, 3, priv)
+	require.NoError(t, err)
+	second, err := record.BuildSeal(2, first.Hash, entries[3:], nil, 4, 5, priv)
+	require.NoError(t, err)
+	s, done := recordAPIServer(t, []string{pub}, []record.Seal{first, second})
+	defer done()
+
+	query := func(q string) ([]uint64, bool) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.handleRecords(rec, httptest.NewRequest(http.MethodGet, "/api/v1/records?"+q, nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var res RecordsResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		var seqs []uint64
+		for _, e := range res.Entries {
+			seqs = append(seqs, e.Seq)
+		}
+		return seqs, res.Truncated
+	}
+	seqs, truncated := query("limit=2")
+	require.Equal(t, []uint64{1, 2}, seqs)
+	require.True(t, truncated)
+	seqs, truncated = query("limit=2&latest=true")
+	require.Equal(t, []uint64{4, 5}, seqs)
+	require.True(t, truncated)
+	seqs, truncated = query("limit=10&latest=true")
+	require.Equal(t, []uint64{1, 2, 3, 4, 5}, seqs)
+	require.False(t, truncated)
+
+	rec := httptest.NewRecorder()
+	s.handleRecords(rec, httptest.NewRequest(http.MethodGet, "/api/v1/records?latest=maybe", nil))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
 func TestRecordAPIVerifyRejectsAnUntrustedSigner(t *testing.T) {
 	_, signer, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)

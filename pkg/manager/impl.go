@@ -320,6 +320,42 @@ func (m *DefaultManager) ImportScenario(ctx context.Context, filePath, nameOverr
 	return m.importArtifact(content, fallbackName(filePath), nameOverride, tagOverride, "scenario")
 }
 
+// ListScenarios lists every version of every scenario, in the order of List.
+func (m *DefaultManager) ListScenarios(ctx context.Context) ([]ArtifactInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := m.collect(KindScenario, m.index.Scenarios)
+	sortArtifacts(out)
+	return out, nil
+}
+
+// LoadScenario returns the bytes of a scenario by name and tag, or by "latest".
+func (m *DefaultManager) LoadScenario(ctx context.Context, name, tag string) ([]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	tags, ok := m.index.Scenarios[name]
+	if !ok {
+		return nil, fmt.Errorf("scenario %q: %w", name, ErrNotFound)
+	}
+	if tag == "latest" {
+		tag = m.resolveLatest(tags)
+		if tag == "" {
+			return nil, fmt.Errorf("no versions of scenario %q: %w", name, ErrNotFound)
+		}
+	}
+	hash, ok := tags[tag]
+	if !ok {
+		return nil, fmt.Errorf("scenario %s:%s: %w", name, tag, ErrNotFound)
+	}
+	return m.store.Get(hash)
+}
+
+// ImportScenarioContent stores a scenario that arrived as bytes, as an upload
+// does. A document that declares no name has no filename to fall back on.
+func (m *DefaultManager) ImportScenarioContent(ctx context.Context, content []byte, nameOverride, tagOverride string) (string, string, string, error) {
+	return m.importArtifact(content, "", nameOverride, tagOverride, "scenario")
+}
+
 // importArtifact is the shared import logic for specs and scenarios.
 func (m *DefaultManager) importArtifact(content []byte, nameFallback, nameOverride, tagOverride, kind string) (string, string, string, error) {
 	// 1. What the document says it is
@@ -517,7 +553,7 @@ func (m *DefaultManager) History(ctx context.Context, kind Kind, name string) ([
 	}
 	tags, ok := index[name]
 	if !ok {
-		return nil, fmt.Errorf("no %s named %q in the store", kind, name)
+		return nil, fmt.Errorf("no %s named %q in the store: %w", kind, name, ErrNotFound)
 	}
 	out := m.collect(kind, map[string]map[string]string{name: tags})
 	// Newest first, and newest means the highest version -- not the last

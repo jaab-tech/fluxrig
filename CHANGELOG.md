@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Version | Date | Status | Summary |
 | :--- | :--- | :--- | :--- |
+| [v0.18.0](#v0180) | 2026-12-14 | Delivered |  |
 | [v0.17.1](#v0171) | 2026-12-08 | Delivered | A Mixer that lost its trail no longer writes over the copy in its sink, and nats-server 2.15.3 fixes a queue subscription weight amplification and two races |
 | [v0.17.0](#v0170) | 2026-12-07 | Delivered |  |
 | [v0.16.0](#v0160) | 2026-11-23 | Delivered | A Coat Check daemon no longer loses a timeout to the bucket's expiry and takes up what was parked before it started, `delete_on_restore` can make a parked entry single use, the moov modules move, and Go 1.26.11 fixes GO-2026-6859 |
@@ -34,6 +35,158 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | [v0.7.1](#v071) | 2026-08-10 | Delivered | ISO 8583 TLV length hardening |
 | [v0.7.0](#v070) | 2026-08-01 | Delivered | Payment switch: Conductor gear, gear manifests, ISO 8583 TLS |
 
+
+## [v0.18.0] - 2026-12-14 {#v0180}
+
+### Upgrading
+
+- **`fluxrig scenario permissions` grants each Rack its wire consumers by
+  name.** A Rack may create, look up and reset the consumer of each wire it
+  reads, and no other consumer on that wire's subject. A NATS that gives each
+  Rack its own user needs the permissions generated again.
+- **A database that the Mixer creates is in the DuckDB 2.0 format.** DuckDB
+  2.0.1 creates `flux.duckdb` in a format that DuckDB 1.5 cannot open. A
+  database that an earlier Mixer created keeps its format, and an earlier
+  Mixer can still open it after this one wrote to it. A tool that reads the
+  database of a new Mixer needs DuckDB 2.0 or later.
+
+### Added
+
+- **The Mixer keeps versions of scenarios in its content store.**
+  `POST /api/v1/scenarios` files a scenario under `name:tag`, as
+  `POST /api/v1/specs` files a spec. The same bytes again are the same
+  version, and a tag that names other bytes answers 409.
+  `GET /api/v1/scenarios` lists every version, newest first, with its hash,
+  and marks the version that runs as active. `GET /api/v1/scenarios/{name}/{tag}`
+  returns a document, by tag or `latest`.
+  `POST /api/v1/scenarios/{name}/{tag}/activate` activates a stored version,
+  and the audit trail records its URN and its SHA-256. With several Mixers, a
+  Mixer without the lease sends an upload to the lease holder.
+- **`POST /api/v1/scenarios/validate` checks a scenario and stores nothing.**
+  It answers `valid` and a list of issues, each with a severity and a line.
+  An error is what an upload refuses. A warning is what an upload accepts,
+  for example a deploy to a Rack that is not active or a spec that is not in
+  the store.
+- **A browser session opens the API.** `POST /api/v1/session` with the token
+  sets a session cookie, which lasts `api.session_ttl` (8 hours by default),
+  and `DELETE /api/v1/session` ends it. A request that changes something and
+  has only the cookie must send the header `X-Fluxrig-Console: 1`. Without
+  it the Mixer answers 403 and records the refusal. A request with the bearer
+  token does not need the header. A session is valid only on the Mixer that
+  made it: behind a load balancer, keep each session on one Mixer.
+- **`fluxrig scenario calm` and `GET /api/v1/topology/calm` describe a
+  scenario as a [CALM](https://calm.finos.org) 1.3 architecture.** Racks and
+  the Mixer are `system` nodes, gears are `service` nodes, and a zone is a
+  `network`. What is specific to fluxrig is in the `metadata` of each node.
+- **`GET /api/v1/records` with `latest=true` keeps the latest entries at its
+  limit.** Without it the query keeps the first entries, so a long range did
+  not show the last events. The entries stay in time order, and `truncated`
+  tells that the limit cut the list.
+- **A load run can report while it runs.** A `sim.start` with
+  `progress_every` (100 ms or more) makes the observer send reports marked
+  `interim` until the run ends. `POST /api/v1/control/sim/start` accepts
+  `run_id` and `test_case`. When the active scenario is in the content store,
+  the Mixer adds its URN and its hash to the command.
+- **`sdk.DeferAck` lets a gear acknowledge a bus message when its work is
+  done.** A gear that hands a message to work that ends later calls it in
+  `Process`, and calls the function it returns when the work ends: nil
+  acknowledges the message, an error has the bus deliver it again. Until then
+  a reload or a lost consumer delivers it again. On a wire in memory there is
+  nothing to defer.
+- **Three Rack limits that were fixed in the code are settings.**
+  `rack.stop_quiesce_timeout` (5s) bounds how long a reload or a shutdown
+  waits for the hot lane to empty before it stops the gears.
+  `rack.handler_stop_wait` (5s) bounds how long removing a wire waits for a
+  handler that is still running. `rack.control_queue_size` (100) is how many
+  commands each gear holds before it reads them.
+- **The Mixer deletes the consumers of wires that the active scenario no
+  longer reads.** The Mixer that holds the lease checks every
+  `mixer.wire_consumer_prune_interval` (1 minute; `0s` turns it off). It
+  leaves a consumer that a Rack still reads. A consumer that no Rack reads
+  for `snake.wire_consumer_inactive_threshold` is deleted by the server; that
+  Rack setting is `0s` by default, which takes the stream's
+  `stream_max_age`.
+
+### Changed
+
+- **Built with Go 1.27.5 and Bento v1.23.0.** Bento v1.23.0 needs Go 1.27.4
+  or later. `go.mod` names Go 1.27.5, the latest patch release, and a build
+  from source needs that Go or a newer one.
+  The other direct dependencies with a newer release move too: DuckDB
+  (`duckdb-go` v2.20001.0), `moov-io/base` v0.69.0, `moov-io/iso8583`
+  v0.26.6, `moov-io/rtp20022` v0.12.6, `golang.org/x/mod` v0.44.0 and
+  `golang.org/x/sys` v0.51.0.
+
+### Fixed
+
+- **`rack.handshake_interval` sets how often a Rack sends its sync probes
+  again.** The Rack read the setting and then used a fixed 500 ms.
+- **The scenario diagram labels the link to the bus TLS, not mTLS.** The bus
+  has server TLS only.
+- **The Rack builds static again, at 41 MB instead of 98 MB.** The `fluxrig
+  record` commands linked the Mixer's telemetry package, and with it DuckDB,
+  so the Rack needed cgo and could not run from a `scratch` container. The
+  object store and OTLP clients now live in `pkg/ingest/transport`, which does
+  not link DuckDB. `make build` builds the Rack with `CGO_ENABLED=0`, and
+  `make lint` fails when anything the Rack links needs cgo
+  (`check-rack-no-cgo`). Sizes are stripped linux/amd64 builds with Go 1.26.11.
+- **The Rack's log WAL holds to `store.wal_max_size_mb`.** The size was
+  checked only after a batch shipped, and only logged a warning, so during
+  an outage the WAL grew until the disk was full. The shipper now drops the
+  oldest lines while the WAL is over its cap, also while the bus refuses,
+  and logs how many it dropped.
+- **The payment switch example loads a spec that ships.**
+  `examples/scenarios/payment_switch_two_regions.yaml` named
+  `specs/switch_v87.yaml`, which is in no repository. It now reads
+  `examples/specs/iso8583-v87-ascii.yaml`, which has every field the switch
+  routes and correlates on.
+- **The example Mixer configuration says the API token is required.**
+  `examples/configs/fluxrig-mixer.toml.example` shows `api.auth_token` and
+  `FLUXRIG_API_AUTH_TOKEN`. Without one, the Mixer does not start.
+- **Built with Go 1.26.12 and `golang.org/x/net` v0.64.0.** They fix
+  GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7039 and GO-2026-7037 in
+  `net/http`, `net/http/httputil` and `mime/multipart`. `govulncheck` traced
+  them to code that calls `net/http`, including the Mixer API, and finds
+  nothing now.
+- **`go-openapi/swag` `yamlutils` and `jsonutils` v0.27.1.** They fix
+  GHSA-hwp8-w8pv-xq8f (YAML alias expansion in `YAMLToJSON`) and
+  GHSA-xh24-9qpg-8w28 (stack overflow in `jsonutils`). The Mixer links them
+  through its OpenAPI packages. `/swagger/` serves the spec built into the
+  binary, and no outside YAML or JSON reaches the affected functions.
+- **JSON numbers from a Bento input stay numbers on the next gear.** Bento
+  reads a JSON number as text, and the message carried it as text over the
+  bus. Whole numbers now arrive as integers and fractions as floats. A whole
+  number too large for a 64-bit integer stays text, so no digit is lost.
+- **A wire on the bus keeps its place across a scenario reload and a Rack
+  restart.** A reload deleted the consumer of each bus wire, and the new
+  consumer started at new messages. A message published while the gears or
+  the Rack restarted, or received and not yet acknowledged, never arrived,
+  also on the guaranteed lane. Each wire now reads through a durable consumer
+  of its own, named for the Rack and the wire. A reload or a restart binds it
+  again and resets it to the first message not acknowledged, so a message can
+  arrive two times.
+- **The Bento gear acknowledges a message from the bus when its output has
+  written it.** It acknowledged the message when it entered its input queue,
+  so a reload, a stop or a crash lost what the queue and the pipeline held,
+  and an output that failed lost the message too. A failed output now has the
+  bus deliver the message again. A wire in memory has no acknowledgement and
+  keeps the earlier behaviour.
+- **A Rack that creates the consumer of a wire starts it at the time of the
+  activation.** It started at new messages, so what a Rack that applied the
+  activation first sent before this one subscribed never arrived. The Mixer
+  keeps the time with the active scenario and sends it with every push, so a
+  Rack that connects after the activation, or whose consumer passed its
+  inactivity limit, starts there too. A scenario activated before this
+  version has no time kept: its new consumers start at new messages until
+  the next activation.
+- **A message that reaches a wire before its gears start waits for them.**
+  The Rack gave it to a gear that had not started. A gear that could not take
+  it, such as one with a full input queue, held up the sync probe of the wire
+  behind it, and the scenario failed on the convergence timeout. A wire that
+  resumes after a reload gets such messages first.
+- **A bus consumer replaced before its first acknowledgement resumes at its
+  first pending message.** It started at sequence 1 of the stream, so it
+  delivered again every message of its subject that the stream held.
 
 ## [v0.17.1] - 2026-12-08 {#v0171}
 
@@ -681,7 +834,8 @@ The payment-switch release: the **Conductor** transaction switch, a manifest sys
 - **Snake Protocol**: Secure tunneling implementation for Rack-to-Mixer connectivity.
 - **FluxMsg**: Canonical JSON schema for inter-gear communication.
 
-[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.17.1...HEAD
+[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.18.0...HEAD
+[v0.18.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.18.0
 [v0.17.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.17.1
 [v0.17.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.17.0
 [v0.16.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.16.0

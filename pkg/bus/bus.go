@@ -41,10 +41,14 @@ type ConnectOptions struct {
 	InsecureSkipVerify        bool          // Optional bypass for local testing
 	InProcessServer           any           // Optional direct NATS server instance (In-Process)
 	InactiveThreshold         time.Duration // Time after which the NATS server cleans up idle consumers
-	KeepConsumers             bool          // Leave an ended subscription's ephemeral consumer to InactiveThreshold: a NATS that limits a Rack cannot let it delete consumers, whose names carry no Rack
-	InitialRetryWait          time.Duration // Base wait time for initial connection retries
-	InitialRetryAttempts      int           // Number of initial connection retry attempts
-	InitialRetryTimeout       time.Duration // Upper bound on the total time spent retrying the first connection; 0 means only the attempt count limits it
+	// WireConsumerInactiveThreshold is how long the durable consumer of a
+	// Rack's wire stays on the server with no Rack reading it. Zero takes
+	// the stream's maximum age.
+	WireConsumerInactiveThreshold time.Duration
+	KeepConsumers                 bool          // Leave an ended subscription's ephemeral consumer to InactiveThreshold: a NATS that limits a Rack cannot let it delete consumers, whose names carry no Rack
+	InitialRetryWait              time.Duration // Base wait time for initial connection retries
+	InitialRetryAttempts          int           // Number of initial connection retry attempts
+	InitialRetryTimeout           time.Duration // Upper bound on the total time spent retrying the first connection; 0 means only the attempt count limits it
 	// Ctx bounds the initial connection retry: a caller with a shutdown signal
 	// (SIGTERM/SIGINT) passes its context here so that signal is observed
 	// between retry attempts instead of only after the whole retry budget
@@ -154,4 +158,43 @@ type RawHandler func(ctx context.Context, subject string, data []byte)
 // Subscription represents an active listener.
 type Subscription interface {
 	Unsubscribe() error
+}
+
+// ResumePoint is where an acknowledged subscription stopped: the first stream
+// sequence it did not settle, or, when it settled nothing, the moment it began.
+// A new subscription that starts from it receives every message the old one
+// left unsettled, and every message published after the old one stopped. A
+// message can arrive twice across the change, which the guaranteed lane
+// allows.
+type ResumePoint struct {
+	// Seq is the first stream sequence not settled. 0 when nothing was
+	// delivered: Since applies instead.
+	Seq uint64
+	// Since is when the subscription began, used when Seq is 0.
+	Since time.Time
+}
+
+// Resumable is a subscription that can report where it stopped. Read it after
+// Unsubscribe: a message settled after the read is delivered again, never
+// skipped.
+type Resumable interface {
+	ResumePoint() (ResumePoint, bool)
+}
+
+// ResumingSubscriber is a bus that can start an acknowledged subscription
+// from a ResumePoint instead of from new messages. A scenario reload uses it
+// so that a wire on the bus loses nothing while its gears restart.
+type ResumingSubscriber interface {
+	SubscribeFrom(subject string, from ResumePoint, handler Handler) (Subscription, error)
+}
+
+// SubscribeFrom subscribes b to subject starting at from when b can resume,
+// and from new messages on when it cannot (a bus without JetStream sequences,
+// such as the mock). The wrappers around a bus forward through it, so a
+// resume reaches the bus underneath them.
+func SubscribeFrom(b Bus, subject string, from ResumePoint, handler Handler) (Subscription, error) {
+	if rs, ok := b.(ResumingSubscriber); ok {
+		return rs.SubscribeFrom(subject, from, handler)
+	}
+	return b.Subscribe(subject, handler)
 }

@@ -41,6 +41,14 @@ type RackSettings struct {
 	// long an emitting gear waits for room in a full queue before it gets an error.
 	LaneQueueSize   int    `koanf:"lane_queue_size" example:"1024"`
 	LaneSendTimeout string `koanf:"lane_send_timeout" example:"5s"`
+	// StopQuiesceTimeout bounds how long a scenario reload or a shutdown waits for
+	// the hot lane to empty before it stops the gears. HandlerStopWait bounds how
+	// long removing a wire waits for a handler that is still running.
+	StopQuiesceTimeout string `koanf:"stop_quiesce_timeout" example:"5s"`
+	HandlerStopWait    string `koanf:"handler_stop_wait" example:"5s"`
+	// ControlQueueSize is how many commands each gear holds before it reads them.
+	// A command that finds the queue full is dropped and logged.
+	ControlQueueSize int `koanf:"control_queue_size" example:"100"`
 	// OutboxMaxMessages caps how many bus-bound emissions wait in memory
 	// while the bus is down. When full the oldest entry is dropped and
 	// counted; the emitting gear is never blocked.
@@ -109,6 +117,9 @@ func LoadRack(path string) (*RackConfig, error) {
 	_ = k.Set("rack.handshake_interval", "500ms")
 	_ = k.Set("rack.lane_queue_size", 1024)
 	_ = k.Set("rack.lane_send_timeout", "5s")
+	_ = k.Set("rack.stop_quiesce_timeout", "5s")
+	_ = k.Set("rack.handler_stop_wait", "5s")
+	_ = k.Set("rack.control_queue_size", 100)
 	_ = k.Set("rack.outbox_max_messages", 10000)
 	_ = k.Set("rack.outbox_drain_retries", 3)
 	_ = k.Set("rack.outbox_order", "subject")
@@ -133,6 +144,7 @@ func LoadRack(path string) (*RackConfig, error) {
 	_ = k.Set("snake.subscription_retry_wait", "200ms")
 	_ = k.Set("snake.subscription_retry_attempts", 5)
 	_ = k.Set("snake.inactive_threshold", "30s")
+	_ = k.Set("snake.wire_consumer_inactive_threshold", "0s")
 	_ = k.Set("snake.convergence_delay", "100ms")
 	_ = k.Set("snake.initial_retry_wait", "500ms")
 	_ = k.Set("snake.initial_retry_attempts", 10)

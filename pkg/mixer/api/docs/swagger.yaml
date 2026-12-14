@@ -97,6 +97,13 @@ definitions:
         description: Name of the rack.
         example: rack-01
         type: string
+      online:
+        description: |-
+          Online reports whether a heartbeat arrived within registry.liveness_ttl.
+          It is presence, separate from Status: a suspended Rack can be online and
+          an active one offline.
+        example: true
+        type: boolean
       port:
         description: Port the Rack listens on.
         example: 4222
@@ -108,6 +115,10 @@ definitions:
       status:
         description: Status of the rack (active, inactive, pending).
         example: active
+        type: string
+      version:
+        description: Version of the Rack's binary.
+        example: v0.17.1
         type: string
     type: object
   api.RackStats:
@@ -172,8 +183,8 @@ definitions:
         type: integer
       truncated:
         description: |-
-          Truncated reports that the request hit its limit and older matching
-          entries were left out.
+          Truncated reports that the request hit its limit and matching entries
+          were left out: the later ones, or the earlier ones with latest=true.
         type: boolean
     type: object
   api.RecordsVerifyResponse:
@@ -200,6 +211,21 @@ definitions:
           and matches the trail. Zero means no sink was read.
         type: integer
     type: object
+  api.ScenarioActivated:
+    properties:
+      hash:
+        example: 5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb
+        type: string
+      name:
+        example: payment-switch
+        type: string
+      status:
+        example: active
+        type: string
+      urn:
+        example: payment-switch:v1.0.0
+        type: string
+    type: object
   api.ScenarioImportResponse:
     properties:
       name:
@@ -211,6 +237,86 @@ definitions:
         example: imported_and_activated
         type: string
     type: object
+  api.ScenarioIssue:
+    properties:
+      line:
+        description: Line of the document the issue is about, from 1; 0 when it is
+          about the whole.
+        example: 12
+        type: integer
+      message:
+        example: 'wire "a.out": target gear "b" is not defined'
+        type: string
+      severity:
+        enum:
+        - error
+        - warning
+        example: error
+        type: string
+    type: object
+  api.ScenarioSummary:
+    properties:
+      active:
+        description: Active is set on the version that the Mixer runs as its active
+          scenario.
+        example: true
+        type: boolean
+      hash:
+        example: 5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb
+        type: string
+      imported_at:
+        example: "2026-12-08T12:00:00Z"
+        type: string
+      latest:
+        example: true
+        type: boolean
+      name:
+        example: payment-switch
+        type: string
+      size:
+        example: 2048
+        type: integer
+      tag:
+        example: v1.0.0
+        type: string
+      urn:
+        example: payment-switch:v1.0.0
+        type: string
+    type: object
+  api.ScenarioUploaded:
+    properties:
+      hash:
+        example: 5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb
+        type: string
+      name:
+        example: payment-switch
+        type: string
+      tag:
+        example: v1.0.0
+        type: string
+      urn:
+        example: payment-switch:v1.0.0
+        type: string
+    type: object
+  api.ScenarioValidation:
+    properties:
+      issues:
+        items:
+          $ref: '#/definitions/api.ScenarioIssue'
+        type: array
+      name:
+        description: Name and Tag are what an upload would file the document under.
+        example: payment-switch
+        type: string
+      tag:
+        example: v1.0.1
+        type: string
+      valid:
+        description: 'Valid reports that no issue is an error: the upload would accept
+          it.'
+        example: true
+        type: boolean
+    type: object
   api.SimControlArgs:
     properties:
       from:
@@ -219,9 +325,22 @@ definitions:
         type: string
       over:
         type: string
+      run_id:
+        description: |-
+          RunID names the run that a start opens, for a gear that controls runs
+          (sim_load): it is used instead of the run id the gear is configured with,
+          so every start is a run of its own. Letters, digits, "-" and "_", at most 64.
+        example: smoke-20261209-1
+        type: string
       seed:
         type: integer
       shape:
+        type: string
+      test_case:
+        description: |-
+          TestCase names the test case a start runs, instead of the active one of
+          the gear's configuration.
+        example: smoke
         type: string
       to:
         type: number
@@ -312,6 +431,86 @@ definitions:
         example: synchronized
         type: string
     type: object
+  calm.Architecture:
+    properties:
+      $schema:
+        type: string
+      description:
+        type: string
+      metadata:
+        additionalProperties: {}
+        type: object
+      name:
+        type: string
+      nodes:
+        items:
+          $ref: '#/definitions/calm.Node'
+        type: array
+      relationships:
+        items:
+          $ref: '#/definitions/calm.Relationship'
+        type: array
+      unique-id:
+        type: string
+    type: object
+  calm.Connects:
+    properties:
+      destination:
+        $ref: '#/definitions/calm.NodeRef'
+      source:
+        $ref: '#/definitions/calm.NodeRef'
+    type: object
+  calm.Container:
+    properties:
+      container:
+        type: string
+      nodes:
+        items:
+          type: string
+        type: array
+    type: object
+  calm.Node:
+    properties:
+      description:
+        type: string
+      metadata:
+        additionalProperties: {}
+        type: object
+      name:
+        type: string
+      node-type:
+        type: string
+      unique-id:
+        type: string
+    type: object
+  calm.NodeRef:
+    properties:
+      node:
+        type: string
+    type: object
+  calm.Relationship:
+    properties:
+      description:
+        type: string
+      metadata:
+        additionalProperties: {}
+        type: object
+      protocol:
+        type: string
+      relationship-type:
+        $ref: '#/definitions/calm.RelationshipType'
+      unique-id:
+        type: string
+    type: object
+  calm.RelationshipType:
+    properties:
+      composed-of:
+        $ref: '#/definitions/calm.Container'
+      connects:
+        $ref: '#/definitions/calm.Connects'
+      deployed-in:
+        $ref: '#/definitions/calm.Container'
+    type: object
   catalog.TrustedKey:
     properties:
       fingerprint:
@@ -365,6 +564,14 @@ definitions:
       readHeaderTimeout:
         description: ReadHeaderTimeout for the HTTP server.
         example: 3s
+        type: string
+      sessionTTL:
+        description: |-
+          SessionTTL is how long a browser session lasts. A session is made from
+          the auth token, once, and carried in a cookie, for the routes an
+          extension serves to a browser (the event stream of a console cannot
+          send a header).
+        example: 8h
         type: string
       tlscertFile:
         description: TLSCertFile path to server certificate.
@@ -538,6 +745,14 @@ definitions:
       startupScenario:
         description: StartupScenario reference to the scenario to load on startup.
         type: string
+      wireConsumerPruneInterval:
+        description: |-
+          WireConsumerPruneInterval is how often the Mixer that holds the write
+          lease deletes the consumers of Rack wires that the active scenario no
+          longer reads. "0s" turns it off: such a consumer then stays until its
+          inactivity limit (the Rack's snake.wire_consumer_inactive_threshold).
+        example: 1m
+        type: string
     type: object
   config.NATSStorageConfig:
     properties:
@@ -601,6 +816,12 @@ definitions:
     properties:
       cleanupTimeout:
         type: string
+      controlQueueSize:
+        description: |-
+          ControlQueueSize is how many commands each gear holds before it reads them.
+          A command that finds the queue full is dropped and logged.
+        example: 100
+        type: integer
       convergenceTimeout:
         type: string
       drainTimeout:
@@ -612,6 +833,9 @@ definitions:
       enrollmentInterval:
         type: string
       enrollmentTimeout:
+        type: string
+      handlerStopWait:
+        example: 5s
         type: string
       handshakeInterval:
         type: string
@@ -669,6 +893,13 @@ definitions:
           emission ahead of an older one on the same subject, and "none" forwards
           whatever the bus takes as it takes it.
         example: subject
+        type: string
+      stopQuiesceTimeout:
+        description: |-
+          StopQuiesceTimeout bounds how long a scenario reload or a shutdown waits for
+          the hot lane to empty before it stops the gears. HandlerStopWait bounds how
+          long removing a wire waits for a handler that is still running.
+        example: 5s
         type: string
     type: object
   config.RecordConfig:
@@ -1146,6 +1377,14 @@ definitions:
       url:
         example: nats://localhost:4222
         type: string
+      wireConsumerInactiveThreshold:
+        description: |-
+          WireConsumerInactiveThreshold is how long the durable consumer of one
+          wire of a Rack stays on the server with no Rack reading it. The Rack
+          sets it when it creates the consumer. "0s" takes the stream's maximum
+          age (stream_max_age). Rack-side only.
+        example: 0s
+        type: string
     type: object
   config.StorageConfig:
     properties:
@@ -1482,7 +1721,10 @@ paths:
       description: Sends a start, stop, rate, or reset command to a named gear and
         waits for it to acknowledge receiving the command. The gear must be running
         on an enrolled Rack and subscribed to its control plane; the response reflects
-        delivery, not that the gear finished acting on the command.
+        delivery, not that the gear finished acting on the command. A start also carries
+        the URN and the hash of the active scenario when it is one of the content
+        store, so a run can say what it ran against; run_id and test_case select the
+        run and its test case on a gear that controls runs.
       parameters:
       - description: Command
         enum:
@@ -1623,6 +1865,31 @@ paths:
       summary: List Racks
       tags:
       - registry
+  /racks/{id}:
+    delete:
+      description: Removes a Rack from the registry. The Rack is named by its machine
+        ID or by its name. The same handler as the other Rack actions answers it,
+        so the removal is recorded in the audit trail as "rack.remove".
+      parameters:
+      - description: Rack machine ID or name
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ActionResponse'
+        "404":
+          description: Rack not found
+          schema:
+            type: string
+      summary: Remove a Rack
+      tags:
+      - registry
   /racks/{id}/{action}:
     post:
       consumes:
@@ -1684,6 +1951,11 @@ paths:
         in: query
         name: limit
         type: integer
+      - description: When the limit is reached, keep the latest matching entries and
+          not the first
+        in: query
+        name: latest
+        type: boolean
       produces:
       - application/json
       responses:
@@ -1826,6 +2098,52 @@ paths:
       summary: Get Active Scenario
       tags:
       - scenario
+  /scenario/active/gears/{gear}/spec/doc:
+    get:
+      description: 'Renders, for a person, the messages and the data elements of the
+        spec that a gear of the active scenario names in its configuration (spec_path,
+        or spec). The spec is read from the store when the scenario names it as name:tag
+        or by hash, and from a file where the Mixer runs when it names a path inside
+        that directory. The complete variant, which includes what the spec marks `scope:
+        private`, is the default: this route requires the API token or a session.'
+      parameters:
+      - description: Name of the gear in the active scenario
+        in: path
+        name: gear
+        required: true
+        type: string
+      - description: html (default) or markdown
+        in: query
+        name: format
+        type: string
+      - description: complete (default) or public
+        in: query
+        name: scope
+        type: string
+      produces:
+      - text/html
+      - text/plain
+      responses:
+        "200":
+          description: the protocol reference
+          schema:
+            type: string
+        "400":
+          description: unknown scope or format
+          schema:
+            type: string
+        "404":
+          description: no active scenario, no such gear, the gear names no spec, or
+            the spec is not where the Mixer can read it
+          schema:
+            type: string
+        "422":
+          description: the spec does not load
+          schema:
+            type: string
+      summary: The protocol reference of the spec a gear uses
+      tags:
+      - specs
   /scenario/import:
     post:
       consumes:
@@ -1879,6 +2197,300 @@ paths:
       summary: Import Scenario
       tags:
       - scenario
+  /scenarios:
+    get:
+      description: 'Every version of every scenario, by name and then newest first,
+        with its hash. The version that the Mixer runs as its active scenario has
+        "active": true.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/api.ScenarioSummary'
+            type: array
+        "501":
+          description: this store holds no scenarios in the content store
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer: retry'
+          schema:
+            type: string
+      summary: List the scenarios in the content store
+      tags:
+      - scenario
+    post:
+      consumes:
+      - application/yaml
+      description: 'Validates the scenario and its gear configs, then files it under
+        name:tag. The scenario declares its meta.name and meta.version; the query
+        parameters override them. The name is normalised as the registry names a scenario:
+        a character outside letters, digits, "-" and "_" becomes "_" (so "Getting
+        Started" is filed as "Getting_Started"). A tag that already names other content
+        is refused: change the version. In a cluster the upload goes to the lease
+        holder, which files it in the shared store. A store that holds no scenarios
+        answers 501.'
+      parameters:
+      - description: Name to file under. Overrides meta.name.
+        in: query
+        name: name
+        type: string
+      - description: Version tag (e.g. v1.0.0). Overrides meta.version.
+        in: query
+        name: tag
+        type: string
+      - description: The scenario document, as YAML
+        in: body
+        name: body
+        required: true
+        schema:
+          type: string
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/api.ScenarioUploaded'
+        "400":
+          description: the scenario does not validate
+          schema:
+            type: string
+        "409":
+          description: name:tag already names other content
+          schema:
+            type: string
+        "413":
+          description: larger than mixer.max_payload_size
+          schema:
+            type: string
+        "501":
+          description: this store holds no scenarios in the content store
+          schema:
+            type: string
+        "503":
+          description: 'no spec store, or the store is unavailable: retry'
+          schema:
+            type: string
+      summary: Upload a scenario into the content store
+      tags:
+      - scenario
+  /scenarios/{name}:
+    get:
+      description: Every version of one scenario in the content store, newest first,
+        with its hash. The name is normalised as an upload normalises it.
+      parameters:
+      - description: Scenario name
+        in: path
+        name: name
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/api.ScenarioSummary'
+            type: array
+        "404":
+          description: no scenario of that name
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer: retry'
+          schema:
+            type: string
+      summary: List the versions of a scenario
+      tags:
+      - scenario
+  /scenarios/{name}/{tag}:
+    get:
+      description: The scenario document as uploaded, byte for byte.
+      parameters:
+      - description: Scenario name
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: Version tag, or 'latest'
+        in: path
+        name: tag
+        required: true
+        type: string
+      produces:
+      - text/plain
+      responses:
+        "200":
+          description: the scenario document
+          schema:
+            type: string
+        "404":
+          description: no scenario of that name and tag
+          schema:
+            type: string
+        "501":
+          description: this store holds no scenarios in the content store
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer: retry'
+          schema:
+            type: string
+      summary: Fetch a stored scenario
+      tags:
+      - scenario
+  /scenarios/{name}/{tag}/activate:
+    post:
+      description: Activates one version of a scenario in the content store, by its
+        URN. The gear configs are checked as on an import. "latest" activates the
+        highest version. The record of the activation names the URN and the hash of
+        the bytes.
+      parameters:
+      - description: Scenario name
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: Version tag, or 'latest'
+        in: path
+        name: tag
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ScenarioActivated'
+        "202":
+          description: 'active, but not yet delivered: no target Rack was reachable'
+          schema:
+            type: string
+        "400":
+          description: the stored scenario does not validate
+          schema:
+            type: string
+        "404":
+          description: no scenario of that name and tag
+          schema:
+            type: string
+        "409":
+          description: a gear deploys to a name that is not an active Rack
+          schema:
+            type: string
+        "501":
+          description: this store holds no scenarios in the content store
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer, or no Mixer holds the write lease:
+            retry'
+          schema:
+            type: string
+      summary: Activate a stored scenario
+      tags:
+      - scenario
+  /scenarios/validate:
+    post:
+      consumes:
+      - application/yaml
+      description: 'Runs the checks of the upload (YAML, structure, wires, gear configs,
+        name and version, a version that already names other content) and reports
+        every finding with the line it is about. It also warns of what an upload accepts
+        but an activation would refuse, or that looks wrong: a Rack that is not active,
+        a gear type this Mixer does not know, a wire to a port a gear does not declare,
+        a spec that is not in the store. Nothing is stored or changed. The structure
+        checks stop at the first error; the others report all they find. The answer
+        is 200 whether the document is valid or not.'
+      parameters:
+      - description: The scenario document, as YAML
+        in: body
+        name: body
+        required: true
+        schema:
+          type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ScenarioValidation'
+        "413":
+          description: larger than mixer.max_payload_size
+          schema:
+            type: string
+      summary: Check a scenario document without storing it
+      tags:
+      - scenario
+  /session:
+    delete:
+      description: 'Ends the session that the cookie names and clears the cookie.
+        A live session must also send the X-Fluxrig-Console: 1 header. With no live
+        session the answer is the same.'
+      responses:
+        "204":
+          description: signed out
+        "403":
+          description: a live session must send the X-Fluxrig-Console header
+          schema:
+            type: string
+      summary: Sign out
+      tags:
+      - session
+    get:
+      description: 'Answers {"active": true} when the cookie names a live session
+        and {"active": false} otherwise, with 200 either way and no credentials.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            properties:
+              active:
+                type: boolean
+            type: object
+      summary: Is there a live session
+      tags:
+      - session
+    post:
+      consumes:
+      - application/json
+      description: 'Turns the API token into a session cookie (HttpOnly, SameSite=Strict)
+        that lasts api.session_ttl. The token is not kept in the browser. A request
+        that changes something and carries the cookie must also send the X-Fluxrig-Console:
+        1 header.'
+      parameters:
+      - description: The API token
+        in: body
+        name: body
+        required: true
+        schema:
+          properties:
+            token:
+              type: string
+          type: object
+      responses:
+        "204":
+          description: signed in; the cookie is set
+        "400":
+          description: 'the body is not {\"token\": \"...\"}'
+          schema:
+            type: string
+        "401":
+          description: unauthorized
+          schema:
+            type: string
+      summary: Sign in with the API token
+      tags:
+      - session
   /specs:
     get:
       description: Every spec in the content-addressed store, by name, version tag
@@ -2079,6 +2691,32 @@ paths:
       summary: Query Telemetry
       tags:
       - telemetry
+  /topology/calm:
+    get:
+      description: The topology of the active scenario (Racks, the gears deployed
+        to them, wires, sockets and the Mixer) as a CALM 1.3 architecture document,
+        the same one that `fluxrig scenario calm` writes. A node says what it stands
+        for in metadata.fluxrig (its kind, and the name of the Rack or gear), so a
+        client can show the state of each. Irregularities of the topology, such as
+        a wire to a gear no one defines, are in metadata.fluxrig.problems.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/calm.Architecture'
+        "404":
+          description: no scenario is active
+          schema:
+            type: string
+        "503":
+          description: the scenario controller is not ready
+          schema:
+            type: string
+      summary: The active scenario as a CALM architecture
+      tags:
+      - topology
   /topology/list:
     get:
       description: Returns the projected topology with rack and gear details.

@@ -62,11 +62,19 @@ type specVersion struct {
 const (
 	specBlobPrefix    = "blob."
 	specVersionPrefix = "spec."
-	specMigratedKey   = "meta.migrated"
-	hashPrefix        = "sha256:"
+	// scenarioVersionPrefix keys a scenario version. Specs keep their keys, so
+	// a spec and a scenario of the same name never collide.
+	scenarioVersionPrefix = "scenario."
+	specMigratedKey       = "meta.migrated"
+	hashPrefix            = "sha256:"
 )
 
-var _ manager.Manager = (*SpecStore)(nil)
+var (
+	_ manager.Manager                 = (*SpecStore)(nil)
+	_ manager.ScenarioContentImporter = (*SpecStore)(nil)
+	_ manager.ScenarioReader          = (*SpecStore)(nil)
+	_ manager.ScenarioLister          = (*SpecStore)(nil)
+)
 
 // NewSpecStore returns a store over bucket. maxSize is the largest spec it
 // accepts, which must not exceed the bucket's max value size. lease is the
@@ -78,13 +86,26 @@ func NewSpecStore(bucket Bucket, maxSize int, lease *Lease) *SpecStore {
 
 func b64(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
 
-func specVersionKey(name, tag string) string {
-	return specVersionPrefix + b64(name) + "." + b64(tag)
+// versionPrefix is the key prefix of one kind of version.
+func versionPrefix(kind manager.Kind) string {
+	if kind == manager.KindScenario {
+		return scenarioVersionPrefix
+	}
+	return specVersionPrefix
+}
+
+func versionKey(kind manager.Kind, name, tag string) string {
+	return versionPrefix(kind) + b64(name) + "." + b64(tag)
 }
 
 // parseVersionKey decodes a spec.<name>.<tag> key.
 func parseVersionKey(key string) (name, tag string, ok bool) {
-	parts := strings.Split(strings.TrimPrefix(key, specVersionPrefix), ".")
+	return parseVersionKeyOf(specVersionPrefix, key)
+}
+
+// parseVersionKeyOf decodes a <prefix><name>.<tag> key.
+func parseVersionKeyOf(prefix, key string) (name, tag string, ok bool) {
+	parts := strings.Split(strings.TrimPrefix(key, prefix), ".")
 	if len(parts) != 2 {
 		return "", "", false
 	}
@@ -147,12 +168,24 @@ func (s *SpecStore) ImportContent(ctx context.Context, content []byte, name, tag
 		ImportedAt: s.now().UTC(),
 		Title:      header.Title,
 		Protocol:   header.Protocol,
-	})
+	}, manager.KindSpec)
+}
+
+// ImportScenarioContent files a scenario under name:tag in the same content
+// store, under its own key prefix. The rules are the spec's: the same bytes are
+// one artefact, and a tag that names other bytes is refused. Only the lease
+// holder writes, as for specs.
+func (s *SpecStore) ImportScenarioContent(ctx context.Context, content []byte, name, tag string) (string, string, string, error) {
+	header := manager.ParseHeader(content)
+	return s.importContent(ctx, content, name, tag, specVersion{
+		ImportedAt: s.now().UTC(),
+		Title:      header.Title,
+	}, manager.KindScenario)
 }
 
 // importContent stores content with the attributes in attrs. Hash and Size
 // are filled here.
-func (s *SpecStore) importContent(ctx context.Context, content []byte, name, tag string, attrs specVersion) (string, string, string, error) {
+func (s *SpecStore) importContent(ctx context.Context, content []byte, name, tag string, attrs specVersion, kind manager.Kind) (string, string, string, error) {
 	if err := s.requireLease(); err != nil {
 		return "", "", "", err
 	}
@@ -171,7 +204,7 @@ func (s *SpecStore) importContent(ctx context.Context, content []byte, name, tag
 		tag = manager.SemverTag(header.Version)
 	}
 	if tag == "" {
-		existing, err := s.versions(ctx, name)
+		existing, err := s.versionsOf(ctx, kind, name)
 		if err != nil {
 			return "", "", "", err
 		}
@@ -199,12 +232,12 @@ func (s *SpecStore) importContent(ctx context.Context, content []byte, name, tag
 	if err != nil {
 		return "", "", "", err
 	}
-	vkey := specVersionKey(name, tag)
+	vkey := versionKey(kind, name, tag)
 	if _, err := s.bucket.Create(ctx, vkey, value); err != nil {
 		if !errors.Is(err, errConflict) {
 			return "", "", "", fmt.Errorf("kvstore: specs: record %s:%s: %w", name, tag, err)
 		}
-		cur, errGet := s.version(ctx, name, tag)
+		cur, errGet := s.versionOf(ctx, kind, name, tag)
 		if errGet != nil {
 			return "", "", "", errGet
 		}
@@ -215,14 +248,19 @@ func (s *SpecStore) importContent(ctx context.Context, content []byte, name, tag
 	return hash, name, tag, nil
 }
 
-// ImportScenario is not supported: on a Mixer, scenarios live in the registry.
+// ImportScenario is not supported: the shared store takes a scenario as bytes,
+// through ImportScenarioContent, never as a file read on this Mixer.
 func (s *SpecStore) ImportScenario(context.Context, string, string, string) (string, string, string, error) {
-	return "", "", "", fmt.Errorf("kvstore: specs: scenarios are stored in the registry, not in the spec store")
+	return "", "", "", fmt.Errorf("kvstore: specs: a scenario is uploaded as bytes, not read from a file")
 }
 
 // version reads one version record.
 func (s *SpecStore) version(ctx context.Context, name, tag string) (specVersion, error) {
-	raw, _, err := s.bucket.Get(ctx, specVersionKey(name, tag))
+	return s.versionOf(ctx, manager.KindSpec, name, tag)
+}
+
+func (s *SpecStore) versionOf(ctx context.Context, kind manager.Kind, name, tag string) (specVersion, error) {
+	raw, _, err := s.bucket.Get(ctx, versionKey(kind, name, tag))
 	if errors.Is(err, errKeyNotFound) {
 		return specVersion{}, fmt.Errorf("version not found: %s:%s: %w", name, tag, registry.ErrNotFound)
 	}
@@ -238,17 +276,23 @@ func (s *SpecStore) version(ctx context.Context, name, tag string) (specVersion,
 
 // versions reads every version of one spec, by tag.
 func (s *SpecStore) versions(ctx context.Context, name string) (map[string]specVersion, error) {
-	keys, err := s.bucket.Keys(ctx, specVersionPrefix+b64(name)+".")
+	return s.versionsOf(ctx, manager.KindSpec, name)
+}
+
+// versionsOf reads every version of one artifact of a kind, by tag.
+func (s *SpecStore) versionsOf(ctx context.Context, kind manager.Kind, name string) (map[string]specVersion, error) {
+	prefix := versionPrefix(kind)
+	keys, err := s.bucket.Keys(ctx, prefix+b64(name)+".")
 	if err != nil {
 		return nil, fmt.Errorf("kvstore: specs: list %s: %w", name, err)
 	}
 	out := make(map[string]specVersion, len(keys))
 	for _, k := range keys {
-		n, tag, ok := parseVersionKey(k)
+		n, tag, ok := parseVersionKeyOf(prefix, k)
 		if !ok || n != name {
 			continue
 		}
-		v, errV := s.version(ctx, name, tag)
+		v, errV := s.versionOf(ctx, kind, name, tag)
 		if errors.Is(errV, registry.ErrNotFound) {
 			continue // removed since the listing
 		}
@@ -258,6 +302,72 @@ func (s *SpecStore) versions(ctx context.Context, name string) (map[string]specV
 		out[tag] = v
 	}
 	return out, nil
+}
+
+// ListScenarios lists every version of every scenario of the store.
+func (s *SpecStore) ListScenarios(ctx context.Context) ([]manager.ArtifactInfo, error) {
+	keys, err := s.bucket.Keys(ctx, scenarioVersionPrefix)
+	if err != nil {
+		return nil, fmt.Errorf("kvstore: specs: list scenarios: %w", err)
+	}
+	byName := map[string]map[string]specVersion{}
+	for _, k := range keys {
+		name, tag, ok := parseVersionKeyOf(scenarioVersionPrefix, k)
+		if !ok {
+			continue
+		}
+		v, errV := s.versionOf(ctx, manager.KindScenario, name, tag)
+		if errors.Is(errV, registry.ErrNotFound) {
+			continue // removed since the listing
+		}
+		if errV != nil {
+			return nil, errV
+		}
+		if byName[name] == nil {
+			byName[name] = map[string]specVersion{}
+		}
+		byName[name][tag] = v
+	}
+	var out []manager.ArtifactInfo
+	for name, vs := range byName {
+		out = append(out, artifacts(manager.KindScenario, name, vs)...)
+	}
+	manager.SortArtifacts(out)
+	return out, nil
+}
+
+// LoadScenario returns a scenario's bytes by name and tag, or by "latest".
+func (s *SpecStore) LoadScenario(ctx context.Context, name, tag string) ([]byte, error) {
+	if tag == "latest" {
+		vs, err := s.versionsOf(ctx, manager.KindScenario, name)
+		if err != nil {
+			return nil, err
+		}
+		tags := make([]string, 0, len(vs))
+		for t := range vs {
+			tags = append(tags, t)
+		}
+		tag = manager.LatestTag(tags)
+		if tag == "" {
+			return nil, fmt.Errorf("no versions of scenario %q: %w", name, registry.ErrNotFound)
+		}
+	}
+	v, err := s.versionOf(ctx, manager.KindScenario, name, tag)
+	if err != nil {
+		return nil, err
+	}
+	key, err := blobKey(v.Hash)
+	if err != nil {
+		return nil, err
+	}
+	content, _, err := s.bucket.Get(ctx, key)
+	if errors.Is(err, errKeyNotFound) {
+		return nil, fmt.Errorf("scenario %s:%s: %w", name, tag, registry.ErrNotFound)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("kvstore: specs: read scenario %s:%s: %w", name, tag, err)
+	}
+	return content, nil
 }
 
 // Load returns a spec's bytes, by hash (bare hex, or with a sha256: prefix),
@@ -344,7 +454,7 @@ func (s *SpecStore) List(ctx context.Context) ([]manager.ArtifactInfo, error) {
 	}
 	var out []manager.ArtifactInfo
 	for name, vs := range byName {
-		out = append(out, artifacts(name, vs)...)
+		out = append(out, artifacts(manager.KindSpec, name, vs)...)
 	}
 	manager.SortArtifacts(out)
 	return out, nil
@@ -352,24 +462,24 @@ func (s *SpecStore) List(ctx context.Context) ([]manager.ArtifactInfo, error) {
 
 // History returns every version of one spec, newest version first.
 func (s *SpecStore) History(ctx context.Context, kind manager.Kind, name string) ([]manager.ArtifactInfo, error) {
-	if kind != manager.KindSpec {
-		return nil, fmt.Errorf("kvstore: specs: the spec store holds specs, not %s", kind)
+	if kind != manager.KindSpec && kind != manager.KindScenario {
+		return nil, fmt.Errorf("kvstore: specs: the store holds specs and scenarios, not %s", kind)
 	}
-	vs, err := s.versions(ctx, name)
+	vs, err := s.versionsOf(ctx, kind, name)
 	if err != nil {
 		return nil, err
 	}
 	if len(vs) == 0 {
 		return nil, fmt.Errorf("no %s named %q in the store: %w", kind, name, registry.ErrNotFound)
 	}
-	out := artifacts(name, vs)
+	out := artifacts(kind, name, vs)
 	sort.Slice(out, func(i, j int) bool { return semver.Compare(out[i].Tag, out[j].Tag) > 0 })
 	return out, nil
 }
 
 // artifacts turns one spec's versions into listings. Every tag that carries
 // the bytes of the highest version is marked latest, as the local store does.
-func artifacts(name string, vs map[string]specVersion) []manager.ArtifactInfo {
+func artifacts(kind manager.Kind, name string, vs map[string]specVersion) []manager.ArtifactInfo {
 	tags := make([]string, 0, len(vs))
 	for t := range vs {
 		tags = append(tags, t)
@@ -381,7 +491,7 @@ func artifacts(name string, vs map[string]specVersion) []manager.ArtifactInfo {
 	out := make([]manager.ArtifactInfo, 0, len(vs))
 	for tag, v := range vs {
 		out = append(out, manager.ArtifactInfo{
-			Kind: manager.KindSpec, Name: name, Tag: tag, Hash: v.Hash,
+			Kind: kind, Name: name, Tag: tag, Hash: v.Hash,
 			ImportedAt: v.ImportedAt, Size: v.Size, Title: v.Title, Protocol: v.Protocol,
 			Latest: latestHash != "" && v.Hash == latestHash,
 		})
@@ -429,7 +539,7 @@ func (s *SpecStore) MigrateFrom(ctx context.Context, local manager.Manager, mixe
 		if attrs.ImportedAt.IsZero() {
 			attrs.ImportedAt = s.now().UTC()
 		}
-		_, _, _, errImp := s.importContent(ctx, content, it.Name, it.Tag, attrs)
+		_, _, _, errImp := s.importContent(ctx, content, it.Name, it.Tag, attrs, manager.KindSpec)
 		switch {
 		case errors.Is(errImp, manager.ErrVersionExists), errors.Is(errImp, manager.ErrTooLarge):
 			res.Conflicts = append(res.Conflicts, it.Name+":"+it.Tag)

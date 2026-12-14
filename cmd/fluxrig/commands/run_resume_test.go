@@ -28,7 +28,7 @@ type fakeApplier struct {
 
 func (f *fakeApplier) NeedsBus(*registry.Scenario) bool { return f.needsBus }
 
-func (f *fakeApplier) ApplyScenario(_ context.Context, sc *registry.Scenario) error {
+func (f *fakeApplier) ApplyScenarioAt(_ context.Context, sc *registry.Scenario, _ time.Time) error {
 	if f.err != nil {
 		return f.err
 	}

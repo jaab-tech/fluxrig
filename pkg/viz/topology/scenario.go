@@ -1,7 +1,7 @@
 // Copyright (c) 2026 JAAB Tech SAS, Uruguay
 // SPDX-License-Identifier: Apache-2.0
 
-package likec4
+package topology
 
 import (
 	"bytes"
@@ -71,10 +71,10 @@ type Wire struct {
 func ParseScenario(content []byte) (*Scenario, []string, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(content, &doc); err != nil {
-		return nil, nil, fmt.Errorf("likec4: not valid YAML: %w", err)
+		return nil, nil, fmt.Errorf("topology: not valid YAML: %w", err)
 	}
 	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-		return nil, nil, fmt.Errorf("likec4: scenario must be a YAML mapping")
+		return nil, nil, fmt.Errorf("topology: scenario must be a YAML mapping")
 	}
 	root := doc.Content[0]
 

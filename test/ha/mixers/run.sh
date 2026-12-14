@@ -858,6 +858,90 @@ expect_spec_shared() {
 	echo "$what: spec imported through $via is served by every Mixer"
 }
 
+# expect_scenario_shared uploads a scenario through a Mixer that does not hold
+# the lease ($2 is the holder), so the upload is forwarded, and asserts that
+# every Mixer then reads back the same bytes, by the tag and by "latest". The
+# scenario is the small example the documentation uses, under a name and
+# version of its own.
+expect_scenario_shared() {
+	local what=$1 holder=$2 via code c api f body t0 name
+	via=$(survivor "$holder")
+	if ! wait_api "$via"; then
+		fail "$what: the API of $via did not answer within ${API_WAIT}s"
+		return
+	fi
+	name=ha-probe-scenario
+	f="$RESULTS/scenario_$what.yaml"
+	sed -e "s/^  name: Getting Started/  name: $name/" -e "s/^  version: v1.0.0/  version: v1.0.$(date +%s)/" \
+		"$ROOT/examples/scenarios/getting_started.yaml" >"$f"
+	grep -q "  name: $name" "$f" || { fail "$what: the example scenario no longer has the name this probe renames"; return; }
+	code=$(curl -s -m 30 -o "$f.answer" -w "%{http_code}" -X POST "$via/scenarios" \
+		-H 'Content-Type: application/x-yaml' --data-binary @"$f" || true)
+	if [ "$code" != 201 ]; then
+		fail "$what: scenario upload through a non-holder answered $code: $(head -c 300 "$f.answer")"
+		return
+	fi
+	tag=$(sed -n 's/.*"tag":"\([^"]*\)".*/\1/p' "$f.answer")
+	body=$(cat "$f")
+	local t0 got
+	for c in $MIXERS; do
+		api=$(api_of "$c")
+		t0=$SECONDS
+		while :; do
+			got=$(curl -s -m 10 "$api/scenarios/$name/$tag" || true)
+			if [ "$got" = "$body" ]; then break; fi
+			if ((SECONDS - t0 >= WRITE_WAIT)); then
+				fail "$what: $c does not serve the scenario uploaded through $via after ${WRITE_WAIT}s"
+				break
+			fi
+			sleep 2 # poll interval
+		done
+		((SECONDS - t0 > 0)) && echo "$what: $c served the scenario after $((SECONDS - t0))s"
+	done
+	echo "$what: scenario uploaded through $via is read back by every Mixer"
+}
+
+# expect_scenario_active activates the scenario that expect_scenario_shared
+# uploaded, by its URN, through a Mixer that does not hold the lease, and asserts
+# that every Mixer then reports it as the active scenario. The version of the
+# upload is unique to this run, so the active scenario names it, and no other.
+expect_scenario_active() {
+	local what=$1 holder=$2 via code c api t0 got name tag ans
+	via=$(survivor "$holder")
+	if ! wait_api "$via"; then
+		fail "$what: the API of $via did not answer within ${API_WAIT}s"
+		return
+	fi
+	ans="$RESULTS/scenario_$what.yaml.answer"
+	name=$(sed -n 's/.*"name":"\([^"]*\)".*/\1/p' "$ans")
+	tag=$(sed -n 's/.*"tag":"\([^"]*\)".*/\1/p' "$ans")
+	if [ -z "$name" ] || [ -z "$tag" ]; then
+		fail "$what: the upload answer names no scenario: $(head -c 200 "$ans")"
+		return
+	fi
+	code=$(curl -s -m 60 -o "$RESULTS/scenario_$what.activate" -w "%{http_code}" -X POST \
+		"$via/scenarios/$name/$tag/activate" || true)
+	if [ "$code" != 200 ]; then
+		fail "$what: activation of $name:$tag through a non-holder answered $code: $(head -c 300 "$RESULTS/scenario_$what.activate")"
+		return
+	fi
+	for c in $MIXERS; do
+		api=$(api_of "$c")
+		t0=$SECONDS
+		while :; do
+			got=$(curl -s -m 10 "$api/scenario/active" || true)
+			if grep -q "$tag" <<<"$got"; then break; fi
+			if ((SECONDS - t0 >= WRITE_WAIT)); then
+				fail "$what: $c does not report $name:$tag as active after ${WRITE_WAIT}s: $(head -c 200 <<<"$got")"
+				break
+			fi
+			sleep 2 # poll interval
+		done
+		((SECONDS - t0 > 0)) && echo "$what: $c reports the activation after $((SECONDS - t0))s"
+	done
+	echo "$what: $name:$tag activated through $via and active on every Mixer"
+}
+
 # expect_2xx asserts that a status code is a success.
 expect_2xx() {
 	case "$2" in 2??) ;; *) fail "$1 answered $2, want 2xx" ;; esac
@@ -1032,12 +1116,14 @@ for sc in $SCENARIOS; do
 		measure up
 		expect_2xx "up: control write" "$LAST_WRITE"
 		expect_spec_shared up "$h"
+		expect_scenario_shared up "$h"
 		expect_lease_visible "$hid"
 		if took=$(wait_racks_online); then
 			echo "up: every Rack online ${took}s after the lease"
 		else
 			fail "up: not every Rack read online within ${RACKS_WAIT}s"
 		fi
+		expect_scenario_active up "$h"
 		;;
 	kill-holder | stop-holder)
 		measure "$sc-before"

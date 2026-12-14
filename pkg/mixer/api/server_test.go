@@ -531,6 +531,10 @@ type MockScenarioController struct {
 	ActivateFunc func(ctx context.Context, name string) error
 	// PushActiveToRackSinceFunc, when set, replaces the push.
 	PushActiveToRackSinceFunc func(ctx context.Context, rack string, since time.Time) error
+	// Name and Version are what CurrentName and CurrentVersion answer, when set.
+	Name, Version string
+	// ActiveScenario is what GetActiveScenario answers; nil means none is active.
+	ActiveScenario *registry.Scenario
 }
 
 func (m *MockScenarioController) Import(ctx context.Context, data []byte, dryRun bool) (string, error) {
@@ -546,13 +550,19 @@ func (m *MockScenarioController) Activate(ctx context.Context, name string) erro
 	return nil
 }
 func (m *MockScenarioController) CurrentVersion() string {
+	if m.Version != "" {
+		return m.Version
+	}
 	return "1.0"
 }
 func (m *MockScenarioController) CurrentName() string {
+	if m.Name != "" {
+		return m.Name
+	}
 	return "test-scenario"
 }
 func (m *MockScenarioController) GetActiveScenario() *registry.Scenario {
-	return nil
+	return m.ActiveScenario
 }
 func (m *MockScenarioController) PushActiveToRackSince(ctx context.Context, rack string, since time.Time) error {
 	if m.PushActiveToRackSinceFunc != nil {

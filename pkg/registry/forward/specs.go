@@ -52,6 +52,45 @@ func (s *Specs) ImportContent(ctx context.Context, content []byte, name, tag str
 	return resp.SpecHash, resp.SpecName, resp.SpecTag, nil
 }
 
+// ImportScenarioContent uploads a scenario on the holder, and forwards it from
+// a Mixer that does not hold the lease, as ImportContent does for a spec.
+func (s *Specs) ImportScenarioContent(ctx context.Context, content []byte, name, tag string) (string, string, string, error) {
+	if !s.forwarding() {
+		imp, ok := s.Manager.(manager.ScenarioContentImporter)
+		if !ok {
+			return "", "", "", fmt.Errorf("forward: this store holds no scenarios")
+		}
+		return imp.ImportScenarioContent(ctx, content, name, tag)
+	}
+	resp, err := s.fwd.Do(ctx, Request{Op: OpImportScenario, SpecContent: content, SpecName: name, SpecTag: tag})
+	if err != nil {
+		return "", "", "", err
+	}
+	if errResp := ErrorOf(resp.ErrorCode, resp.ErrorText); errResp != nil {
+		return "", "", "", errResp
+	}
+	return resp.SpecHash, resp.SpecName, resp.SpecTag, nil
+}
+
+// ListScenarios lists the scenarios of the store on this Mixer. Reads stay local.
+func (s *Specs) ListScenarios(ctx context.Context) ([]manager.ArtifactInfo, error) {
+	l, ok := s.Manager.(manager.ScenarioLister)
+	if !ok {
+		return nil, fmt.Errorf("forward: this store holds no scenarios")
+	}
+	return l.ListScenarios(ctx)
+}
+
+// LoadScenario reads a scenario from the store on this Mixer. Reads stay local,
+// as for specs: the shared store is the same for every Mixer of the cluster.
+func (s *Specs) LoadScenario(ctx context.Context, name, tag string) ([]byte, error) {
+	r, ok := s.Manager.(manager.ScenarioReader)
+	if !ok {
+		return nil, fmt.Errorf("forward: this store holds no scenarios")
+	}
+	return r.LoadScenario(ctx, name, tag)
+}
+
 // Import reads a file and imports it as ImportContent does. A document that
 // declares no name takes the file name.
 func (s *Specs) Import(ctx context.Context, filePath, name, tag string) (string, string, string, error) {
