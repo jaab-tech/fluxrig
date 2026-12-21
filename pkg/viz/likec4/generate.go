@@ -202,25 +202,36 @@ func writeModel(b *strings.Builder, m *topology.Model) {
 		fmt.Fprintf(b, "%s}\n", indent)
 	}
 
-	// Zones wrap their racks and the external endpoints of gears deployed
-	// there, so a zone reads as "the region": racks plus its external world.
-	for _, z := range m.Zones {
-		fmt.Fprintf(b, "  %s = %s %s {\n", z.ID, topology.KindZone, quote(z.Title))
+	// Zones wrap the zones of the level below, their racks, and the external
+	// endpoints that the labels of their gears place there.
+	var writeZone func(z topology.Zone, indent string)
+	writeZone = func(z topology.Zone, indent string) {
+		fmt.Fprintf(b, "%s%s = %s %s {\n", indent, z.ID, topology.KindZone, quote(z.Title))
+		for _, child := range m.Zones {
+			if child.Parent == z.ID {
+				writeZone(child, indent+"  ")
+			}
+		}
 		for _, c := range m.Containers {
 			if c.Zone == z.ID {
-				writeContainer(c, "    ")
+				writeContainer(c, indent+"  ")
 			}
 		}
 		for _, e := range m.Externals {
-			if zoneOfGear(m, e.Gear) == z.ID {
-				fmt.Fprintf(b, "    %s = %s %s {\n      description %s\n    }\n",
-					e.ID, topology.KindExternal, quote(e.Title), quote(e.Desc))
+			if e.Zone == z.ID {
+				fmt.Fprintf(b, "%s  %s = %s %s {\n%s    description %s\n%s  }\n",
+					indent, e.ID, topology.KindExternal, quote(e.Title), indent, quote(e.Desc), indent)
 			}
 		}
 		if m.MixerZone == z.ID && m.MixerID != "" {
-			writeMixerElement(b, m, "    ")
+			writeMixerElement(b, m, indent+"  ")
 		}
-		b.WriteString("  }\n")
+		fmt.Fprintf(b, "%s}\n", indent)
+	}
+	for _, z := range m.Zones {
+		if z.Parent == "" {
+			writeZone(z, "  ")
+		}
 	}
 	for _, c := range m.Containers {
 		if c.Zone == "" {
@@ -238,7 +249,7 @@ func writeModel(b *strings.Builder, m *topology.Model) {
 
 	// External socket endpoints outside every zone.
 	for _, e := range m.Externals {
-		if zoneOfGear(m, e.Gear) == "" {
+		if e.Zone == "" {
 			fmt.Fprintf(b, "  %s = %s %s {\n    description %s\n  }\n",
 				e.ID, topology.KindExternal, quote(e.Title), quote(e.Desc))
 		}
@@ -302,6 +313,14 @@ func writeModel(b *strings.Builder, m *topology.Model) {
 			quote("One bidirectional socket; "+sk.From+" dials "+sk.To+", data flows both ways"))
 	}
 	for _, e := range m.Externals {
+		if !e.Socket {
+			from, to := extPath(m, e), pathOf(m, e.Gear)
+			if !e.Inbound {
+				from, to = to, from
+			}
+			fmt.Fprintf(b, "  %s -[wire]-> %s %s\n", from, to, quote(e.Label))
+			continue
+		}
 		if e.Inbound {
 			fmt.Fprintf(b, "  %s -[socket]-> %s %s %s\n",
 				extPath(m, e), pathOf(m, e.Gear), quote(e.Label),
@@ -356,7 +375,7 @@ func writeViews(b *strings.Builder, m *topology.Model, help string) {
 	// Racks stay collapsed at this level; drill into a region view for detail.
 	includes := []string{"*"}
 	for _, z := range m.Zones {
-		includes = append(includes, z.ID+".*")
+		includes = append(includes, zonePath(m, z.ID)+".*")
 	}
 	fmt.Fprintf(b, "    include %s\n", strings.Join(includes, ", "))
 	b.WriteString("    autoLayout LeftRight\n  }\n")
@@ -368,7 +387,7 @@ func writeViews(b *strings.Builder, m *topology.Model, help string) {
 			zIncludes = append(zIncludes, m.MixerID)
 		}
 		fmt.Fprintf(b, "  view %s of %s {\n    title %s\n    include %s\n",
-			viewID("of_", z.ID), z.ID, quote(z.Title), strings.Join(zIncludes, ", "))
+			viewID("of_", z.ID), zonePath(m, z.ID), quote(z.Title), strings.Join(zIncludes, ", "))
 		b.WriteString("    autoLayout LeftRight\n  }\n")
 	}
 
@@ -429,21 +448,21 @@ func containerPath(m *topology.Model, c topology.Container) string {
 	if c.Zone == "" {
 		return c.ID
 	}
-	return c.Zone + "." + c.ID
+	return zonePath(m, c.Zone) + "." + c.ID
 }
 
-// zoneOfGear returns the zone id enclosing a gear's container ("" for none).
-func zoneOfGear(m *topology.Model, gearName string) string {
-	g, ok := m.Gears[gearName]
-	if !ok || g.Parent == "" {
-		return ""
-	}
-	for _, c := range m.Containers {
-		if c.ID == g.Parent {
-			return c.Zone
+// zonePath returns the fully-qualified path of a zone, through every zone
+// that encloses it.
+func zonePath(m *topology.Model, id string) string {
+	for _, z := range m.Zones {
+		if z.ID == id {
+			if z.Parent == "" {
+				return z.ID
+			}
+			return zonePath(m, z.Parent) + "." + z.ID
 		}
 	}
-	return ""
+	return id
 }
 
 // path returns the fully-qualified model path of a gear.
@@ -461,10 +480,10 @@ func pathOf(m *topology.Model, gearName string) string {
 }
 
 // extPath returns the fully-qualified path of an external endpoint (nested
-// in its gear's zone when there is one).
+// in the zone its gear's labels name, when they name one).
 func extPath(m *topology.Model, e topology.ExtNode) string {
-	if z := zoneOfGear(m, e.Gear); z != "" {
-		return z + "." + e.ID
+	if e.Zone != "" {
+		return zonePath(m, e.Zone) + "." + e.ID
 	}
 	return e.ID
 }

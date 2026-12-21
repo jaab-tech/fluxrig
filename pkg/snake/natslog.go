@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 )
 
 // natsLogger carries what the embedded NATS server reports into slog. Without
@@ -14,12 +15,17 @@ import (
 // route that drops, or a JetStream warning reaches no operator.
 type natsLogger struct {
 	log func() *slog.Logger
+	// fatal closes on the server's first fatal report, such as a JetStream
+	// that cannot open its store: the server goes on running without it, and
+	// the start must not wait for a readiness that does not come.
+	fatal     chan struct{}
+	fatalOnce sync.Once
 }
 
 // newNATSLogger returns a logger that reads slog.Default at each call, so a
 // handler installed after the server starts still receives its messages.
 func newNATSLogger() *natsLogger {
-	return &natsLogger{log: slog.Default}
+	return &natsLogger{log: slog.Default, fatal: make(chan struct{})}
 }
 
 func (l *natsLogger) emit(level slog.Level, format string, v ...any) {
@@ -41,7 +47,10 @@ func (l *natsLogger) Errorf(format string, v ...any) { l.emit(slog.LevelError, f
 
 // Fatalf logs at error level. The embedded server reports its own failure to
 // the caller; the process must not exit from inside a log call.
-func (l *natsLogger) Fatalf(format string, v ...any) { l.emit(slog.LevelError, format, v...) }
+func (l *natsLogger) Fatalf(format string, v ...any) {
+	l.emit(slog.LevelError, format, v...)
+	l.fatalOnce.Do(func() { close(l.fatal) })
+}
 
 // Debugf logs the server's debug output. The server sends it only when the
 // snake log level is debug or trace.

@@ -87,7 +87,7 @@ func TestExporters_Forensic(t *testing.T) {
 	})
 
 	t.Run("MetricExporter", func(t *testing.T) {
-		exp := NewMetricExporter(writer)
+		exp := NewMetricExporter(writer, 0)
 		err := exp.Export(context.Background(), &metricdata.ResourceMetrics{
 			ScopeMetrics: []metricdata.ScopeMetrics{
 				{

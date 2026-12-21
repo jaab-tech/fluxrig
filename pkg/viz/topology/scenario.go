@@ -33,6 +33,17 @@ type Meta struct {
 	// hosts the Mixer, so the diagram nests it inside that zone instead of
 	// drawing it outside every region.
 	MixerRegion string `yaml:"mixer_region"`
+	// Placement lists the label keys that nest Racks into containers, the
+	// outermost first. Empty means [region].
+	Placement []string `yaml:"placement"`
+	// Mixer places the Mixer with the same keys as a Rack. It wins over
+	// MixerRegion when both are set.
+	Mixer MixerMeta `yaml:"mixer"`
+}
+
+// MixerMeta is what a scenario says about its Mixer.
+type MixerMeta struct {
+	Labels map[string]string `yaml:"labels"`
 }
 
 // Labels are the single source of diagram semantics, on every component.

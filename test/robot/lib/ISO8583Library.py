@@ -11,6 +11,7 @@ import threading
 from robot.api import logger
 
 from binpaths import bin_dir
+from ports import port as shifted_port
 
 class ISO8583Library:
     """
@@ -34,7 +35,7 @@ class ISO8583Library:
         cwd = os.path.dirname(os.path.realpath(__file__))
         return os.path.abspath(os.path.join(cwd, '../../..'))
 
-    def run_native_load_test(self, target="localhost:8583", concurrency=10, rate=100, duration="10s", report_file="report.json", header_len=None, warmup=None, encoding=None):
+    def run_native_load_test(self, target=f"localhost:{shifted_port(8583)}", concurrency=10, rate=100, duration="10s", report_file="report.json", header_len=None, warmup=None, encoding=None):
         """
         Executes the Native Go Load Generator Synchronously (Blocking).
         Use this for standard benchmarks.
@@ -75,7 +76,7 @@ class ISO8583Library:
 
     # --- Async Methods for Variance/Spikes ---
 
-    def start_load_generator(self, alias, target="localhost:8583", concurrency=10, rate=100, duration="1h", report_file=None, header_len=None, encoding=None):
+    def start_load_generator(self, alias, target=f"localhost:{shifted_port(8583)}", concurrency=10, rate=100, duration="1h", report_file=None, header_len=None, encoding=None):
         """
         Starts a background Load Generator instance. 
         Useful for creating background noise or overlapping spikes.
@@ -153,11 +154,11 @@ class ISO8583Library:
 
     # --- TCP Echo/Sink Server (High Performance) ---
 
-    def start_echo_server(self, port=8590, log_file=None):
+    def start_echo_server(self, port=shifted_port(8590), log_file=None):
         """Starts the Go TCP Echo Server (Non-blocking)."""
         self._start_go_server(port, sink=False, log_file=log_file)
 
-    def start_sink_server(self, port=8590, log_file=None):
+    def start_sink_server(self, port=shifted_port(8590), log_file=None):
         """Starts the Go TCP Sink Server (Blackhole, Non-blocking)."""
         self._start_go_server(port, sink=True, log_file=log_file)
 
@@ -222,7 +223,7 @@ class ISO8583Library:
 
     # --- Tool Server (Functional / Legacy) ---
 
-    def start_iso_tool_server(self, port=8585):
+    def start_iso_tool_server(self, port=shifted_port(8585)):
         """Starts the Python Tool in Server Mode."""
         cmd = ["python3", self._tool_script, "--mode", "server", "--port", str(port)]
         logger.info(f"Starting ISO Tool Server: {' '.join(cmd)}")
@@ -344,7 +345,7 @@ class ISO8583Library:
 
     # --- Single-message exchange ---
 
-    def send_iso_message(self, message_hex, target="localhost:8583", header_len=2, timeout=10):
+    def send_iso_message(self, message_hex, target=f"localhost:{shifted_port(8583)}", header_len=2, timeout=10):
         """Sends one framed ISO8583 message and returns the reply as a hex string.
 
         Every other keyword here drives the load generator, which builds its own
@@ -376,7 +377,7 @@ class ISO8583Library:
         logger.info(f"Received {len(reply)} bytes: {reply.hex()}")
         return reply.hex()
 
-    def send_iso_message_expecting_no_reply(self, message_hex, target="localhost:8583",
+    def send_iso_message_expecting_no_reply(self, message_hex, target=f"localhost:{shifted_port(8583)}",
                                             header_len=2, wait="3"):
         """Sends one framed message and asserts that nothing comes back.
 
@@ -407,7 +408,7 @@ class ISO8583Library:
         raise AssertionError(
             "expected no reply within %ss, got %d bytes: %s" % (wait, len(data), data.hex()))
 
-    def send_iso_messages_together(self, messages_hex, target="localhost:8583",
+    def send_iso_messages_together(self, messages_hex, target=f"localhost:{shifted_port(8583)}",
                                    header_len=2, timeout=10):
         """Sends several messages on their own connections before reading any reply.
 
@@ -508,7 +509,7 @@ class ISO8583Library:
         if rate < float(threshold_percent):
              raise AssertionError(f"Response Rate {rate}% < {threshold_percent}% (Recv: {received}, Sent: {sent})")
 
-    def read_from_socket(self, host="127.0.0.1", port=8583, header_len=2, timeout=10):
+    def read_from_socket(self, host="127.0.0.1", port=shifted_port(8583), header_len=2, timeout=10):
         """Reads a single framed ISO8583 message from a TCP socket.
         
         Args:
@@ -547,7 +548,7 @@ class ISO8583Library:
             
             return (header + body).hex()
 
-    def open_socket_connection(self, alias, host="127.0.0.1", port=8583, timeout=10):
+    def open_socket_connection(self, alias, host="127.0.0.1", port=shifted_port(8583), timeout=10):
         """Opens a persistent TCP socket connection for repeated reads.
         
         Args:

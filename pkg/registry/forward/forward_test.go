@@ -100,6 +100,9 @@ func (m *memRegistry) SetBootstrapSecret(string) {}
 func (m *memRegistry) QueryLogs(ctx context.Context, q registry.LogQuery) ([]registry.LogEntry, error) {
 	return nil, nil
 }
+func (m *memRegistry) LogStats(ctx context.Context, q registry.LogQuery) ([]registry.LogCount, error) {
+	return nil, nil
+}
 func (m *memRegistry) QueryMetrics(ctx context.Context, q registry.MetricQuery) ([]registry.MetricEntry, error) {
 	return nil, nil
 }

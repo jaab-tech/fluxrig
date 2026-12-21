@@ -57,6 +57,10 @@ type specVersion struct {
 	Size       int64     `json:"size"`
 	Title      string    `json:"title,omitempty"`
 	Protocol   string    `json:"protocol,omitempty"`
+	// Retired is the mark an operator set on the version. It lives in the
+	// version record, so a listing reads it with the version, and a restore
+	// removes it with the same compare-and-set.
+	Retired *manager.Retirement `json:"retired,omitempty"`
 }
 
 const (
@@ -74,6 +78,7 @@ var (
 	_ manager.ScenarioContentImporter = (*SpecStore)(nil)
 	_ manager.ScenarioReader          = (*SpecStore)(nil)
 	_ manager.ScenarioLister          = (*SpecStore)(nil)
+	_ manager.Retirer                 = (*SpecStore)(nil)
 )
 
 // NewSpecStore returns a store over bucket. maxSize is the largest spec it
@@ -246,6 +251,49 @@ func (s *SpecStore) importContent(ctx context.Context, content []byte, name, tag
 		}
 	}
 	return hash, name, tag, nil
+}
+
+// retireAttempts bounds the compare-and-set loop of SetRetired. Two writers
+// on one version need the lease, so a second attempt is already rare.
+const retireAttempts = 3
+
+// SetRetired marks one version retired, or restores it when mark is nil. It
+// rewrites the version record with a compare-and-set on its revision, so an
+// import that raced it is never lost.
+func (s *SpecStore) SetRetired(ctx context.Context, kind manager.Kind, name, tag string, mark *manager.Retirement) error {
+	if err := s.requireLease(); err != nil {
+		return err
+	}
+	if kind != manager.KindSpec && kind != manager.KindScenario {
+		return fmt.Errorf("kvstore: specs: the store holds specs and scenarios, not %s", kind)
+	}
+	key := versionKey(kind, name, tag)
+	for range retireAttempts {
+		raw, rev, err := s.bucket.Get(ctx, key)
+		if errors.Is(err, errKeyNotFound) {
+			return fmt.Errorf("%s %s:%s: %w", kind, name, tag, registry.ErrNotFound)
+		}
+		if err != nil {
+			return fmt.Errorf("kvstore: specs: read %s:%s: %w", name, tag, err)
+		}
+		var v specVersion
+		if errDecode := json.Unmarshal(raw, &v); errDecode != nil {
+			return fmt.Errorf("kvstore: specs: decode %s:%s: %w", name, tag, errDecode)
+		}
+		v.Retired = mark
+		value, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		_, errUpdate := s.bucket.Update(ctx, key, value, rev)
+		if errUpdate == nil {
+			return nil
+		}
+		if !errors.Is(errUpdate, errConflict) {
+			return fmt.Errorf("kvstore: specs: record %s:%s: %w", name, tag, errUpdate)
+		}
+	}
+	return fmt.Errorf("kvstore: specs: %s:%s changed while it was being marked: retry", name, tag)
 }
 
 // ImportScenario is not supported: the shared store takes a scenario as bytes,
@@ -493,7 +541,8 @@ func artifacts(kind manager.Kind, name string, vs map[string]specVersion) []mana
 		out = append(out, manager.ArtifactInfo{
 			Kind: kind, Name: name, Tag: tag, Hash: v.Hash,
 			ImportedAt: v.ImportedAt, Size: v.Size, Title: v.Title, Protocol: v.Protocol,
-			Latest: latestHash != "" && v.Hash == latestHash,
+			Latest:  latestHash != "" && v.Hash == latestHash,
+			Retired: v.Retired,
 		})
 	}
 	return out

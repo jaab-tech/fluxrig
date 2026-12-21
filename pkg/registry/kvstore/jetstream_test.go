@@ -117,3 +117,36 @@ func TestStore_OverJetStream(t *testing.T) {
 	assert.Equal(t, "rack b", racks[0].Name)
 	assert.True(t, racks[0].Online)
 }
+
+// The session bucket is made with the lifetime of a session as its max age,
+// and a key that is deleted or was never written reads as not found.
+func TestEnsureSessionBucket(t *testing.T) {
+	js := startJetStream(t)
+	ctx := context.Background()
+	b, err := EnsureSessionBucket(ctx, js, SessionBucketConfig{Name: "sessions_test", TTL: time.Hour})
+	require.NoError(t, err)
+
+	kv, err := js.KeyValue(ctx, "sessions_test")
+	require.NoError(t, err)
+	st, err := kv.Status(ctx)
+	require.NoError(t, err)
+	require.Equal(t, time.Hour, st.TTL())
+
+	_, _, err = b.Get(ctx, "absent")
+	require.True(t, IsNotFound(err))
+	_, err = b.Put(ctx, "k", []byte("1"))
+	require.NoError(t, err)
+	v, _, err := b.Get(ctx, "k")
+	require.NoError(t, err)
+	require.Equal(t, "1", string(v))
+	require.NoError(t, b.Delete(ctx, "k", 0))
+	_, _, err = b.Get(ctx, "k")
+	require.True(t, IsNotFound(err))
+
+	// A second Mixer with a different session_ttl updates the max age.
+	_, err = EnsureSessionBucket(ctx, js, SessionBucketConfig{Name: "sessions_test", TTL: 2 * time.Hour})
+	require.NoError(t, err)
+	st, err = kv.Status(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2*time.Hour, st.TTL())
+}

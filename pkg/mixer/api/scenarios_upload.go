@@ -97,7 +97,7 @@ func (s *Server) handleScenarioUpload(w http.ResponseWriter, r *http.Request) {
 		case retryable(err):
 			status = http.StatusServiceUnavailable
 		}
-		http.Error(w, err.Error(), status)
+		s.writeError(w, err, err.Error(), status)
 		return
 	}
 	urn := finalName + ":" + finalTag
@@ -117,6 +117,9 @@ func validateScenarioDocument(s *Server, content []byte) error {
 		return fmt.Errorf("yaml parse error: %w", err)
 	}
 	if err := sc.Validate(); err != nil {
+		return fmt.Errorf("validation failed: %w", err)
+	}
+	if err := s.checkScenarioTaps(&sc); err != nil {
 		return fmt.Errorf("validation failed: %w", err)
 	}
 	if err := s.validateGearConfigs(content); err != nil {

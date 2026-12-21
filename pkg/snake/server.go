@@ -66,6 +66,43 @@ const (
 // cluster brings its servers up one after another.
 const defaultFormTimeout = 2 * time.Minute
 
+// defaultStartTimeout is how long the embedded server may take to open its
+// store. After an unclean stop it rebuilds the index of each stream from its
+// blocks: a store of a few hundred thousand messages needs more than a few
+// seconds, and a start that gives up first leaves the next start to do the
+// same work again.
+const defaultStartTimeout = 2 * time.Minute
+
+// waitReady waits until the server takes connections, for at most timeout.
+// It gives up as soon as the server reports a fatal error, as it does when
+// it cannot open its store, or stops on its own. While it rebuilds the index
+// of a large store it reports neither, and the wait goes on.
+func waitReady(ns *server.Server, fatal <-chan struct{}, timeout time.Duration) bool {
+	const step = 200 * time.Millisecond
+	start := time.Now()
+	ran := false
+	for {
+		if ns.ReadyForConnections(step) {
+			return true
+		}
+		select {
+		case <-fatal:
+			return false
+		default:
+		}
+		// Running is false for a moment before Start sets it: only a server
+		// that ran, or that never ran for a few seconds, has stopped.
+		if ns.Running() {
+			ran = true
+		} else if ran || time.Since(start) > 5*time.Second {
+			return false
+		}
+		if time.Since(start) >= timeout {
+			return false
+		}
+	}
+}
+
 // defaultProvisionTimeout bounds one stream provisioning attempt when the
 // caller sets none.
 const defaultProvisionTimeout = 10 * time.Second
@@ -104,6 +141,9 @@ type Config struct {
 	// FormTimeout is how long a Server on an external NATS waits for it to
 	// answer, and retries a provisioning. Zero takes defaultFormTimeout.
 	FormTimeout time.Duration
+	// StartTimeout is how long the embedded server may take to open its store
+	// and take connections. Zero takes defaultStartTimeout.
+	StartTimeout time.Duration
 
 	// StreamMaxAge and StreamMaxBytes limit every stream the server provisions.
 	// Zero means no limit.
@@ -379,7 +419,8 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	ns.SetLogger(newNATSLogger(), opts.Debug, opts.Trace)
+	natsLog := newNATSLogger()
+	ns.SetLogger(natsLog, opts.Debug, opts.Trace)
 
 	// Start NATS
 	slog.Info("Starting NATS server...", "port", opts.Port)
@@ -387,10 +428,12 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 
 	// Wait for readiness
 	slog.Info("Waiting for NATS readiness...")
+	startTimeout := cfg.StartTimeout
+	if startTimeout <= 0 {
+		startTimeout = defaultStartTimeout
+	}
 	ready := make(chan bool, 1)
-	go func() {
-		ready <- ns.ReadyForConnections(5 * time.Second)
-	}()
+	go func() { ready <- waitReady(ns, natsLog.fatal, startTimeout) }()
 
 	select {
 	case <-ctx.Done():
@@ -400,7 +443,7 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 	case isReady := <-ready:
 		if !isReady {
 			ns.Shutdown()
-			return nil, fmt.Errorf("nats server failed to start on port %d (timeout): every other startup check already passed, so this usually means the store in %s could not be opened or recovered in time; if it keeps happening, move the directory away to start an empty store", cfg.Port, cfg.StoreDir)
+			return nil, fmt.Errorf("nats server failed to start on port %d within %s: every other startup check already passed, so this usually means the store in %s could not be opened or recovered in time; a large store that recovers from an unclean stop needs a longer snake.start_timeout, and if it keeps happening, move the directory away to start an empty store", cfg.Port, startTimeout, cfg.StoreDir)
 		}
 	}
 	slog.Info("NATS server is ready")
@@ -426,7 +469,10 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		slog.Info("Provisioning streams...", "name", cfg.StreamName)
 		if err := s.ProvisionStream(ctx, cfg.StreamName, cfg.StreamSubjects); err != nil {
 			s.Shutdown()
-			if _, errMarker := os.Stat(markerPath); cfg.StoreKey != "" && errMarker == nil {
+			if storageExhausted(err) {
+				return nil, fmt.Errorf("snake: there is no room for stream %q in %s: free disk space on its file system, or lower the stream's max bytes: %w", cfg.StreamName, cfg.StoreDir, err)
+			}
+			if _, errMarker := os.Stat(markerPath); cfg.StoreKey != "" && errMarker == nil && storeNotOpened(err) {
 				return nil, fmt.Errorf("snake: the store in %s did not open with the current key, and it was encrypted before: the cluster key or the store key file has changed since. Put the previous key back, or name it in the store's old key file to rotate to the new one, or move the directory away to start an empty store: %w", cfg.StoreDir, err)
 			}
 			// Not a key problem: whatever is wrong with the store in
@@ -477,6 +523,29 @@ func (s *Server) retryProvision(ctx context.Context, name string, timeout time.D
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+// JetStream error codes that tell why a stream could not be provisioned.
+const (
+	// jsErrStreamCreate is the server failing to create the store of a
+	// stream. A stream that was encrypted with another key fails this way.
+	jsErrStreamCreate jetstream.ErrorCode = 10049
+	// jsErrStorageExceeded is the server having no room for the stream.
+	jsErrStorageExceeded jetstream.ErrorCode = 10047
+)
+
+// storeNotOpened reports whether the server could not open the store of a
+// stream: the failure a key that changed causes. Any other failure, such as a
+// full disk, has another cause, and a message about the key would mislead.
+func storeNotOpened(err error) bool {
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == jsErrStreamCreate
+}
+
+// storageExhausted reports whether the server had no room for a stream.
+func storageExhausted(err error) bool {
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == jsErrStorageExceeded
 }
 
 // ProvisionStream checks if a stream exists and creates it if not.

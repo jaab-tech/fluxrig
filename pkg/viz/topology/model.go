@@ -36,8 +36,9 @@ const (
 )
 
 // ZoneLabelKey is the rack label whose value groups racks into visual zones
-// (e.g. labels: {region: east} puts the rack inside a "region: east" zone).
-// A rack's viz.group overrides it with an explicit zone name.
+// (e.g. labels: {region: east} puts the rack inside a "region: east" zone)
+// when the scenario declares no meta.placement. A rack without it is drawn
+// outside every zone.
 const ZoneLabelKey = "region"
 
 // GearNode is one resolved gear (or a placeholder for a wire endpoint that
@@ -76,9 +77,14 @@ type Container struct {
 	IsRack bool     // true for racks/groups (they hold a Snake connection)
 }
 
+// Zone is one container of the placement hierarchy. Path names it with every
+// level above it ("site: north / hall: h1"), so two halls called h1 in two
+// sites are two zones.
 type Zone struct {
-	ID    string
-	Title string
+	ID     string
+	Title  string // its own level only: "hall: h1"
+	Path   string
+	Parent string // enclosing zone id ("" at the outermost level)
 }
 
 // ExtNode is a synthetic element for the external side of an I/O gear's
@@ -102,8 +108,10 @@ type ExtNode struct {
 	Title   string
 	Desc    string
 	Gear    string // owning gear name
-	Inbound bool   // server mode: external dials the gear
+	Inbound bool   // the external side opens the connection: a server gear's client
+	Socket  bool   // the far side of an I/O gear's socket; false when only labels name it
 	Label   string // relationship label (socket address)
+	Zone    string // enclosing zone id, from the labels of its gear ("" for none)
 }
 
 // model is the intermediate graph the generator renders from.
@@ -126,8 +134,8 @@ const (
 	MissingContainerID = "unresolved"
 )
 
-// Build resolves racks/groups into containers (grouped into zones by
-// label or viz.group), places every gear, and normalizes wires, collecting
+// Build resolves racks/groups into containers (grouped into zones by their
+// region label), places every gear, and normalizes wires, collecting
 // problems instead of failing.
 func Build(sc *Scenario, manifestFor ManifestLookup) *Model {
 	m := &Model{
@@ -139,16 +147,45 @@ func Build(sc *Scenario, manifestFor ManifestLookup) *Model {
 	}
 
 	ids := NewIDSet()
-	zoneByTitle := make(map[string]string) // zone title -> zone id
+	levels, problems := placementLevels(sc.Meta)
+	m.Problems = append(m.Problems, problems...)
+	place := newPlacer(levels, sc.Racks)
+	zoneByPath := make(map[string]string) // zone path -> zone id
 
-	claimZone := func(title string) string {
-		if id, ok := zoneByTitle[title]; ok {
+	// claimZones creates the zones a Rack's path passes through and returns
+	// the innermost. Only Racks create zones.
+	claimZones := func(path []string) string {
+		keys, titles := place.zoneKeys(path)
+		parent := ""
+		for i, key := range keys {
+			id, ok := zoneByPath[key]
+			if !ok {
+				id = ids.Claim("zone_" + key)
+				zoneByPath[key] = id
+				m.Zones = append(m.Zones, Zone{ID: id, Title: titles[i], Path: key, Parent: parent})
+			}
+			parent = id
+		}
+		return parent
+	}
+	// zoneOf finds the zone of an external endpoint or the Mixer, which may
+	// not create one: a value no Rack declares is a problem, not a new zone.
+	zoneOf := func(who string, labels map[string]string) string {
+		path, problem := place.resolve(who, labels)
+		if problem != "" {
+			m.Problems = append(m.Problems, problem)
+			return ""
+		}
+		if path == nil {
+			return ""
+		}
+		keys, _ := place.zoneKeys(path)
+		inner := keys[len(keys)-1]
+		if id, ok := zoneByPath[inner]; ok {
 			return id
 		}
-		id := ids.Claim("zone_" + title)
-		zoneByTitle[title] = id
-		m.Zones = append(m.Zones, Zone{ID: id, Title: title})
-		return id
+		m.Problems = append(m.Problems, fmt.Sprintf("%s: %s matches no Rack, so it is drawn outside every zone", who, strings.ReplaceAll(inner, " / ", ", ")))
+		return ""
 	}
 
 	// Containers from declared racks and groups, in declaration order.
@@ -169,9 +206,12 @@ func Build(sc *Scenario, manifestFor ManifestLookup) *Model {
 		}
 		c := Container{ID: ids.Claim(title), Title: title, Desc: desc, Raw: r.Raw, IsRack: true}
 
-		// The zone label groups racks into a visual zone.
-		if r.Labels[ZoneLabelKey] != "" {
-			c.Zone = claimZone(ZoneLabelKey + ": " + r.Labels[ZoneLabelKey])
+		// The placement labels nest the rack into zones.
+		path, problem := place.resolve(fmt.Sprintf("rack %q", title), r.Labels)
+		if problem != "" {
+			m.Problems = append(m.Problems, problem)
+		} else if path != nil {
+			c.Zone = claimZones(path)
 		}
 
 		// Labels become diagram tags.
@@ -234,10 +274,35 @@ func Build(sc *Scenario, manifestFor ManifestLookup) *Model {
 		// decided below, once every gear's address is known.
 		if node.IsIO {
 			ioGears = append(ioGears, g)
+			m.Problems = append(m.Problems, deprecatedLabels(g.Name, g.Labels)...)
 		}
 	}
 
 	m.resolveSockets(ioGears, ids)
+	m.labeledExternals(sc, ids)
+
+	// The labels of a gear whose socket leaves the scenario describe the far
+	// side: they place its external endpoint and are not tags of the gear.
+	gearLabels := make(map[string]map[string]string, len(sc.Gears))
+	for _, g := range sc.Gears {
+		gearLabels[g.Name] = g.Labels
+	}
+	farKeys := map[string]bool{FarSideNameKey: true, FarSidePlayedByKey: true, deprecatedPeerKey: true, deprecatedPeerPlayedByKey: true}
+	for _, k := range levels {
+		farKeys[k] = true
+	}
+	for i := range m.Externals {
+		e := &m.Externals[i]
+		labels := gearLabels[e.Gear]
+		e.Zone = zoneOf(fmt.Sprintf("the far side of gear %q", e.Gear), labels)
+		own := make(map[string]string, len(labels))
+		for k, v := range labels {
+			if !farKeys[k] {
+				own[k] = v
+			}
+		}
+		m.Gears[e.Gear].Tags = labelTags(own)
+	}
 
 	// Wires; unknown endpoints become placeholders under "unresolved".
 	ensure := func(gearName string) {
@@ -295,13 +360,19 @@ func Build(sc *Scenario, manifestFor ManifestLookup) *Model {
 			break
 		}
 	}
-	// When the scenario names the region that hosts the Mixer, nest it inside
-	// that zone instead of drawing it outside every region.
-	if m.MixerID != "" && sc.Meta.MixerRegion != "" {
-		if id, ok := zoneByTitle[ZoneLabelKey+": "+sc.Meta.MixerRegion]; ok {
-			m.MixerZone = id
-		} else {
-			m.Problems = append(m.Problems, fmt.Sprintf("meta.mixer_region %q matches no rack region", sc.Meta.MixerRegion))
+	// When the scenario places the Mixer, nest it inside that zone instead
+	// of drawing it outside every zone. meta.mixer_region is the short form
+	// for the outermost level.
+	if m.MixerID != "" {
+		labels, who := sc.Meta.Mixer.Labels, "meta.mixer"
+		switch {
+		case len(labels) > 0 && sc.Meta.MixerRegion != "":
+			m.Problems = append(m.Problems, "meta.mixer and meta.mixer_region are both set, meta.mixer wins")
+		case len(labels) == 0 && sc.Meta.MixerRegion != "":
+			labels, who = map[string]string{levels[0]: sc.Meta.MixerRegion}, "meta.mixer_region"
+		}
+		if len(labels) > 0 {
+			m.MixerZone = zoneOf(who, labels)
 		}
 	}
 	return m
@@ -345,12 +416,21 @@ func peerDesc(playedBy, how string) string {
 // and drawing both as strangers hides the one relationship a reader is looking
 // for. A server keeps its external box only when nothing here dials it, because
 // something still must: the traffic has to come from somewhere.
+//
+// Across Racks, a client dials the server's Rack by name: `rack-b:8583` reaches
+// a server on rack-b that binds every interface on port 8583. A server that
+// binds the loopback or another named host is not matched this way.
 func (m *Model) resolveSockets(ioGears []Gear, ids *IDSet) {
-	servers := map[string]string{} // normalized bind address -> gear name
+	servers := map[string]string{}       // normalized bind address -> gear name
+	serversByRack := map[string]string{} // "<rack>:<port>" -> gear name
 	for _, g := range ioGears {
 		if mode, _ := g.Config["mode"].(string); mode == "server" {
 			if addr := configAddr(g.Config, "bind", "listen"); addr != "" {
 				servers[normalizeAddr(addr)] = g.Name
+				host, port, found := strings.Cut(addr, ":")
+				if rack := g.DeployTarget(); found && rack != "" && wildcardHost(host) {
+					serversByRack[rack+":"+port] = g.Name
+				}
 			}
 		}
 	}
@@ -361,7 +441,11 @@ func (m *Model) resolveSockets(ioGears []Gear, ids *IDSet) {
 		mode, _ := g.Config["mode"].(string)
 		if mode == "client" {
 			addr := configAddr(g.Config, "connect")
-			if server, ok := servers[normalizeAddr(addr)]; ok && server != g.Name {
+			server, ok := servers[normalizeAddr(addr)]
+			if !ok {
+				server, ok = serversByRack[addr]
+			}
+			if ok && server != g.Name {
 				m.Sockets = append(m.Sockets, SocketEdge{From: g.Name, To: server, Label: socketLabel(addr)})
 				dialed[server] = true
 				continue
@@ -394,6 +478,16 @@ func normalizeAddr(addr string) string {
 	return host + ":" + port
 }
 
+// wildcardHost reports whether a bind host listens on every interface, so that
+// another host can reach it.
+func wildcardHost(host string) bool {
+	switch host {
+	case "", "0.0.0.0", "[::]":
+		return true
+	}
+	return false
+}
+
 // externalFor derives the external socket endpoint of an I/O gear from its
 // config (mode + bind/connect). Gears with no recognizable mode get none:
 // the generator does not guess connection direction.
@@ -403,8 +497,7 @@ func externalFor(g Gear, ids *IDSet) (ExtNode, bool) {
 	// A counterparty the scenario names is drawn by that name. "External
 	// clients (:8586)" describes a socket; "Card scheme" describes who is on
 	// the other end of it, and only the second is what a reader came for.
-	peer := g.Labels["peer"]
-	playedBy := g.Labels["peer_played_by"]
+	peer, playedBy := farSide(g.Labels)
 
 	switch mode {
 	case "server":
@@ -423,6 +516,7 @@ func externalFor(g Gear, ids *IDSet) (ExtNode, bool) {
 			Desc:    desc,
 			Gear:    g.Name,
 			Inbound: true,
+			Socket:  true,
 			Label:   socketLabel(addr),
 		}, true
 	case "client":
@@ -441,10 +535,60 @@ func externalFor(g Gear, ids *IDSet) (ExtNode, bool) {
 			Desc:    desc,
 			Gear:    g.Name,
 			Inbound: false,
+			Socket:  true,
 			Label:   socketLabel(addr),
 		}, true
 	default:
 		return ExtNode{}, false
+	}
+}
+
+// labeledExternals draws the far side a gear that is not an I/O gear names in
+// its labels: the public API a source reads, or the service a sink writes to.
+// The scenario knows no address for it, so only the labels can name it. The
+// arrow runs from the gear to its far side, the way a socket runs from the
+// client to the server: the gear opens the connection, to read from it or to
+// write to it. Whether the gear reads or writes comes from its wires: a source
+// has wires out and none in, a sink wires in and none out. Any other gear with
+// a far side is reported: what it does there would be a guess.
+func (m *Model) labeledExternals(sc *Scenario, ids *IDSet) {
+	in, out := map[string]int{}, map[string]int{}
+	for _, w := range sc.Wires {
+		fg, _, okF := SplitPortRef(w.From)
+		tg, _, okT := SplitPortRef(w.To)
+		if !okF || !okT || fg == tg {
+			continue
+		}
+		out[fg]++
+		in[tg]++
+	}
+	for _, g := range sc.Gears {
+		node, ok := m.Gears[g.Name]
+		if !ok || node.IsIO {
+			continue
+		}
+		peer, playedBy := farSide(g.Labels)
+		if peer == "" {
+			continue
+		}
+		var how, label string
+		switch {
+		case out[g.Name] > 0 && in[g.Name] == 0:
+			how, label = g.Name+" reads it", "read by "+g.Name
+		case in[g.Name] > 0 && out[g.Name] == 0:
+			how, label = g.Name+" writes to it", "written by "+g.Name
+		default:
+			m.Problems = append(m.Problems, fmt.Sprintf(
+				"gear %q names a far side but is neither a source nor a sink: it is not drawn", g.Name))
+			continue
+		}
+		m.Externals = append(m.Externals, ExtNode{
+			ID:    ids.Claim("ext_" + g.Name),
+			Title: peer,
+			Desc:  peerDesc(playedBy, how),
+			Gear:  g.Name,
+			Label: label,
+		})
 	}
 }
 

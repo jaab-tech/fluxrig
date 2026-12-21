@@ -31,6 +31,7 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/manager"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/sdk"
+	"github.com/jaab-tech/fluxrig/pkg/tap"
 	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 )
 
@@ -72,6 +73,12 @@ type Manager struct {
 	portsMu       sync.RWMutex // guards lazy port-ID assignment in gearPorts (emit hot path)
 	outbox        *outbox      // bus-bound emissions parked while the bus is down
 
+	// taps copy the messages of a gear while somebody looks (rack.tap). tapSub
+	// answers the tap requests; tapMu guards it across bus replacements.
+	taps   atomic.Pointer[tap.Rack]
+	tapMu  sync.Mutex
+	tapSub *nats.Subscription
+
 	eventRetrying atomic.Bool   // a loop retries the parked events
 	closing       chan struct{} // closed by Shutdown, ends that loop
 	closeOnce     sync.Once
@@ -79,6 +86,15 @@ type Manager struct {
 	// gate holds what the bus wires of the running scenario receive before
 	// its gears start.
 	gate *startGate
+
+	// slots hold each gear of the running scenario for an operator to pause,
+	// resume, restart or inject into (gearctl). runCtx is what its gears
+	// started with. ctlSub answers the gear requests; ctlMu guards it across
+	// bus replacements.
+	slots  map[string]*gearSlot
+	runCtx context.Context
+	ctlMu  sync.Mutex
+	ctlSub *nats.Subscription
 }
 
 func NewManager(machineID uuid.UUID, name string, b bus.Bus, ig *idgen.IDGenerator, specMgr manager.Manager, opTimeout, convTimeout, handshakeInterval time.Duration, trace, debug bool, clusterPubKey []byte) *Manager {
@@ -99,6 +115,7 @@ func NewManager(machineID uuid.UUID, name string, b bus.Bus, ig *idgen.IDGenerat
 		debug:              debug,
 		clusterPubKey:      clusterPubKey,
 		activeGears:        make(map[string]sdk.NativeGear),
+		slots:              make(map[string]*gearSlot),
 		gearPorts:          make(map[string]map[string]uuid.UUID),
 		gearIDs:            make(map[string]uuid.UUID),
 		hotWires:           make(map[string]*hotSignal),
@@ -192,6 +209,8 @@ func (m *Manager) bindControlPlane() {
 	if conn, ok := m.bus.Core().(*nats.Conn); ok && conn != nil {
 		m.control.Bind(conn)
 	}
+	m.bindTaps()
+	m.bindGearCtl()
 }
 
 // SetEventAckWait sets the ack wait of the event readers of the gears it
@@ -338,6 +357,7 @@ func (m *Manager) publishPort(ctx context.Context, gearName, port string, msg *f
 			msg.FluxID = id
 		}
 	}
+	m.observeTap(gearName, port, tap.Out, msg)
 
 	subject := fmt.Sprintf("flux.msg.%s.%s.%s", m.rackName, gearName, port)
 	msg.Path = append(msg.Path, &fluxmsg.Hop{
@@ -355,6 +375,13 @@ func (m *Manager) publishPort(ctx context.Context, gearName, port string, msg *f
 			attribute.String("gear", gearName),
 			attribute.String("flux.id", m.gearID(gearName).String()),
 			attribute.String("flux.name", gearName),
+		))
+		// The same emission, on the port it leaves by.
+		tm.PortMessagesOut.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("gear", gearName),
+			attribute.String("port", port),
+			attribute.String("flux.id", m.portID(gearName, port).String()),
+			attribute.String("flux.name", registry.PortEntityName(gearName, port)),
 		))
 	}
 
@@ -649,6 +676,9 @@ func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, ac
 
 	// 1. Stop Existing
 	m.stopAll()
+	// The records name the scenario as the content store does, so a record
+	// leads to the bytes that ran. Set before a gear of sc starts.
+	m.taps.Load().SetScenarioURN(scenarioURN(sc))
 
 	// 1b. Build Gear Deployment Map (name -> rack) for global wire resolution
 	gearDeploy := deployMap(sc)
@@ -717,11 +747,17 @@ func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, ac
 
 		// gearPorts/gearIDs are read on the emit path and the subscribe
 		// handler without m.mu, so mutate them under portsMu (their sole guard).
-		m.portsMu.Lock()
-		m.gearPorts[gSpec.Name] = map[string]uuid.UUID{
-			"in":  inID,
-			"out": outID,
+		// Every port the Mixer assigned keeps its ID: the ports the wires use
+		// are registered with in and out, so their metrics land on the same
+		// entity on every Rack and across restarts.
+		ports := map[string]uuid.UUID{"in": inID, "out": outID}
+		for name, id := range gSpec.Ports {
+			if id != uuid.Nil {
+				ports[name] = id
+			}
 		}
+		m.portsMu.Lock()
+		m.gearPorts[gSpec.Name] = ports
 		m.gearIDs[gSpec.Name] = gearID
 		m.portsMu.Unlock()
 
@@ -756,6 +792,7 @@ func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, ac
 		}
 
 		m.activeGears[gSpec.Name] = gear
+		m.slots[gSpec.Name] = newGearSlot(gSpec.Name, gSpec.Type, gCtx, gear)
 	}
 
 	// 5. Wire Up (Subscriptions)
@@ -784,7 +821,7 @@ func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, ac
 		if inPort == "" {
 			inPort = "in"
 		}
-		ported, isPorted := targetGear.(sdk.PortedGear)
+		_, isPorted := targetGear.(sdk.PortedGear)
 		if !isPorted && strings.HasPrefix(inPort, "in_") {
 			return fmt.Errorf("wire %s -> %s: gear %q (%T) is not a multi-port gear and cannot receive on named input port %q",
 				wire.From, wire.To, toGear, targetGear, inPort)
@@ -805,113 +842,37 @@ func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, ac
 
 		subject := fmt.Sprintf("flux.msg.%s.%s.%s", sourceRack, fromGear, fromPort)
 
+		// The telemetry of the input port and of the wire. A message is counted
+		// on a wire where it is delivered, so a wire between two Racks is
+		// counted once. A wire with no ID (a scenario that did not come from a
+		// Mixer) has no entity of its own and is not counted.
+		portAttrs := metric.WithAttributes(
+			attribute.String("gear", toGear),
+			attribute.String("port", inPort),
+			attribute.String("flux.id", portID.String()),
+			attribute.String("flux.name", registry.PortEntityName(toGear, inPort)),
+		)
+		var wireAttrs metric.MeasurementOption
+		if wire.ID != uuid.Nil {
+			wireAttrs = metric.WithAttributes(
+				attribute.String("flux.id", wire.ID.String()),
+				attribute.String("flux.name", registry.WireEntityName(fromGear, fromPort, toGear, inPort)),
+			)
+		}
+
 		// Determine Wire Label (ID vs Name)
 		wireLabel := fmt.Sprintf("%s -> %s", wire.From, wire.To)
 		if wire.ID != uuid.Nil {
 			wireLabel = fmt.Sprintf("%x", wire.ID)
 		}
 
-		// deliver hands one message to the target gear.
+		// deliver hands one message to the gear that runs now, and waits while
+		// an operator holds it paused.
+		process := m.processor(toGear, inPort, portID, isPorted, portAttrs, wireAttrs, wireLabel)
+		slot := m.slots[toGear]
+		slot.addInput(inPort)
 		deliver := func(ctx context.Context, msg *fluxmsg.FluxMsg) error {
-			// Append Hop (Arrival at Target Port)
-			msg.Path = append(msg.Path, &fluxmsg.Hop{
-				GearID: m.gearID(toGear),
-				PortID: portID,
-				TSNano: time.Now().UnixNano(),
-			})
-
-			// TRACE Logging: Bus Receive (Port In)
-			if m.logger().Enabled(ctx, logger.LevelTrace) || m.trace {
-				m.logger().Log(ctx, logger.LevelTrace, "Bus Receive",
-					"flux_id", msg.FluxID.String(),
-					"wire", wireLabel,
-					"gear", toGear,
-					"port_id", portID.String(),
-					"payload_hex", fmt.Sprintf("0x%x", logger.MaskPAN(msg.RawPayload)),
-					"meta", fmt.Sprintf("%v", msg.Metadata),
-					"path", formatHops(msg.Path),
-				)
-			} else if m.debug {
-				m.logger().Debug("FluxMsg received",
-					"flux_id", msg.FluxID.String(),
-					"wire", wireLabel,
-				)
-			}
-
-			// Delivery to Target Gear
-			// Pass the INCOMING CONTEXT (carrying traces) to Process.
-			timeoutCtx, cancel := context.WithTimeout(ctx, m.timeout)
-			defer cancel()
-
-			// 1. INSTRUMENTATION: Gear Process Span
-			tracer := otel.GetTracerProvider().Tracer("fluxrig/runtime")
-			spanName := fmt.Sprintf("gear_process %s", toGear)
-			processCtx, span := tracer.Start(timeoutCtx, spanName,
-				trace.WithAttributes(
-					attribute.String("gear", toGear),
-					attribute.String("flux_id", msg.FluxID.String()),
-				),
-			)
-			defer span.End()
-
-			start := time.Now()
-			// Panic Recovery Middleware (Technical Audit May 2026).
-			// A PortedGear is driven via ProcessPort with the arrival
-			// port and emits through its PortEmitter, so it produces no return
-			// value here (resp stays nil). A plain gear uses Process.
-			var resp *fluxmsg.FluxMsg
-			var pErr error
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						m.logger().Error("gear process panic recovered",
-							"gear", toGear,
-							"panic", r,
-							"flux_id", msg.FluxID.String(),
-						)
-						pErr = fmt.Errorf("gear panic: %v", r)
-					}
-				}()
-				if isPorted {
-					pErr = ported.ProcessPort(processCtx, inPort, msg)
-				} else {
-					resp, pErr = targetGear.Process(processCtx, msg)
-				}
-			}()
-			duration := float64(time.Since(start).Microseconds()) / 1000.0 // Record in ms for consistency with metric name
-
-			// INSTRUMENTATION: Gear Input
-			if tm := telemetry.GetMetrics(); tm != nil {
-				metricCtx := ctx
-				attrs := metric.WithAttributes(
-					attribute.String("gear", toGear),
-					attribute.String("flux.id", m.gearID(toGear).String()),
-					attribute.String("flux.name", toGear),
-				)
-
-				tm.GearMessagesIn.Add(metricCtx, 1, attrs)
-				tm.GearProcessingTime.Record(metricCtx, duration, attrs)
-
-				if pErr != nil {
-					tm.GearErrors.Add(metricCtx, 1, attrs)
-				}
-			}
-
-			if pErr != nil {
-				m.logger().Error("processing failed", "gear", toGear, "error", pErr)
-				return pErr
-			}
-
-			// A plain gear's Process return goes out the default "out" port.
-			// PortedGears emit their own results via the PortEmitter, so resp
-			// is nil for them.
-			if resp != nil {
-				if m.debug {
-					m.logger().Debug("FluxMsg processed", "flux_id", resp.FluxID.String())
-				}
-				_ = m.publishPort(processCtx, toGear, "out", resp)
-			}
-			return nil
+			return slot.run(ctx, func(g sdk.NativeGear) error { return process(ctx, msg, g) })
 		}
 
 		// hot is fired by the first delivery on a bus wire: the path is
@@ -955,10 +916,16 @@ func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, ac
 			lane = registry.LaneHot
 			sub = m.lane.subscribe(subject, handler)
 		} else {
-			sub, err = bus.SubscribeWire(m.bus, subject, consumer, activatedAt, handler)
+			var busSub bus.Subscription
+			busSub, err = bus.SubscribeWire(m.bus, subject, consumer, activatedAt, handler)
 			if err != nil {
 				return fmt.Errorf("subscribe wire %s->%s error: %w", wire.From, wire.To, err)
 			}
+			// A pause of the gear lets go of the wire and a resume binds it
+			// again, under the same durable consumer.
+			ws := &wireSub{subject: subject, consumer: consumer, since: activatedAt, handler: handler, sub: busSub}
+			slot.wires = append(slot.wires, ws)
+			sub = ws
 		}
 		m.activeSubs = append(m.activeSubs, sub)
 		m.logger().Info("wired", "wire", wireLabel, "subject", subject, "lane", lane, "consumer", consumer)
@@ -975,26 +942,138 @@ func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, ac
 	locked = true
 
 	// 6. Start Gears
+	// A gear an operator resumes or restarts later starts with the same context.
+	m.runCtx = ctx
 	for name, g := range m.activeGears {
-		name, g := name, g // Shadow variables for closure safety
-
-		// The source-gear emit callback is sugar for emitting on the default
-		// "out" port. All emit paths (this, Process returns, and the named-port
-		// PortEmitter) funnel through publishPort, which is recover-guarded,
-		// nil-safe, hop-stamped and instrumented.
-		emitFunc := func(msg *fluxmsg.FluxMsg) {
-			_ = m.publishPort(context.Background(), name, "out", msg)
-		}
-
-		if err = g.Start(ctx, emitFunc); err != nil {
+		if err = g.Start(ctx, m.sourceEmit(name)); err != nil {
 			return fmt.Errorf("start gear %s error: %w", name, err)
 		}
 		m.logger().Info("gear started", "name", name)
 	}
 
+	// An open tap follows its gear into the new scenario, or closes with it,
+	// and the scenario's own taps open.
+	m.taps.Load().Rebind(m.tappableLocked)
+	m.applyScenarioTapsLocked(sc)
+
 	// What the wires received before the gears ran goes to them now.
 	gate.release()
 	return nil
+}
+
+// processor returns what hands one message to a gear at one input port, with
+// the hop, the tap, the trace and the metrics of a delivery. wireAttrs is nil
+// for a message that came by no wire, as an injected one.
+func (m *Manager) processor(toGear, inPort string, portID uuid.UUID, isPorted bool, portAttrs, wireAttrs metric.MeasurementOption, wireLabel string) func(ctx context.Context, msg *fluxmsg.FluxMsg, targetGear sdk.NativeGear) error {
+	return func(ctx context.Context, msg *fluxmsg.FluxMsg, targetGear sdk.NativeGear) error {
+		// Append Hop (Arrival at Target Port)
+		msg.Path = append(msg.Path, &fluxmsg.Hop{
+			GearID: m.gearID(toGear),
+			PortID: portID,
+			TSNano: time.Now().UnixNano(),
+		})
+		m.observeTap(toGear, inPort, tap.In, msg)
+
+		// TRACE Logging: Bus Receive (Port In)
+		if m.logger().Enabled(ctx, logger.LevelTrace) || m.trace {
+			m.logger().Log(ctx, logger.LevelTrace, "Bus Receive",
+				"flux_id", msg.FluxID.String(),
+				"wire", wireLabel,
+				"gear", toGear,
+				"port_id", portID.String(),
+				"payload_hex", fmt.Sprintf("0x%x", logger.MaskPAN(msg.RawPayload)),
+				"meta", fmt.Sprintf("%v", msg.Metadata),
+				"path", formatHops(msg.Path),
+			)
+		} else if m.debug {
+			m.logger().Debug("FluxMsg received",
+				"flux_id", msg.FluxID.String(),
+				"wire", wireLabel,
+			)
+		}
+
+		// Delivery to Target Gear
+		// Pass the INCOMING CONTEXT (carrying traces) to Process.
+		timeoutCtx, cancel := context.WithTimeout(ctx, m.timeout)
+		defer cancel()
+
+		// 1. INSTRUMENTATION: Gear Process Span
+		tracer := otel.GetTracerProvider().Tracer("fluxrig/runtime")
+		spanName := fmt.Sprintf("gear_process %s", toGear)
+		processCtx, span := tracer.Start(timeoutCtx, spanName,
+			trace.WithAttributes(
+				attribute.String("gear", toGear),
+				attribute.String("flux_id", msg.FluxID.String()),
+			),
+		)
+		defer span.End()
+
+		start := time.Now()
+		// Panic Recovery Middleware (Technical Audit May 2026).
+		// A PortedGear is driven via ProcessPort with the arrival
+		// port and emits through its PortEmitter, so it produces no return
+		// value here (resp stays nil). A plain gear uses Process.
+		var resp *fluxmsg.FluxMsg
+		var pErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					m.logger().Error("gear process panic recovered",
+						"gear", toGear,
+						"panic", r,
+						"flux_id", msg.FluxID.String(),
+					)
+					pErr = fmt.Errorf("gear panic: %v", r)
+				}
+			}()
+			if isPorted {
+				pErr = targetGear.(sdk.PortedGear).ProcessPort(processCtx, inPort, msg)
+			} else {
+				resp, pErr = targetGear.Process(processCtx, msg)
+			}
+		}()
+		duration := float64(time.Since(start).Microseconds()) / 1000.0 // Record in ms for consistency with metric name
+
+		// INSTRUMENTATION: Gear Input
+		if tm := telemetry.GetMetrics(); tm != nil {
+			metricCtx := ctx
+			attrs := metric.WithAttributes(
+				attribute.String("gear", toGear),
+				attribute.String("flux.id", m.gearID(toGear).String()),
+				attribute.String("flux.name", toGear),
+			)
+
+			tm.GearMessagesIn.Add(metricCtx, 1, attrs)
+			tm.GearProcessingTime.Record(metricCtx, duration, attrs)
+			tm.PortMessagesIn.Add(metricCtx, 1, portAttrs)
+			if wireAttrs != nil {
+				tm.WireMessagesReceived.Add(metricCtx, 1, wireAttrs)
+			}
+
+			if pErr != nil {
+				tm.GearErrors.Add(metricCtx, 1, attrs)
+				if wireAttrs != nil {
+					tm.WireErrors.Add(metricCtx, 1, wireAttrs)
+				}
+			}
+		}
+
+		if pErr != nil {
+			m.logger().Error("processing failed", "gear", toGear, "error", pErr)
+			return pErr
+		}
+
+		// A plain gear's Process return goes out the default "out" port.
+		// PortedGears emit their own results via the PortEmitter, so resp
+		// is nil for them.
+		if resp != nil {
+			if m.debug {
+				m.logger().Debug("FluxMsg processed", "flux_id", resp.FluxID.String())
+			}
+			_ = m.publishPort(processCtx, toGear, "out", resp)
+		}
+		return nil
+	}
 }
 
 // Shutdown stops all active gears and subscriptions.
@@ -1002,6 +1081,9 @@ func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.closeOnce.Do(func() { close(m.closing) })
+	m.unbindTaps()
+	m.unbindGearCtl()
+	m.taps.Load().CloseAll()
 	m.stopAll()
 	// A shutdown with a live bus and a non-empty outbox gets one bounded
 	// drain attempt; with no bus there is nowhere to send, so the count of
@@ -1079,6 +1161,11 @@ func (m *Manager) Drain(ctx context.Context) error {
 }
 
 func (m *Manager) stopAll() {
+	// What the lane holds for a paused gear is not delivered: its gear does not
+	// run, and the quiesce below would wait for it in vain.
+	for _, slot := range m.slots {
+		slot.closeIfPaused()
+	}
 	// What is still queued between gears on the hot lane is otherwise silently
 	// dropped by Unsubscribe below (laneSub.Unsubscribe: "Whatever was queued
 	// and never handled is no longer pending") — the same loss Drain's own
@@ -1113,6 +1200,10 @@ func (m *Manager) stopAll() {
 		m.logger().Debug("gear stopped", "name", name)
 	}
 	m.activeGears = make(map[string]sdk.NativeGear)
+	for _, slot := range m.slots {
+		slot.close()
+	}
+	m.slots = make(map[string]*gearSlot)
 	// gearPorts/gearIDs are read without m.mu on the emit path; reset under
 	// portsMu (their sole guard) so a concurrent emit cannot race the reload.
 	m.portsMu.Lock()

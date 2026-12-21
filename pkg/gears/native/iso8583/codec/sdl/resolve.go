@@ -6,6 +6,7 @@ package sdl
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -58,7 +59,27 @@ func ParseSemantic(data []byte) (*Spec, error) {
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("parse semantic layer: %w", err)
 	}
+	doc.Spec.adoptWireParts()
 	return &doc.Spec, nil
+}
+
+// adoptWireParts gives each composite field the part ranges that the spec-level
+// wire section declares for it. A spec can write the ranges in the field's own
+// wire subsection or in wire.fields; the codec reads both, so a reader of the
+// semantic layer sees both. A field that has its own ranges keeps them.
+func (s *Spec) adoptWireParts() {
+	for key, wf := range s.Wire.Fields {
+		de, err := strconv.Atoi(key)
+		if err != nil {
+			continue
+		}
+		f, ok := s.Fields[de]
+		if !ok || len(f.Wire.Subfields.Parts) > 0 || len(wf.Subfields.Parts) == 0 {
+			continue
+		}
+		f.Wire.Subfields.Parts = wf.Subfields.Parts
+		s.Fields[de] = f
+	}
 }
 
 // Reference is one document a spec was written from.
@@ -268,6 +289,14 @@ type Spec struct {
 	// derived from this file" is being told half the truth.
 	Wire struct {
 		Source string `yaml:"source"`
+		// Fields is read only for the part ranges of a composite, as Field.Wire is.
+		// Its keys stay strings so a key that is not a field number does not stop
+		// the parse.
+		Fields map[string]struct {
+			Subfields struct {
+				Parts []WirePart `yaml:"parts"`
+			} `yaml:"subfields"`
+		} `yaml:"fields"`
 	} `yaml:"wire"`
 	// References are the documents this spec was written from. A protocol
 	// reference that cannot be traced to a normative source is an assertion; and
@@ -276,6 +305,9 @@ type Spec struct {
 	References []Reference `yaml:"references"`
 	Messages   struct {
 		Catalog map[string]Message `yaml:"catalog"`
+		// CorrelateOn names, by alias, the fields that pair a response with its
+		// request. Each one is echoed in the response.
+		CorrelateOn []string `yaml:"correlate_on"`
 	} `yaml:"messages"`
 	Enums         map[string]*ValueSet `yaml:"enums"`
 	Fields        map[int]Field        `yaml:"fields"`

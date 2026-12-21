@@ -115,6 +115,8 @@ func (s *Server) checkScenario(ctx context.Context, content []byte) ScenarioVali
 
 	if err := sc.Validate(); err != nil {
 		add(IssueError, at.of(err.Error()), "%v", err)
+	} else if err := s.checkScenarioTaps(&sc); err != nil {
+		add(IssueError, at.of(err.Error()), "%v", err)
 	}
 	for _, g := range sc.Gears {
 		if s.gearFactory == nil {

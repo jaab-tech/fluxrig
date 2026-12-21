@@ -24,6 +24,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
+	"github.com/jaab-tech/fluxrig/pkg/logger"
 )
 
 // asyncErrorHandler logs the errors NATS reports apart from any call. A refused
@@ -51,12 +52,14 @@ func asyncErrorHandler(name string) nats.ErrHandler {
 func connectionHandlers(name string) []nats.Option {
 	return []nats.Option{
 		nats.DisconnectErrHandler(func(nc *nats.Conn, err error) {
+			logger.Hold("bus " + name)
 			slog.Warn("NATS Bus: disconnected", "connection", name, "server", nc.ConnectedUrlRedacted(), "error", err)
 		}),
 		nats.ReconnectErrHandler(func(nc *nats.Conn, err error) {
 			slog.Info("NATS Bus: a reconnect attempt failed", "connection", name, "error", err)
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
+			logger.Release("bus " + name)
 			slog.Info("NATS Bus: reconnected", "connection", name, "server", nc.ConnectedUrlRedacted())
 		}),
 	}
@@ -64,6 +67,8 @@ func connectionHandlers(name string) []nats.Option {
 
 // NatsBus is the concrete implementation of the Bus interface using NATS JetStream.
 type NatsBus struct {
+	// publishLog keeps the log of transient publish failures to one a minute.
+	publishLog        publishLog
 	conn              *nats.Conn
 	js                jetstream.JetStream
 	streamName        string
@@ -604,7 +609,7 @@ func (n *NatsBus) Publish(ctx context.Context, subject string, msg *fluxmsg.Flux
 	_, err = n.js.Publish(ctx, subject, data, jetstream.WithMsgID(msgID))
 	n.notePublish(subject, err)
 	if err != nil {
-		slog.Error("NATS Bus Publish Failed", "subject", subject, "error", err)
+		n.publishLog.failed("NATS Bus Publish Failed", subject, err)
 		if errors.Is(err, nats.ErrMaxPayload) {
 			return fmt.Errorf("%w: %w", ErrInvalidMessage, err)
 		}
@@ -623,7 +628,7 @@ func (n *NatsBus) PublishRaw(ctx context.Context, subject string, data []byte, f
 	_, err := n.js.Publish(ctx, subject, data, jetstream.WithMsgID(msgID))
 	n.notePublish(subject, err)
 	if err != nil {
-		slog.Error("NATS Bus PublishRaw Failed", "subject", subject, "error", err)
+		n.publishLog.failed("NATS Bus PublishRaw Failed", subject, err)
 	}
 	return err
 }
@@ -637,7 +642,7 @@ func (n *NatsBus) PublishRawBytes(ctx context.Context, subject string, data []by
 		return errors.New("nats bus not connected")
 	}
 	if _, err := n.js.Publish(ctx, subject, data); err != nil {
-		slog.Error("NATS Bus PublishRawBytes Failed", "subject", subject, "error", err)
+		n.publishLog.failed("NATS Bus PublishRawBytes Failed", subject, err)
 		return err
 	}
 	return nil
@@ -655,7 +660,7 @@ func (n *NatsBus) PublishRawBatch(ctx context.Context, subject string, msgs []Ra
 		f, err := n.js.PublishAsync(subject, m.Data, jetstream.WithMsgID(fmt.Sprintf("%s-%s", m.ID.String(), subject)))
 		if err != nil {
 			n.notePublish(subject, err)
-			slog.Error("NATS Bus PublishRawBatch Failed", "subject", subject, "sent", len(acks), "of", len(msgs), "error", err)
+			n.publishLog.failed("NATS Bus PublishRawBatch Failed", subject, err, "sent", len(acks), "of", len(msgs))
 			return n.awaitAcks(ctx, subject, acks, len(msgs), err)
 		}
 		acks = append(acks, f)
@@ -688,7 +693,7 @@ func (n *NatsBus) awaitAcks(ctx context.Context, subject string, acks []jetstrea
 		wait.Stop()
 		n.notePublish(subject, err)
 		if err != nil {
-			slog.Error("NATS Bus PublishRawBatch Failed", "subject", subject, "acknowledged", i, "of", total, "error", err)
+			n.publishLog.failed("NATS Bus PublishRawBatch Failed", subject, err, "acknowledged", i, "of", total)
 			return i, err
 		}
 	}

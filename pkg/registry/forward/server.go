@@ -12,6 +12,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 
+	"github.com/jaab-tech/fluxrig/pkg/manager"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 )
 
@@ -55,7 +56,7 @@ func (s *Server) Start(nc *nats.Conn) error {
 	}
 	ops := []string{
 		OpRegisterEntity, OpApprove, OpRemoveEntity, OpRemoveByName, OpUpdateStatusEntity,
-		OpPutScenario, OpSetActive, OpImportSpec, OpImportScenario,
+		OpPutScenario, OpSetActive, OpImportSpec, OpImportScenario, OpSetRetired,
 	}
 	for _, op := range ops {
 		subject := SubjectPrefix + op
@@ -111,6 +112,10 @@ func (s *Server) handle(m *nats.Msg) {
 	}
 	if req.Op == OpImportScenario {
 		s.importScenario(ctx, m, req)
+		return
+	}
+	if req.Op == OpSetRetired {
+		s.setRetired(ctx, m, req)
 		return
 	}
 	rack, err := s.execute(ctx, req)
@@ -194,6 +199,25 @@ func (s *Server) importScenario(ctx context.Context, m *nats.Msg, req Request) {
 		return
 	}
 	s.reply(m, Response{SpecHash: hash, SpecName: name, SpecTag: tag})
+}
+
+// setRetired marks or restores a version of the holder's content store.
+func (s *Server) setRetired(ctx context.Context, m *nats.Msg, req Request) {
+	if s.specs == nil {
+		s.reply(m, Response{ErrorCode: CodeNotLeaseHolder, ErrorText: ErrForbiddenNoHolder.Error()})
+		return
+	}
+	r, ok := s.specs.(manager.Retirer)
+	if !ok {
+		s.reply(m, Response{ErrorCode: CodeInternal, ErrorText: "this holder does not retire versions"})
+		return
+	}
+	if err := r.SetRetired(ctx, manager.Kind(req.ArtifactKind), req.SpecName, req.SpecTag, req.Retirement); err != nil {
+		s.log.Warn("forwarded retire failed", "kind", req.ArtifactKind, "name", req.SpecName, "tag", req.SpecTag, "error", err)
+		s.reply(m, Response{ErrorCode: CodeOf(err), ErrorText: err.Error()})
+		return
+	}
+	s.reply(m, Response{SpecName: req.SpecName, SpecTag: req.SpecTag})
 }
 
 func (s *Server) reply(m *nats.Msg, resp Response) {

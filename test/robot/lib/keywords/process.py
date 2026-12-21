@@ -11,6 +11,7 @@ from robot.api import logger
 from robot.api.deco import keyword
 
 from binpaths import bin_dir
+from ports import materialize, port as shifted_port
 
 _FALLBACK_ROOT = None
 
@@ -76,7 +77,9 @@ class ProcessKeywords:
         script = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "e2e", "utils", "require_free_ports.sh"
         )
-        ports = ["4222", "8090", "8583", "8590", "54321"] + [str(p) for p in suite_ports]
+        # The suites' shared ports, moved by FLUXRIG_TEST_PORT_OFFSET. A suite
+        # passes its own ports already moved.
+        ports = [str(shifted_port(p)) for p in (4222, 8090, 8583, 8590, 54321)] + [str(p) for p in suite_ports]
         check = subprocess.run(["bash", script] + ports, capture_output=True, text=True)
         if check.returncode != 0:
             raise AssertionError(check.stderr.strip())
@@ -155,11 +158,13 @@ class ProcessKeywords:
         bin_path = os.path.join(bin_dir(self.root_dir), "fluxrig-mixer")
         if not os.path.isabs(config_file):
             config_file = os.path.abspath(config_file)
+        # With FLUXRIG_TEST_PORT_OFFSET, a copy with the ports moved.
+        config_file = materialize(config_file)
             
         # Parse TOML for Port and Log File
         cfg = self._parse_toml(config_file)
-        port = cfg.get("api", {}).get("port", 8090)
-        snake_port = cfg.get("snake", {}).get("port", 4222)
+        port = cfg.get("api", {}).get("port", shifted_port(8090))
+        snake_port = cfg.get("snake", {}).get("port", shifted_port(4222))
         log_rel_path = cfg.get("logging", {}).get("filename", "logs/mixer.log")
 
         # work_dir IS the component home now
@@ -224,6 +229,8 @@ class ProcessKeywords:
         bin_path = os.path.join(bin_dir(self.root_dir), "fluxrig")
         if not os.path.isabs(config_file):
             config_file = os.path.abspath(config_file)
+        # With FLUXRIG_TEST_PORT_OFFSET, a copy with the ports moved.
+        config_file = materialize(config_file)
 
         cfg = self._parse_toml(config_file)
         log_rel_path = cfg.get("logging", {}).get("filename", "logs/rack.log")
@@ -287,6 +294,20 @@ class ProcessKeywords:
             del self.processes[alias]
 
     @keyword
+    def process_should_have_exited(self, alias: str):
+        """Fails while the process started under alias still runs. Returns its
+        exit code, and forgets the process so the teardown does not stop it."""
+        if alias not in self.processes:
+            raise AssertionError(f"no process was started as {alias}")
+        proc = self.processes[alias]["proc"]
+        code = proc.poll()
+        if code is None:
+            raise AssertionError(f"{alias} (PID {proc.pid}) still runs")
+        del self.processes[alias]
+        logger.info(f"{alias} exited with {code}")
+        return code
+
+    @keyword
     def stop_all_processes(self):
         """Stops all managed processes."""
         for alias in list(self.processes.keys()):
@@ -316,6 +337,8 @@ class ProcessKeywords:
         bin_path = os.path.join(bin_dir(self.root_dir), "fluxrig")
         if not os.path.isabs(config_file):
             config_file = os.path.abspath(config_file)
+        # With FLUXRIG_TEST_PORT_OFFSET, a copy with the ports moved.
+        config_file = materialize(config_file)
             
         cmd = [bin_path, "check", "-c", config_file]
         logger.info(f"Running Check: {' '.join(cmd)}")

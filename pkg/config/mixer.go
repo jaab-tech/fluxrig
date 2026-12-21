@@ -32,6 +32,7 @@ type MixerConfig struct {
 	Wasm          WasmConfig          `koanf:"wasm"`
 	Registry      RegistryConfig      `koanf:"registry"`
 	Record        RecordConfig        `koanf:"record"`
+	Tap           TapConfig           `koanf:"tap"`
 }
 
 // RecordConfig makes the Mixer the owner of the audit trail: one stream that
@@ -89,8 +90,9 @@ type RecordConfig struct {
 	// DuckDB or NATS sink runs inside the Mixer's perimeter and needs no entry.
 	SinkHosts []string `koanf:"sink_hosts" example:"s3.internal.example"`
 	// EmitControlPlane writes a record for each control-plane change the Mixer
-	// makes: scenario import and activation, Rack approval and removal, spec
-	// import.
+	// makes: scenario upload, import and activation; Rack approval, suspension,
+	// activation and removal; spec and Wasm imports and Wasm key trust; taps
+	// opened and closed; and the commands of a load run.
 	EmitControlPlane bool `koanf:"emit_control_plane" example:"true"`
 }
 
@@ -328,6 +330,11 @@ type RegistryConfig struct {
 	// is the spec bucket's max value size, so it must not exceed the Snake's
 	// max_payload (1 MiB by default).
 	SpecMaxSize int `koanf:"spec_max_size" example:"1048576"`
+	// SessionBucket names the bucket of the browser sessions. Every Mixer
+	// that uses the same bus reads the sessions there, so a session started
+	// on one Mixer is accepted by the others and outlives a restart. Its max
+	// age is api.session_ttl.
+	SessionBucket string `koanf:"session_bucket" example:"fluxrig_sessions"`
 }
 
 // WasmConfig defines settings for the WebAssembly Supply Chain Security Catalog.
@@ -403,6 +410,13 @@ type StorageConfig struct {
 	// the files it writes or fetches for a query under store.dir/telemetry,
 	// under the same retention as local files.
 	BatchInterval string `koanf:"batch_interval" example:"15s"`
+	// Compact merges, on the lease holder, the files of each hour of s3 or
+	// nats into one file per kind, once no batch of the hour can change.
+	// Turn it on only after every Mixer runs a version that reads merged
+	// files: an older one counts the records of a merged hour twice.
+	Compact bool `koanf:"compact" example:"false"`
+	// CompactInterval is how often the holder looks for hours to merge.
+	CompactInterval string `koanf:"compact_interval" example:"10m"`
 	// S3, NATS and OTLP configure their type.
 	S3   S3StorageConfig   `koanf:"s3"`
 	NATS NATSStorageConfig `koanf:"nats"`
@@ -510,6 +524,12 @@ type ApiConfig struct {
 	// listening, rather than the success a bare, unconfirmed publish would
 	// have reported.
 	ControlConfirmTimeout string `koanf:"control_confirm_timeout" example:"2s"`
+	// TapTimeout bounds how long a tap request waits for the Rack to answer.
+	// A Rack that does not answer in time gives 504.
+	TapTimeout string `koanf:"tap_timeout" example:"2s"`
+	// TapTTL is the time to live of a tap when the request does not give one.
+	// The Rack caps it at its own rack.tap.max_ttl.
+	TapTTL string `koanf:"tap_ttl" example:"2m"`
 	// ApprovalPushTimeout bounds the push of the active scenario to a Rack
 	// that an operator approves. The push does not end when the request
 	// does: a client that disconnects must not leave the Rack half served.
@@ -527,6 +547,67 @@ type ApiConfig struct {
 	// extension serves to a browser (the event stream of a console cannot
 	// send a header).
 	SessionTTL string `koanf:"session_ttl" example:"8h"`
+	// MaxReadSessions caps the read sessions that live at once, over every
+	// Mixer that shares the session bucket. A sign-in past it is refused with
+	// 503 until a session ends. Two sign-ins at the same moment can pass it
+	// by one. Sessions of the API token are not counted and never refused.
+	// 0 sets no cap.
+	MaxReadSessions int `koanf:"max_read_sessions" example:"0"`
+	// ReadSessionMaxRequests caps the requests that one read session has
+	// open at once on a Mixer, the event streams of a console included. A
+	// request past it is refused with 429. 0 sets no cap.
+	ReadSessionMaxRequests int `koanf:"read_session_max_requests" example:"0"`
+	// SessionCookieSecure decides when the session cookie carries the Secure
+	// flag, which keeps a browser from sending it over plain HTTP. "auto"
+	// sets it when the Mixer itself serves TLS. "always" sets it on every
+	// session cookie: use it when a proxy in front of the Mixer ends TLS and
+	// reaches the Mixer over plain HTTP, or the cookie of every session
+	// travels without the flag.
+	SessionCookieSecure string `koanf:"session_cookie_secure" example:"auto"`
+	// SigninLimit caps the sign-in attempts of POST /api/v1/session that this
+	// Mixer takes in one api.signin_limit_interval, from every address
+	// together. Every attempt counts, with a right token or a wrong one. An
+	// attempt past it gets 429 and its token is not checked. The count is in
+	// the memory of each Mixer: a cluster of three takes three times as many.
+	// 0 sets no limit.
+	SigninLimit int `koanf:"signin_limit" example:"60"`
+	// SigninLimitPerAddress caps the sign-in attempts from one source address
+	// in one api.signin_limit_interval. 0 sets no limit. Behind a proxy every
+	// attempt comes from the proxy's address unless api.client_address_header
+	// names the header that carries the client's.
+	SigninLimitPerAddress int `koanf:"signin_limit_per_address" example:"10"`
+	// SigninLimitInterval is the window that the two sign-in limits count in.
+	SigninLimitInterval string `koanf:"signin_limit_interval" example:"1m"`
+	// ClientAddressHeader names a request header that carries the address of
+	// the client, such as X-Forwarded-For or CF-Connecting-IP, for the sign-in
+	// limit per address. Set it only when a proxy in front of the Mixer sets
+	// that header on every request: a client can send any header. Empty uses
+	// the address of the connection.
+	ClientAddressHeader string `koanf:"client_address_header" example:""`
+}
+
+func (a ApiConfig) validateSigninLimit() error {
+	if a.SigninLimit < 0 || a.SigninLimitPerAddress < 0 {
+		return fmt.Errorf("api.signin_limit and api.signin_limit_per_address must be 0 or more, got %d and %d", a.SigninLimit, a.SigninLimitPerAddress)
+	}
+	if d, err := time.ParseDuration(a.SigninLimitInterval); err != nil || d <= 0 {
+		return fmt.Errorf("api.signin_limit_interval must be a positive duration, got %q", a.SigninLimitInterval)
+	}
+	return nil
+}
+
+// Values of api.session_cookie_secure.
+const (
+	SessionCookieSecureAuto   = "auto"
+	SessionCookieSecureAlways = "always"
+)
+
+func (a ApiConfig) validateSessionCookieSecure() error {
+	switch a.SessionCookieSecure {
+	case "", SessionCookieSecureAuto, SessionCookieSecureAlways:
+		return nil
+	}
+	return fmt.Errorf("api.session_cookie_secure must be %q or %q, got %q", SessionCookieSecureAuto, SessionCookieSecureAlways, a.SessionCookieSecure)
 }
 
 // LoadMixer reads configuration from a TOML file and Environment Variables.
@@ -547,6 +628,7 @@ func LoadMixer(path string) (*MixerConfig, error) {
 	_ = k.Set("logging.max_size_mb", 100)
 	_ = k.Set("logging.max_backups", 7)
 	_ = k.Set("logging.compress", true)
+	_ = k.Set("logging.error_grace", "30s")
 
 	// Defaults: Store
 	_ = k.Set("store.dir", "./data")
@@ -564,10 +646,18 @@ func LoadMixer(path string) (*MixerConfig, error) {
 	_ = k.Set("api.port", 8090)
 	_ = k.Set("api.read_header_timeout", "3s")
 	_ = k.Set("api.control_confirm_timeout", "2s")
+	_ = k.Set("api.tap_timeout", "2s")
+	_ = k.Set("api.tap_ttl", "2m")
 	_ = k.Set("api.approval_push_timeout", "10s")
 	_ = k.Set("api.auth_token", "")
 	_ = k.Set("api.auth_disabled_dangerously", false)
 	_ = k.Set("api.session_ttl", "8h")
+	_ = k.Set("api.max_read_sessions", 0)
+	_ = k.Set("api.read_session_max_requests", 0)
+	_ = k.Set("api.session_cookie_secure", SessionCookieSecureAuto)
+	_ = k.Set("api.signin_limit", DefaultSigninLimit)
+	_ = k.Set("api.signin_limit_per_address", DefaultSigninLimitPerAddress)
+	_ = k.Set("api.signin_limit_interval", DefaultSigninLimitInterval)
 
 	// Defaults: Snake
 	_ = k.Set("snake.url", "nats://localhost:4222")
@@ -577,6 +667,7 @@ func LoadMixer(path string) (*MixerConfig, error) {
 	_ = k.Set("snake.stream_name", "flux-msg")
 	_ = k.Set("snake.replicas", 1)
 	_ = k.Set("snake.form_timeout", "2m")
+	_ = k.Set("snake.start_timeout", "2m")
 	_ = k.Set("snake.operation_timeout", "5s")
 	_ = k.Set("snake.ping_interval", DefaultPingInterval)
 	_ = k.Set("snake.max_pings_out", DefaultMaxPingsOut)
@@ -616,6 +707,8 @@ func LoadMixer(path string) (*MixerConfig, error) {
 	_ = k.Set("observability.storage.type", StorageLocal)
 	_ = k.Set("observability.storage.commit_timeout", "30s")
 	_ = k.Set("observability.storage.batch_interval", "15s")
+	_ = k.Set("observability.storage.compact", false)
+	_ = k.Set("observability.storage.compact_interval", "10m")
 	_ = k.Set("observability.storage.s3.prefix", "telemetry")
 	_ = k.Set("observability.storage.nats.bucket", "fluxrig_telemetry")
 	_ = k.Set("observability.embedded.retention_days", 30)
@@ -644,6 +737,16 @@ func LoadMixer(path string) (*MixerConfig, error) {
 	_ = k.Set("record.sink_prefix", "records")
 	_ = k.Set("record.emit_control_plane", true)
 
+	_ = k.Set("tap.store.enabled", true)
+	_ = k.Set("tap.store.stream", DefaultTapStoreStream)
+	_ = k.Set("tap.store.max_keep", DefaultTapStoreMaxKeep)
+	_ = k.Set("tap.store.keep_clear", false)
+	_ = k.Set("tap.store.max_rows", int64(DefaultTapStoreMaxRows))
+	_ = k.Set("tap.store.max_bytes", int64(DefaultTapStoreMaxBytes))
+	_ = k.Set("tap.store.batch_interval", DefaultTapStoreBatchInterval)
+	_ = k.Set("tap.store.sweep_interval", DefaultTapStoreSweepInterval)
+	_ = k.Set("tap.store.max_page", DefaultTapStoreMaxPage)
+
 	_ = k.Set("registry.bucket", DefaultRegistryBucket)
 	_ = k.Set("registry.liveness_bucket", DefaultRegistryLivenessBucket)
 	_ = k.Set("registry.replicas", DefaultRegistryReplicas)
@@ -655,6 +758,7 @@ func LoadMixer(path string) (*MixerConfig, error) {
 	_ = k.Set("registry.lease_enabled", false)
 	_ = k.Set("registry.lease_bucket", DefaultRegistryLeaseBucket)
 	_ = k.Set("registry.spec_bucket", DefaultRegistrySpecBucket)
+	_ = k.Set("registry.session_bucket", DefaultRegistrySessionBucket)
 	_ = k.Set("registry.spec_max_size", DefaultRegistrySpecMaxSize)
 	_ = k.Set("registry.lease_ttl", DefaultRegistryLeaseTTL)
 	_ = k.Set("registry.lease_renew", DefaultRegistryLeaseRenew)
@@ -697,6 +801,12 @@ func LoadMixer(path string) (*MixerConfig, error) {
 	if err := cfg.Registry.validate(); err != nil {
 		return nil, err
 	}
+	if err := cfg.API.validateSessionCookieSecure(); err != nil {
+		return nil, err
+	}
+	if err := cfg.API.validateSigninLimit(); err != nil {
+		return nil, err
+	}
 	if err := cfg.Snake.validateMode(); err != nil {
 		return nil, err
 	}
@@ -710,6 +820,9 @@ func LoadMixer(path string) (*MixerConfig, error) {
 		return nil, err
 	}
 	if err := cfg.Record.Validate(cfg.Observability.Storage, cfg.Snake, cfg.Telemetry); err != nil {
+		return nil, err
+	}
+	if err := cfg.Tap.Store.Validate(); err != nil {
 		return nil, err
 	}
 	if cfg.Snake.External && !cfg.Registry.LeaseEnabled {
@@ -742,6 +855,13 @@ const (
 	DefaultRegistryLeaseBucket    = "fluxrig_lease"
 	DefaultRegistryLeaseTTL       = "30s"
 	DefaultRegistryLeaseRenew     = "10s"
+	DefaultRegistrySessionBucket  = "fluxrig_sessions"
+	// Defaults of the sign-in limit of POST /api/v1/session. They are a
+	// proposal, not a measurement: a person signs in a few times a day, and a
+	// tool uses the bearer token, which the limit does not touch.
+	DefaultSigninLimit           = 60
+	DefaultSigninLimitPerAddress = 10
+	DefaultSigninLimitInterval   = "1m"
 )
 
 // WithDefaults fills the unset fields whose zero value is never valid with
@@ -784,6 +904,9 @@ func (r RegistryConfig) WithDefaults() RegistryConfig {
 	if r.SpecMaxSize == 0 {
 		r.SpecMaxSize = DefaultRegistrySpecMaxSize
 	}
+	if r.SessionBucket == "" {
+		r.SessionBucket = DefaultRegistrySessionBucket
+	}
 	// WriteRetries is not defaulted here: zero is a valid setting (fail on
 	// the first conflict), and this runs on loaded configs too.
 	return r
@@ -817,6 +940,10 @@ func (r RegistryConfig) validate() error {
 	}
 	if r.SpecMaxSize < 1 || r.SpecMaxSize > math.MaxInt32 {
 		return fmt.Errorf("registry.spec_max_size must be between 1 and %d, got %d", math.MaxInt32, r.SpecMaxSize)
+	}
+	if r.SessionBucket == "" || r.SessionBucket == r.Bucket || r.SessionBucket == r.LivenessBucket ||
+		(r.LeaseEnabled && (r.SessionBucket == r.LeaseBucket || r.SessionBucket == r.SpecBucket)) {
+		return fmt.Errorf("registry.session_bucket must be set and differ from the other registry buckets")
 	}
 	if r.LeaseEnabled {
 		if r.SpecBucket == "" || r.SpecBucket == r.Bucket || r.SpecBucket == r.LivenessBucket || r.SpecBucket == r.LeaseBucket {
@@ -871,6 +998,7 @@ func (s StorageConfig) validate(leaseEnabled bool) error {
 	for _, in := range []struct{ name, val string }{
 		{"observability.storage.commit_timeout", s.CommitTimeout},
 		{"observability.storage.batch_interval", s.BatchInterval},
+		{"observability.storage.compact_interval", s.CompactInterval},
 	} {
 		if d, err := time.ParseDuration(in.val); err != nil || d <= 0 {
 			return fmt.Errorf("%s must be a positive duration, got %q", in.name, in.val)
@@ -885,6 +1013,9 @@ func (s StorageConfig) validate(leaseEnabled bool) error {
 func (s SnakeConfig) validateMode() error {
 	if d, err := time.ParseDuration(s.FormTimeout); err != nil || d <= 0 {
 		return fmt.Errorf("snake.form_timeout must be a positive duration, got %q", s.FormTimeout)
+	}
+	if d, err := time.ParseDuration(s.StartTimeout); err != nil || d <= 0 {
+		return fmt.Errorf("snake.start_timeout must be a positive duration, got %q", s.StartTimeout)
 	}
 	if s.Replicas < 1 {
 		return fmt.Errorf("snake.replicas must be at least 1, got %d", s.Replicas)

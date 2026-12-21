@@ -103,4 +103,21 @@ type ArtifactInfo struct {
 	Protocol string `json:"protocol,omitempty"`
 	// Latest reports whether this version is the one `latest` resolves to.
 	Latest bool `json:"latest,omitempty"`
+	// Retired is set on a version an operator withdrew. Its bytes stay in the
+	// store, so what ran can still be read, but it is not activated again.
+	Retired *Retirement `json:"retired,omitempty"`
+}
+
+// Retirement records who withdrew a version, when, and why.
+type Retirement struct {
+	At     time.Time `json:"at"`
+	By     string    `json:"by,omitempty"`
+	Reason string    `json:"reason,omitempty"`
+}
+
+// Retirer is implemented by a store that marks versions retired. The mark does
+// not touch the bytes or what "latest" resolves to: it says the version must
+// not be activated again. A nil mark restores the version.
+type Retirer interface {
+	SetRetired(ctx context.Context, kind Kind, name, tag string, mark *Retirement) error
 }

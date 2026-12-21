@@ -47,7 +47,7 @@
 #   - `format` declares a field's semantic kind: pan (Luhn + default masking),
 #     amount (+ currency_field binding), date/time (+ layout, tz).
 #   - `sensitivity` is the PCI-aligned data classification (pan | chd | sad |
-#     pii | none): log_mask defaults from it (pan/sad -> masked), SAD is never
+#     pii | none): every class but none implies log_mask, SAD is never
 #     persisted post-authorization, and the scenario compliance lint uses it
 #     (e.g. a SAD field mapped into a file sink is rejected at apply time).
 #     `scope` is documentation visibility; `sensitivity` is data handling —
@@ -66,7 +66,7 @@
 spec:
   id: "iso8583-v87-ascii"
   name: "ISO 8583:1987 (ASCII)"
-  version: "3.1.0"
+  version: "3.1.1"
   encoding: "ascii"
   overview: |-
     An ISO 8583 message is a message type indicator, a bitmap, and the data
@@ -479,7 +479,11 @@ spec:
       format:
         kind: date
         layout: "YYMM"       # `when` comparisons on this field are chronological, not numeric
-      sensitivity: chd       # cardholder data (PAN, name, expiry, service code)
+      # PCI DSS counts the expiry date as cardholder data but requires only the
+      # PAN to be unreadable where it is stored. Without the PAN the expiry
+      # identifies no card, and an operator reading a decline needs to see it.
+      # The PAN (DE 2) and the track data (DE 35, DE 45) stay masked.
+      sensitivity: none
     15:
       name: "Date, Settlement"
     16:

@@ -214,7 +214,7 @@ func (d *DaemonLogic) cancelExpiry(key string) {
 // that revision.
 func (d *DaemonLogic) handleTimeout(key string, value []byte, revision uint64, emit func(*fluxmsg.FluxMsg)) {
 	log := d.gear.ctx.Logger()
-	log.Info("coat expired", "key", key)
+	log.Debug("coat expired", "key", key)
 
 	// 1. Emit Timeout Event (to Bus)
 	// We use the 'emit' function passed in Start (which emits to OUT port of Daemon).

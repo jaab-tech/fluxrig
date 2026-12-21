@@ -153,6 +153,13 @@ if [ "${FLUXRIG_ROBOT_EXIT_ON_FAILURE}" = "true" ]; then
     EXTRA_ARGS="--exitonfailure"
 fi
 
+# FLUXRIG_ROBOT_EVENTS names a file that gets one JSON line per suite and test
+# start and end (lib/RunEvents.py). The Robot runner follows that file.
+if [ -n "${FLUXRIG_ROBOT_EVENTS}" ]; then
+    echo "[ROBOT] Run events to ${FLUXRIG_ROBOT_EVENTS}"
+    EXTRA_ARGS="$EXTRA_ARGS --listener RunEvents"
+fi
+
 "$VENV_DIR/bin/python3" -m robot \
     --outputdir "$RESULTS_DIR" \
     --pythonpath "${BASE_DIR}/lib" \

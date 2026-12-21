@@ -21,6 +21,7 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/config"
 	"github.com/jaab-tech/fluxrig/pkg/ctrl"
 	"github.com/jaab-tech/fluxrig/pkg/manager"
+	"github.com/jaab-tech/fluxrig/pkg/record"
 	"github.com/jaab-tech/fluxrig/pkg/runstats"
 	"github.com/jaab-tech/fluxrig/pkg/snake"
 )
@@ -187,4 +188,35 @@ func TestHandleSimControl_ARunIDThatIsNotOneTokenIsRefused(t *testing.T) {
 	srv.handleSimControl(w, req)
 	require.Equal(t, http.StatusOK, w.Code)
 	require.NotContains(t, (<-ch).Args, runstats.RunKey)
+}
+
+// A command a gear acknowledged is recorded in the trail, with the gear and the
+// arguments of the command. A command no gear acknowledged changed nothing and
+// is not recorded.
+func TestHandleSimControl_AnAcknowledgedCommandIsRecorded(t *testing.T) {
+	srv, ch, _ := subscribedServer(t, &MockScenarioController{Name: "switch", Version: "1.2.0"})
+	events := &capturePub{}
+	srv.records = &record.Emitter{Pub: events, Subject: "flux.record.mixer"}
+
+	require.Equal(t, http.StatusOK, startRun(srv, `{"gear":"driver","run_id":"smoke-1","test_case":"smoke"}`).Code)
+	<-ch
+	require.Len(t, events.events, 1)
+	ev := events.events[0]
+	require.Equal(t, "sim.start", ev.Action)
+	require.Equal(t, "driver", ev.Object)
+	require.Equal(t, "smoke-1", ev.Attrs[runstats.RunKey])
+	require.Equal(t, "smoke", ev.Attrs[runstats.TestCaseKey])
+	require.Equal(t, "switch:v1.2.0", ev.Attrs[runstats.ScenarioURNKey])
+
+	req := httptest.NewRequest("POST", "/api/v1/control/sim/stop", strings.NewReader(`{"gear":"driver"}`))
+	req.SetPathValue("action", "stop")
+	w := httptest.NewRecorder()
+	srv.handleSimControl(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	<-ch
+	require.Len(t, events.events, 2)
+	require.Equal(t, "sim.stop", events.events[1].Action)
+
+	require.Equal(t, http.StatusServiceUnavailable, startRun(srv, `{"gear":"nobody-home"}`).Code)
+	require.Len(t, events.events, 2, "a command no gear acknowledged is not recorded")
 }

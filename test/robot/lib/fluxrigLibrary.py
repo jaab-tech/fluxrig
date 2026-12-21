@@ -25,6 +25,7 @@ if current_dir not in sys.path:
 
 from keywords.process import ProcessKeywords
 from keywords.api import ApiKeywords
+from ports import port as shifted_port
 from keywords.telemetry import TelemetryKeywords
 from reporting.renderer import ReportRenderer
 
@@ -171,7 +172,7 @@ class fluxrigLibrary(ProcessKeywords, ApiKeywords, TelemetryKeywords):
         self.suite_results.append(chart)
 
     @keyword
-    def record_performance_result(self, json_path, name="Test", description=None, server_api_url="http://localhost:8090", work_dir=None):
+    def record_performance_result(self, json_path, name="Test", description=None, server_api_url=f"http://localhost:{shifted_port(8090)}", work_dir=None):
         """
         Processes a performance JSON and stores it for the suite summary.
         """
@@ -589,7 +590,7 @@ class fluxrigLibrary(ProcessKeywords, ApiKeywords, TelemetryKeywords):
         logger.info(link_html, html=True)
 
     @keyword
-    def generate_performance_report(self, json_path, output_path, server_api_url="http://localhost:8090", description=None):
+    def generate_performance_report(self, json_path, output_path, server_api_url=f"http://localhost:{shifted_port(8090)}", description=None):
         """
         [DEPRECATED] use record_performance_result and generate_suite_summary_report instead.
         Still works for single-test calls.

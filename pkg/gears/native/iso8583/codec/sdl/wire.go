@@ -605,6 +605,11 @@ func load(data []byte, baseDir, specHash string) (*iso8583.MessageSpec, *FieldMe
 		SubAliases:  make(map[int]map[string]string),
 		IDByAlias:   make(map[string]int),
 		SecureIDs:   make(map[int]bool),
+		CorrelateOn: append([]string(nil), semantic.Spec.Messages.CorrelateOn...),
+		Flows:       make(map[string]MessageFlow, len(semantic.Spec.Messages.Catalog)),
+	}
+	for code, m := range semantic.Spec.Messages.Catalog {
+		meta.Flows[code] = MessageFlow{Flow: m.Flow, PairsWith: m.PairsWith}
 	}
 
 	ids := make([]int, 0, len(doc.Spec.Fields))

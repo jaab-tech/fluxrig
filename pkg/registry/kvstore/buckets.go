@@ -149,3 +149,33 @@ func EnsureSpecBucket(ctx context.Context, js jetstream.JetStream, cfg SpecBucke
 	}
 	return NewJetStreamBucket(js, kv), nil
 }
+
+// SessionBucketConfig describes the bucket of the browser sessions.
+type SessionBucketConfig struct {
+	Name     string
+	Replicas int
+	// TTL is the bucket's max age: the lifetime of a session, so a session
+	// that is never ended goes away on its own.
+	TTL time.Duration
+}
+
+// EnsureSessionBucket creates or updates the bucket that every Mixer of a
+// cluster reads the browser sessions from, and returns it.
+func EnsureSessionBucket(ctx context.Context, js jetstream.JetStream, cfg SessionBucketConfig) (Bucket, error) {
+	replicas := cfg.Replicas
+	if replicas <= 0 {
+		replicas = 1
+	}
+	kv, err := createBucket(ctx, js, cfg.Name, jetstream.KeyValueConfig{
+		Bucket:      cfg.Name,
+		Description: "fluxrig browser sessions: one key per session, expired by max age",
+		Storage:     jetstream.FileStorage,
+		Replicas:    replicas,
+		History:     1,
+		TTL:         cfg.TTL,
+	}, time.Now().Add(bucketDeadline))
+	if err != nil {
+		return nil, err
+	}
+	return NewJetStreamBucket(js, kv), nil
+}

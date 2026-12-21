@@ -6,6 +6,7 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"time"
@@ -209,29 +210,40 @@ func (e *LogExporter) ForceFlush(ctx context.Context) error { return nil }
 
 // ------ Metric Exporter ------
 
+// MetricExporter publishes each export as telemetry.batch.metrics messages:
+// one message per maxBatch points, so the Mixer applies the points of one
+// export together and a reader never sees half of it. A Rack that reports
+// more points than maxBatch is split, which keeps each message under the bus
+// message size limit.
 type MetricExporter struct {
 	*NatsWriter
+	maxBatch int
 }
 
-func NewMetricExporter(w *NatsWriter) *MetricExporter {
-	return &MetricExporter{w}
+// NewMetricExporter returns an exporter that writes through w. maxBatch is
+// the most points one message holds (telemetry.max_batch_size). A value of
+// zero or less uses DefaultMaxBatchSize.
+func NewMetricExporter(w *NatsWriter, maxBatch int) *MetricExporter {
+	if maxBatch <= 0 {
+		maxBatch = DefaultMaxBatchSize
+	}
+	return &MetricExporter{NatsWriter: w, maxBatch: maxBatch}
 }
 
 func (e *MetricExporter) Export(ctx context.Context, metrics *metricdata.ResourceMetrics) error {
 	slog.Debug("MetricExporter: Export called", "scope_metrics_count", len(metrics.ScopeMetrics))
+	idAttrs := make(map[string]interface{})
+	for _, kv := range metrics.Resource.Attributes() {
+		k := string(kv.Key)
+		if isAllowedMetricAttribute(k) {
+			idAttrs[k] = kv.Value.AsInterface()
+		}
+	}
+
+	var batch []any
 	for _, scopeMetrics := range metrics.ScopeMetrics {
 		for _, m := range scopeMetrics.Metrics {
-			points := resolvePoints(m)
-			resAttrs := metrics.Resource.Attributes()
-			idAttrs := make(map[string]interface{})
-			for _, kv := range resAttrs {
-				k := string(kv.Key)
-				if isAllowedMetricAttribute(k) {
-					idAttrs[k] = kv.Value.AsInterface()
-				}
-			}
-
-			for _, p := range points {
+			for _, p := range resolvePoints(m) {
 				// 1. Merge resource attributes as defaults (don't overwrite data point attributes)
 				for k, v := range idAttrs {
 					if _, exists := p.Attributes[k]; !exists {
@@ -252,33 +264,40 @@ func (e *MetricExporter) Export(ctx context.Context, metrics *metricdata.Resourc
 					finalName = nameVal
 				}
 
-				payload := map[string]interface{}{
+				batch = append(batch, map[string]interface{}{
 					"timestamp":   p.LinkTime.UnixMicro(),
 					"attributes":  p.Attributes,
 					"entity_id":   finalID,
 					"entity_name": finalName,
 					"name":        m.Name + p.Suffix,
 					"value":       p.Value,
-				}
-
-				msg := fluxmsg.New()
-				msg.FluxID, _ = e.gen.NextFluxID()
-				msg.Data = payload
-				msg.Metadata["type"] = "telemetry.metric"
-				msg.Metadata["metric.name"] = m.Name + p.Suffix
-
-				exportCtx, cancel := context.WithTimeout(ctx, e.timeout)
-				entityName := e.entityName
-				if entityName == "" {
-					entityName = "unknown"
-				}
-				_ = e.bus.Publish(exportCtx, e.baseSubject+"."+entityName+".metrics", msg)
-				cancel()
-
+				})
 			}
 		}
 	}
-	return nil
+
+	entityName := e.entityName
+	if entityName == "" {
+		entityName = "unknown"
+	}
+	subject := e.baseSubject + "." + entityName + ".metrics"
+	var errs []error
+	for start := 0; start < len(batch); start += e.maxBatch {
+		end := min(start+e.maxBatch, len(batch))
+		msg := fluxmsg.New()
+		msg.FluxID, _ = e.gen.NextFluxID()
+		msg.Data = map[string]any{"batch": batch[start:end]}
+		msg.Metadata["type"] = "telemetry.batch.metrics"
+		msg.Metadata["scope"] = "telemetry"
+
+		// QoS: Strict timeout for telemetry
+		exportCtx, cancel := context.WithTimeout(ctx, e.timeout)
+		if err := e.bus.Publish(exportCtx, subject, msg); err != nil {
+			errs = append(errs, err)
+		}
+		cancel()
+	}
+	return errors.Join(errs...)
 }
 
 func (e *MetricExporter) Temporality(k sdkmetric.InstrumentKind) metricdata.Temporality {

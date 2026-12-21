@@ -11,7 +11,9 @@ Suite Setup       Initialize Server Suite    ${CURDIR}
 Suite Teardown    Teardown Server Suite
 
 *** Variables ***
-${MIXER_PORT}      8090
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${MIXER_PORT}      ${{ str(8090 + int($PORT_OFFSET)) }}
 ${WORK_DIR}        ${EMPTY}
 ${TPS}             1000
 ${DURATION}        60s

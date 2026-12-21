@@ -278,8 +278,8 @@ func (g *Gear) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Flux
 		}
 	}
 
-	g.logger.Info("Codec message processed",
-		"flux_id", fmt.Sprintf("0x%x", msg.FluxID),
+	g.logger.Debug("Codec message processed",
+		"flux_id", msg.FluxID.String(),
 		"direction", dir,
 		"mti", mti,
 		"fields", fields,
@@ -385,6 +385,7 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 		// Always store in Data with field prefix for transparency/trace.
 		key := fmt.Sprintf("iso8583.field.%d", i)
 		_ = msg.Set(key, stored)
+		g.setPositionalPartAliases(msg, i, stored)
 
 		// presentFields reports what actually landed in Data — not what the
 		// bitmap promised. A failed GetString above skips the field, and
@@ -796,7 +797,7 @@ func (g *Gear) applyRules(ctx context.Context, msg *fluxmsg.FluxMsg, mti, dir st
 			attribute.String("mti", mti),
 		)...))
 		g.logger.Warn("Message breaks a spec rule",
-			"flux_id", fmt.Sprintf("0x%x", msg.FluxID),
+			"flux_id", msg.FluxID.String(),
 			"direction", dir,
 			"mti", mti,
 			"severity", severity,
@@ -841,4 +842,31 @@ func firstRejection(vs []sdl.Violation) string {
 		}
 	}
 	return vs[0].String()
+}
+
+// setPositionalPartAliases stores each part of a positional field under the
+// alias the spec gives it, so a mapping or a responder rule reads the part as
+// it reads a part of a composite. A positional field that is not a Moov
+// composite holds its parts only in its whole value, and the part's own key
+// (iso8583.field.<id>.<part>) cannot sit under a key that already holds that
+// value. A sensitive field keeps its parts inside the whole value only, so no
+// new key carries a part of it.
+func (g *Gear) setPositionalPartAliases(msg *fluxmsg.FluxMsg, id int, stored any) {
+	aliases := g.meta.SubAliases[id]
+	if len(aliases) == 0 || g.meta.SecureIDs[id] {
+		return
+	}
+	whole, ok := stored.(string)
+	if !ok {
+		return
+	}
+	keys, parts, ok := g.positionalParts(id, whole)
+	if !ok {
+		return
+	}
+	for _, k := range keys {
+		if alias, ok := aliases[k]; ok && alias != "" {
+			_ = msg.Set(alias, parts[k])
+		}
+	}
 }

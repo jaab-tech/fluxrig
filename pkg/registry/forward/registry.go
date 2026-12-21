@@ -151,6 +151,9 @@ func (r *Registry) SetBootstrapSecret(secret string) { r.local.SetBootstrapSecre
 func (r *Registry) QueryLogs(ctx context.Context, q registry.LogQuery) ([]registry.LogEntry, error) {
 	return r.local.QueryLogs(ctx, q)
 }
+func (r *Registry) LogStats(ctx context.Context, q registry.LogQuery) ([]registry.LogCount, error) {
+	return r.local.LogStats(ctx, q)
+}
 func (r *Registry) QueryMetrics(ctx context.Context, q registry.MetricQuery) ([]registry.MetricEntry, error) {
 	return r.local.QueryMetrics(ctx, q)
 }

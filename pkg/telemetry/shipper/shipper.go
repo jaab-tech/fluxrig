@@ -90,6 +90,7 @@ func (s *LogShipper) loop() {
 		cancel()
 	}()
 
+	var down outage
 	for {
 		select {
 		case <-s.stopCh:
@@ -149,8 +150,11 @@ func (s *LogShipper) loop() {
 				index = s.cleanup(index)
 			}
 		}
+		if err == nil {
+			down.recovered(time.Now())
+		}
 		if err != nil {
-			slog.Error("Failed to process log", "error", err)
+			down.fail(time.Now(), err)
 			// The bus is refusing, so nothing is truncated as shipped and the
 			// WAL grows for as long as the outage lasts. Hold it to its cap.
 			index = s.enforceCap(index)

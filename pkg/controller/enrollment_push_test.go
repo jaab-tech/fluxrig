@@ -23,16 +23,18 @@ import (
 
 // scenarioGate records pushes and optionally holds them.
 type scenarioGate struct {
-	mu    sync.Mutex
-	calls int
-	ctxs  []context.Context
+	mu     sync.Mutex
+	calls  int
+	ctxs   []context.Context
+	sinces []time.Time
 }
 
-func (s *scenarioGate) PushActiveToRackSince(ctx context.Context, _ string, _ time.Time) error {
+func (s *scenarioGate) PushActiveToRackSince(ctx context.Context, _ string, since time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
 	s.ctxs = append(s.ctxs, ctx)
+	s.sinces = append(s.sinces, since)
 	return nil
 }
 
@@ -156,5 +158,28 @@ func TestEnrollmentController_PushSkippedWhenTheMixerStops(t *testing.T) {
 	// Absence can only be observed over a window: five times the delay.
 	if waitForPush(gate, 1, 5*delay) {
 		t.Fatalf("the push fired after the Mixer stopped: %d calls", gate.count())
+	}
+}
+
+// A delivery counts for the push after an enrollment only once the Rack
+// listens: the push asks to skip only for deliveries after the push delay.
+// An activation that reached the bus while the Rack still waited for its
+// Passport was lost, and the push must not take it as received.
+func TestEnrollmentController_PushCountsDeliveriesOnlyOnceTheRackListens(t *testing.T) {
+	delay := 50 * time.Millisecond
+	ctrl, gate := testEnrollment(t, delay)
+
+	before := time.Now()
+	handleLikeTheSubscriber(t, ctrl, helloMsg(t, "test-rack", "nonce-4"))
+
+	if !waitForPush(gate, 1, 5*time.Second) {
+		t.Fatal("the push did not run")
+	}
+	gate.mu.Lock()
+	since := gate.sinces[0]
+	gate.mu.Unlock()
+	if earliest := before.Add(delay); since.Before(earliest) {
+		t.Fatalf("the push skips for deliveries from %v, before the Rack listens at %v at the earliest",
+			since.Format(time.RFC3339Nano), earliest.Format(time.RFC3339Nano))
 	}
 }

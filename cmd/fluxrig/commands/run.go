@@ -92,6 +92,9 @@ func gracefulDrain(rtManager *rt.Manager, timeout time.Duration, logger *slog.Lo
 // RunAgent implements the main loop of the fluxrig Rack Agent.
 func RunAgent(cfg *config.RackConfig, logger *slog.Logger, logBuffer *telemetry.BufferHandler) error {
 	logger.Debug("Starting Rack Agent", "config", cfg)
+	if err := checkKind(cfg.Rack.Kind); err != nil {
+		return err
+	}
 
 	// 0. Ensure DataDir exists and acquire lock
 	if err := os.MkdirAll(cfg.Store.Dir, 0750); err != nil {
@@ -109,6 +112,8 @@ func RunAgent(cfg *config.RackConfig, logger *slog.Logger, logBuffer *telemetry.
 	}()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// A stop is expected: what fails while the process stops is a warning.
+	loggerPkg.HoldWhenDone(ctx)
 	defer cancel()
 
 	// What a session that started without the bus leaves for the next one: the gears
@@ -341,6 +346,17 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 	// INSTRUMENTATION: Wrap Bus
 	managedBus := telemetry.NewInstrumentedBus(natsBus, nil)
 
+	// A node of another kind runs its code while its enrollment is active, on
+	// this session's bus. It stops before the bus closes.
+	var kindRun *kindSession
+	defer func() { kindRun.stop(cleanupTimeout, logger) }()
+	startKindRun := func(name string, id uuid.UUID) {
+		if kindRun != nil || cfg.Rack.Kind == "" || !busConnected || id == uuid.Nil {
+			return
+		}
+		kindRun = startKind(ctx, cfg.Rack.Kind, KindSession{Name: name, MachineID: id, Kind: cfg.Rack.Kind, Bus: managedBus, Logger: logger, Config: cfg})
+	}
+
 	// Runtime Helper: Re-initializes the routing layer with correct identity
 	reinitRuntime := func(nodeID uuid.UUID, nodeName string, nodeGen *idgen.IDGenerator) {
 		pubKey := mixerPublicKey(statePath)
@@ -392,6 +408,7 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 		Port:      0,
 		Version:   version.Version,
 		Config:    map[string]any{"rack": cfg.Rack, "logging": cfg.Logging}, // Report runtime config
+		Kind:      cfg.Rack.Kind,
 	}
 
 	reconnectCh := make(chan struct{}, 1)
@@ -870,6 +887,9 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 	}
 
 	logger.With("component", "RACK", "name", cfg.Base.Name).Info("Agent Running", "heartbeat", hbInterval)
+	if isSessionActive {
+		startKindRun(helloName, mID)
+	}
 
 	// 4.1 Setup Ticker for Heartbeats
 	ticker := time.NewTicker(hbInterval)
@@ -985,6 +1005,7 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 
 			logger.Info("In-Place Promotion Complete. Path is Hot.")
 			isSessionActive = true
+			startKindRun(state.Name, state.MachineID)
 		case <-ticker.C:
 			if busConnected {
 				// We use current mID (might have changed after passport load)

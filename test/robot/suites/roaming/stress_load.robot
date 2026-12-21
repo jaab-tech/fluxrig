@@ -30,7 +30,9 @@ Suite Setup       Setup Stress Suite
 Suite Teardown    Teardown Stress Suite
 
 *** Variables ***
-${SCHEME_PORT}    8586
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${SCHEME_PORT}    ${{ str(8586 + int($PORT_OFFSET)) }}
 ${SPEC}           ${CURDIR}/specs/scheme.yaml
 # One card per telco outcome, so a fleet run exercises every branch of the
 # enrichment rather than the happy one many times over. The mapping lives in
