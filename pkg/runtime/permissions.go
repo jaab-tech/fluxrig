@@ -13,9 +13,11 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/bus"
 	"github.com/jaab-tech/fluxrig/pkg/events"
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
+	"github.com/jaab-tech/fluxrig/pkg/gearctl"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/runstats"
 	"github.com/jaab-tech/fluxrig/pkg/sdk"
+	"github.com/jaab-tech/fluxrig/pkg/tap"
 	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 )
 
@@ -81,6 +83,13 @@ func RackPermissions(sc *registry.Scenario, rack string, names PermissionSubject
 	api("CONSUMER.INFO.%s.*", stream)
 	pub[fmt.Sprintf("$JS.ACK.%s.>", stream)] = true
 	sub[bus.RackInboxPrefix(rack)+".>"] = true
+	// Taps: the Rack answers tap requests and publishes the records of its own
+	// gears only, live and to keep.
+	sub[tap.CtrlSubject(rack)] = true
+	// Gear control: the Rack answers pause, resume, restart and inject requests.
+	sub[gearctl.CtrlSubject(rack)] = true
+	pub[tap.RackSubjects(rack)] = true
+	pub[tap.RackKeepSubjects(rack)] = true
 	if ts := names.TelemetryStream; ts != "" {
 		api("STREAM.INFO.%s", ts)
 		api("CONSUMER.CREATE.%s.*.%s", ts, telemetry.HandshakeSubject(rack))

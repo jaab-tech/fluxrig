@@ -58,7 +58,7 @@ func example(t *testing.T, path string) []byte {
 func TestUploadTheBridgeArtefacts(t *testing.T) {
 	h, mgr := uploadServer(t, 2*1024*1024)
 	for _, c := range []struct{ path, query, urn, kind string }{
-		{"specs/iso8583-v87-ascii.yaml", "", "iso8583-v87-ascii:v3.1.0", ArtefactISO8583},
+		{"specs/iso8583-v87-ascii.yaml", "", "iso8583-v87-ascii:v3.1.1", ArtefactISO8583},
 		{"specs/iso20022-rtp.yaml", "", "iso20022-rtp:v1.0.0", ArtefactISO20022},
 		{"lookups/billers.yaml", "?name=billers&tag=v1", "billers:v1", ArtefactData},
 		{"specs/billpay-rtp.translation.yaml", "", "billpay-rtp:v1.0.0", ArtefactTranslation},
@@ -81,6 +81,192 @@ func TestUploadTheBridgeArtefacts(t *testing.T) {
 	}
 }
 
+// Each stored artefact of the bridge tutorial answers its reference route:
+// the ISO 8583 dialect with the document, every other kind with the reason it
+// has none, and none of them with the loader's complaint that it is not a
+// dialect.
+// Every kind of stored spec has a reference: the protocol reference of an
+// ISO 8583 or an ISO 20022 spec, the translation reference, and a table of
+// lookup data.
+func TestSpecReferenceByKind(t *testing.T) {
+	h, _ := uploadServer(t, 2*1024*1024)
+	for _, c := range []struct{ path, query string }{
+		{"specs/iso8583-v87-ascii.yaml", ""},
+		{"specs/iso20022-rtp.yaml", ""},
+		{"lookups/billers.yaml", "?name=billers&tag=v1"},
+		{"specs/billpay-rtp.translation.yaml", ""},
+	} {
+		if rec := upload(t, h, c.query, example(t, c.path)); rec.Code != http.StatusCreated {
+			t.Fatalf("%s: %d %s", c.path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, c := range []struct {
+		ref  string
+		code int
+		says string
+	}{
+		{"iso8583-v87-ascii/v3.1.1", http.StatusOK, "<!doctype html>"},
+		{"iso20022-rtp/v1.0.0", http.StatusOK, "Protocol reference · ISO 20022"},
+		{"billers/v1", http.StatusOK, "Lookup data"},
+		{"billpay-rtp/v1.0.0", http.StatusOK, "Translation reference"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/specs/"+c.ref+"/doc", nil)
+		req.Header.Set("Authorization", "Bearer "+uploadToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		body := rec.Body.String()
+		if rec.Code != c.code || !strings.Contains(body, c.says) {
+			t.Errorf("%s: %d %.120q, want %d with %q", c.ref, rec.Code, body, c.code, c.says)
+		}
+		if strings.Contains(body, "does not load") {
+			t.Errorf("%s: answered as a spec that does not load: %.120q", c.ref, body)
+		}
+	}
+}
+
+// The translation reference says where every field of the target comes
+// from, where both fields are on the wire, and links the specs it names.
+func TestTranslationReference(t *testing.T) {
+	h, _ := uploadServer(t, 2*1024*1024)
+	for _, c := range []struct{ path, query string }{
+		{"specs/iso8583-v87-ascii.yaml", ""},
+		{"specs/iso20022-rtp.yaml", ""},
+		{"lookups/billers.yaml", "?name=billers&tag=v1"},
+		{"specs/billpay-rtp.translation.yaml", ""},
+	} {
+		if rec := upload(t, h, c.query, example(t, c.path)); rec.Code != http.StatusCreated {
+			t.Fatalf("%s: %d %s", c.path, rec.Code, rec.Body.String())
+		}
+	}
+	get := func(query string) (int, string, string) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/specs/billpay-rtp/v1.0.0/doc"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+uploadToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code, rec.Header().Get("Content-Type"), rec.Body.String()
+	}
+	code, ctype, body := get("")
+	if code != http.StatusOK || !strings.HasPrefix(ctype, "text/html") {
+		t.Fatalf("html: %d %s %.200q", code, ctype, body)
+	}
+	for _, want := range []string{
+		`href="/api/v1/specs/iso8583-v87-ascii/v3.1.1/doc"`,
+		`href="/api/v1/specs/iso20022-rtp/v1.0.0/doc"`,
+		`id="t-payment_request"`, `id="t-payment_status"`,
+		// A source field of ISO 8583 with its data element.
+		`<code>txn_amount</code> <span class="at">DE 4</span>`,
+		// A lookup, keyed by a field of the source.
+		`<a href="#l-billers"><code>billers</code></a>`,
+		// Two source fields through a table, and its default.
+		`<a href="#tb-tx_status_to_resp_code">`, `<code>RJCT/AM04</code></td><td><code>51</code>`,
+		`any other</span></td><td><code>05</code>`,
+		// The records of the lookup were read.
+		"record",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("html has no %q", want)
+		}
+	}
+	code, ctype, body = get("?format=markdown")
+	if code != http.StatusOK || !strings.HasPrefix(ctype, "text/markdown") {
+		t.Fatalf("markdown: %d %s %.200q", code, ctype, body)
+	}
+	for _, want := range []string{"# billpay-rtp", "## Translation payment_request", "| `resp_code` (DE 39) | field `tx_status`"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("markdown has no %q", want)
+		}
+	}
+}
+
+// The ISO 20022 reference lists each message with its elements, each element
+// with its rules, and the value sets. Lookup data is a table of its records.
+func TestISO20022AndDataReferences(t *testing.T) {
+	h, _ := uploadServer(t, 2*1024*1024)
+	for _, c := range []struct{ path, query string }{
+		{"specs/iso20022-rtp.yaml", ""},
+		{"lookups/billers.yaml", "?name=billers&tag=v1"},
+	} {
+		if rec := upload(t, h, c.query, example(t, c.path)); rec.Code != http.StatusCreated {
+			t.Fatalf("%s: %d %s", c.path, rec.Code, rec.Body.String())
+		}
+	}
+	get := func(ref, query string) string {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/specs/"+ref+"/doc"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+uploadToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s%s: %d %s", ref, query, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	for ref, wants := range map[string][]string{
+		"iso20022-rtp/v1.0.0": {
+			`id="m-pacs-008-001-08"`, `id="m-pacs-002-001-10"`,
+			`<code>AppHdr.Fr.FIId.FinInstnId.ClrSysMmbId.MmbId</code>`,
+			`id="v-tx_status"`, `<code>RJCT</code></td><td>Rejected</td>`,
+			`class="chip u-mandatory"`, "masked in the logs",
+		},
+		"billers/v1": {`<code>BILLER000000001</code>`, "Example Water Utility", "<th>routing</th>", "2 records, 3 fields."},
+	} {
+		body := get(ref, "")
+		for _, want := range wants {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s html has no %q", ref, want)
+			}
+		}
+	}
+	if md := get("iso20022-rtp/v1.0.0", "?format=markdown"); !strings.Contains(md, "## Message pacs.008.001.08") || !strings.Contains(md, "## Value set tx_status") {
+		t.Errorf("iso20022 markdown: %.300q", md)
+	}
+	if md := get("billers/v1", "?format=markdown"); !strings.Contains(md, "| `BILLER000000002` | 7700987654 | Example Power Company | 990000003 |") {
+		t.Errorf("data markdown: %q", md)
+	}
+}
+
+// The listing names the kind of every version, and the protocol of a spec
+// that declares none.
+func TestSpecListingNamesTheKind(t *testing.T) {
+	h, _ := uploadServer(t, 2*1024*1024)
+	for _, c := range []struct{ path, query string }{
+		{"specs/iso8583-v87-ascii.yaml", ""},
+		{"specs/iso20022-rtp.yaml", ""},
+		{"lookups/billers.yaml", "?name=billers&tag=v1"},
+		{"specs/billpay-rtp.translation.yaml", ""},
+	} {
+		if rec := upload(t, h, c.query, example(t, c.path)); rec.Code != http.StatusCreated {
+			t.Fatalf("%s: %d %s", c.path, rec.Code, rec.Body.String())
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/specs", nil)
+	req.Header.Set("Authorization", "Bearer "+uploadToken)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var got []SpecSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("%d %s: %v", rec.Code, rec.Body.String(), err)
+	}
+	want := map[string][2]string{
+		"iso8583-v87-ascii": {ArtefactISO8583, "iso8583"},
+		"iso20022-rtp":      {ArtefactISO20022, "iso20022"},
+		"billers":           {ArtefactData, ""},
+		"billpay-rtp":       {ArtefactTranslation, ""},
+	}
+	for _, g := range got {
+		w, ok := want[g.Name]
+		if !ok {
+			continue
+		}
+		delete(want, g.Name)
+		if g.Kind != w[0] || g.Protocol != w[1] {
+			t.Errorf("%s: kind %q protocol %q, want %q %q", g.Name, g.Kind, g.Protocol, w[0], w[1])
+		}
+	}
+	if len(want) > 0 {
+		t.Errorf("not listed: %v", want)
+	}
+}
+
 func TestUploadRefuses(t *testing.T) {
 	h, _ := uploadServer(t, 2*1024*1024)
 	billpay := example(t, "specs/billpay-rtp.translation.yaml")
@@ -90,7 +276,7 @@ func TestUploadRefuses(t *testing.T) {
 		t.Errorf("translation before its specs: %d %s", rec.Code, rec.Body.String())
 	}
 	// A translation that names files.
-	files := strings.Replace(string(billpay), `"iso8583-v87-ascii:v3.1.0"`, `"specs/iso8583-v87-ascii.yaml"`, 1)
+	files := strings.Replace(string(billpay), `"iso8583-v87-ascii:v3.1.1"`, `"specs/iso8583-v87-ascii.yaml"`, 1)
 	if rec := upload(t, h, "", []byte(files)); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "not files") {
 		t.Errorf("translation naming files: %d %s", rec.Code, rec.Body.String())
 	}

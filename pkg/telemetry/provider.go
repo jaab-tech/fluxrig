@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -46,10 +47,7 @@ func (h *SourceHandler) Handle(ctx context.Context, r slog.Record) error {
 		fs := runtime.CallersFrames([]uintptr{r.PC})
 		f, _ := fs.Next()
 		if f.File != "" {
-			file := f.File
-			if idx := strings.Index(file, "fluxrig/"); idx != -1 {
-				file = file[idx+len("fluxrig/"):]
-			}
+			file := sourcePath(f.File)
 			funcName := f.Function
 			if idx := strings.LastIndex(funcName, "/"); idx != -1 {
 				funcName = funcName[idx+1:]
@@ -150,6 +148,15 @@ func GetMetrics() *Metrics {
 	return currentMetrics
 }
 
+// SetMetrics replaces the instruments GetMetrics returns and gives back the
+// ones it replaced. A test of another package records into a reader of its own
+// with it; a Rack and a Mixer get theirs from InitProvider.
+func SetMetrics(ms *Metrics) *Metrics {
+	prev := currentMetrics
+	currentMetrics = ms
+	return prev
+}
+
 // GetMeter returns a named meter from the active provider.
 func GetMeter(name string) metric.Meter {
 	if currentMP != nil {
@@ -166,7 +173,7 @@ func Init(ctx context.Context, cfg Config, b bus.Bus, logBuffer *BufferHandler, 
 	slog.Info("Initializing Telemetry Provider", "service", cfg.ServiceName, "entity", cfg.EntityName, "id", cfg.EntityID)
 
 	if cfg.MaxBatchSize == 0 {
-		cfg.MaxBatchSize = 512
+		cfg.MaxBatchSize = DefaultMaxBatchSize
 	}
 
 	// 1. Resource (OTel)
@@ -210,6 +217,15 @@ func Init(ctx context.Context, cfg Config, b bus.Bus, logBuffer *BufferHandler, 
 
 	// Parse Level (Global)
 	globalLevel := loggerPkg.ParseLevel(cfg.Logging.Level)
+
+	// The window after a start in which an error is written as a warning.
+	grace := loggerPkg.DefaultErrorGrace
+	if cfg.Logging.ErrorGrace != "" {
+		if grace, err = time.ParseDuration(cfg.Logging.ErrorGrace); err != nil || grace < 0 {
+			return nil, fmt.Errorf("logging.error_grace must be a duration that is not negative, got %q", cfg.Logging.ErrorGrace)
+		}
+	}
+	loggerPkg.SetGrace(grace)
 
 	// WAL Level matches Global
 	binLevel := globalLevel
@@ -275,7 +291,7 @@ func Init(ctx context.Context, cfg Config, b bus.Bus, logBuffer *BufferHandler, 
 
 	// Combine Types
 	multi := NewMultiHandler(handlers...)
-	sourceWrapped := &SourceHandler{next: multi}
+	sourceWrapped := &SourceHandler{next: loggerPkg.SettleHandler{Next: multi}}
 	slog.SetDefault(slog.New(sourceWrapped))
 
 	// 4. Start Log Shipper
@@ -300,7 +316,7 @@ func Init(ctx context.Context, cfg Config, b bus.Bus, logBuffer *BufferHandler, 
 	}
 	writer := NewNatsWriter(b, cfg.EntityID, cfg.EntityName, cfg.BaseSubject, gen, qosTimeout)
 	spanExporter := NewSpanExporter(writer)
-	metricExporter := NewMetricExporter(writer)
+	metricExporter := NewMetricExporter(writer, cfg.MaxBatchSize)
 
 	// ... OTel boilerplate ...
 	batchInterval, _ := time.ParseDuration(cfg.BatchIntervalString)
@@ -468,4 +484,20 @@ func VerifyConnectivity(ctx context.Context, b bus.Bus, nodeName string, handsha
 			return ctx.Err()
 		}
 	}
+}
+
+// moduleRoot matches the root of a fluxrig module in a source path: the
+// engine or fluxrig-ent, from a checkout or from the module cache, where the
+// path carries the version of the module that go.mod requires. That version
+// is not the build's own when the module is replaced, so it is cut with the
+// rest of the prefix.
+var moduleRoot = regexp.MustCompile(`(?:^|/)fluxrig(?:-ent)?(?:@[^/]+)?/`)
+
+// sourcePath is a source file path from the root of its module, such as
+// pkg/tapstore/writer.go.
+func sourcePath(file string) string {
+	if loc := moduleRoot.FindAllStringIndex(file, -1); len(loc) > 0 {
+		return file[loc[len(loc)-1][1]:]
+	}
+	return file
 }

@@ -87,3 +87,21 @@ func TestNATSLogger_Levels(t *testing.T) {
 	assert.Contains(t, out, `level=DEBUG msg="debug line"`)
 	assert.Contains(t, out, `level=DEBUG msg="trace line"`)
 }
+
+// A fatal report tells the start to stop waiting, once, however many follow.
+func TestNATSLogger_FatalSignalsTheStart(t *testing.T) {
+	captureSlog(t, slog.LevelDebug)
+	l := newNATSLogger()
+	select {
+	case <-l.fatal:
+		t.Fatal("the signal is closed before any fatal report")
+	default:
+	}
+	l.Fatalf("Can't start JetStream: %s", "storage directory is not a directory")
+	l.Fatalf("a second report")
+	select {
+	case <-l.fatal:
+	default:
+		t.Fatal("a fatal report does not close the signal")
+	}
+}

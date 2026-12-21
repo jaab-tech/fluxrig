@@ -71,6 +71,9 @@ func MarkdownDoc(doc *Document) string {
 			w(" %d private elements are omitted from this variant.", doc.Withheld)
 		}
 	}
+	if doc.Private > 0 {
+		w(" %s, each marked **private**.", privateCount(doc.Private))
+	}
 	w("\n\n")
 	// A reference outlives the deployment it described. The HTML has carried the
 	// version since it existed; markdown is the variant that goes into a
@@ -127,7 +130,7 @@ func MarkdownDoc(doc *Document) string {
 			// its header is not a table at all -- most renderers show the pipes.
 			w("| %s |\n| ---: |%s\n", strings.Join(cols, " | "), strings.Repeat(" :--- |", len(cols)-1))
 			for _, row := range m.Rows {
-				w("| %d | %s | %s |", row.DE, orDash(row.Name), orDash(row.Usage))
+				w("| %d | %s%s | %s |", row.DE, orDash(row.Name), privateWord(row.Private), orDash(row.Usage))
 				if m.ShowResponse {
 					w(" %s |", orDash(row.ResponseValue))
 				}
@@ -162,7 +165,7 @@ func MarkdownDoc(doc *Document) string {
 
 	w("## Data elements\n\n")
 	for _, f := range doc.FieldViews {
-		w("### DE %d — %s\n\n", f.DE, orDash(f.Name))
+		w("### DE %d — %s%s\n\n", f.DE, orDash(f.Name), privateWord(f.Private))
 		if f.Description != "" {
 			w("%s\n\n", f.Description)
 		}
@@ -362,4 +365,12 @@ func codeOrDash(s string) string {
 		return "—"
 	}
 	return "`" + cell(s) + "`"
+}
+
+// privateWord marks a private element in Markdown, or is empty.
+func privateWord(private bool) string {
+	if private {
+		return " **private**"
+	}
+	return ""
 }

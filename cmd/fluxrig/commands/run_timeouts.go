@@ -9,6 +9,7 @@ import (
 
 	"github.com/jaab-tech/fluxrig/pkg/config"
 	rt "github.com/jaab-tech/fluxrig/pkg/runtime"
+	"github.com/jaab-tech/fluxrig/pkg/tap"
 )
 
 // rackTimeouts are the durations a Rack session reads from its configuration and
@@ -40,6 +41,8 @@ type rackTimeouts struct {
 	wireInactive time.Duration
 	dlqPublish   time.Duration
 	ackWait      time.Duration
+	tapMaxTTL    time.Duration
+	tapPairTTL   time.Duration
 }
 
 // The documented defaults from pkg/config's LoadRack, repeated here so a
@@ -89,6 +92,14 @@ func parseRackTimeouts(cfg *config.RackConfig) (rackTimeouts, error) {
 		return out, err
 	}
 	if out.stopQuiesce, err = parseTimeout("rack.stop_quiesce_timeout", cfg.Rack.StopQuiesceTimeout, defaultStopQuiesce); err != nil {
+		return out, err
+	}
+	// Empty or zero takes the tap package's default: no setting turns a tap
+	// bound off.
+	if out.tapMaxTTL, err = parseOptionalDuration("rack.tap.max_ttl", cfg.Rack.Tap.MaxTTL); err != nil {
+		return out, err
+	}
+	if out.tapPairTTL, err = parseOptionalDuration("rack.tap.pair_ttl", cfg.Rack.Tap.PairTTL); err != nil {
 		return out, err
 	}
 	if out.handlerStopWait, err = parseTimeout("rack.handler_stop_wait", cfg.Rack.HandlerStopWait, defaultHandlerStopWait); err != nil {
@@ -213,4 +224,12 @@ func configureManager(m *rt.Manager, cfg *config.RackConfig, limits rackTimeouts
 	m.SetEventAckWait(limits.ackWait)
 	_ = m.SetOutboxConfig(cfg.Rack.OutboxMaxMessages, cfg.Rack.OutboxDrainRetries, cfg.Rack.OutboxOrder) // order validated at startup
 	m.SetOutboxBackpressure(limits.outboxBackpressure)
+	m.SetTapConfig(tap.Config{
+		AllowClear:     cfg.Rack.Tap.AllowClear,
+		MaxTTL:         limits.tapMaxTTL,
+		MaxRate:        cfg.Rack.Tap.MaxRate,
+		MaxRecordBytes: cfg.Rack.Tap.MaxRecordBytes,
+		PairTTL:        limits.tapPairTTL,
+		MaxPending:     cfg.Rack.Tap.MaxPending,
+	})
 }

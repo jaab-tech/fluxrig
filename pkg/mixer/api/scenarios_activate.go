@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
 	"github.com/jaab-tech/fluxrig/pkg/manager"
@@ -39,7 +40,7 @@ type ScenarioActivated struct {
 //	@Failure		202		{string}	string	"active, but not yet delivered: no target Rack was reachable"
 //	@Failure		400		{string}	string	"the stored scenario does not validate"
 //	@Failure		404		{string}	string	"no scenario of that name and tag"
-//	@Failure		409		{string}	string	"a gear deploys to a name that is not an active Rack"
+//	@Failure		409		{string}	string	"the version is retired, or a gear deploys to a name that is not an active Rack"
 //	@Failure		501		{string}	string	"this store holds no scenarios in the content store"
 //	@Failure		503		{string}	string	"the store does not answer, or no Mixer holds the write lease: retry"
 //	@Router			/scenarios/{name}/{tag}/activate [post]
@@ -61,12 +62,16 @@ func (s *Server) handleScenarioActivate(w http.ResponseWriter, r *http.Request) 
 	name := fluxmsg.SubjectToken(r.PathValue("name"))
 	tag, err := s.resolveScenarioTag(ctx, name, r.PathValue("tag"))
 	if err != nil {
-		http.Error(w, err.Error(), scenarioReadStatus(err))
+		s.writeError(w, err, err.Error(), scenarioReadStatus(err))
+		return
+	}
+	if mark := s.retiredVersion(ctx, manager.KindScenario, name, tag); mark != nil {
+		http.Error(w, fmt.Sprintf("Activation refused: %s:%s: %v on %s; restore it to activate it", name, tag, errRetiredVersion, mark.At.Format(time.RFC3339)), http.StatusConflict)
 		return
 	}
 	content, err := reader.LoadScenario(ctx, name, tag)
 	if err != nil {
-		http.Error(w, err.Error(), scenarioReadStatus(err))
+		s.writeError(w, err, err.Error(), scenarioReadStatus(err))
 		return
 	}
 	if err = s.validateGearConfigs(content); err != nil {
@@ -75,7 +80,7 @@ func (s *Server) handleScenarioActivate(w http.ResponseWriter, r *http.Request) 
 	}
 	registered, err := s.scenarioCtrl.Import(ctx, content, false)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Activation refused: %v", err), errorStatus(err, http.StatusBadRequest))
+		s.writeError(w, err, fmt.Sprintf("Activation refused: %v", err), errorStatus(err, http.StatusBadRequest))
 		return
 	}
 	sum := sha256.Sum256(content)

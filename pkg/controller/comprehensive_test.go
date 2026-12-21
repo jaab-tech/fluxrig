@@ -33,6 +33,16 @@ type MockRegComp struct {
 	registry.Registry
 }
 
+// RegisterEntity is what enrollment calls: it registers like Register and
+// keeps the kind the attributes carry.
+func (m *MockRegComp) RegisterEntity(ctx context.Context, typeID uint8, machineID uuid.UUID, name string, secret string, ip string, port int, version string, config map[string]any, attrs map[string]any, mixerID uuid.UUID) (*registry.Rack, error) {
+	rack, err := m.Register(ctx, machineID, name, secret, ip, port, version, config, mixerID)
+	if rack != nil {
+		rack.Kind = registry.KindOf(attrs)
+	}
+	return rack, err
+}
+
 func (m *MockRegComp) Register(ctx context.Context, machineID uuid.UUID, name string, secret string, ip string, port int, version string, config map[string]any, mixerID uuid.UUID) (*registry.Rack, error) {
 	if m.RegisterFunc != nil {
 		return m.RegisterFunc(ctx, machineID, name, secret, ip, port, version, config, mixerID)
@@ -63,6 +73,9 @@ func (m *MockRegComp) UpdateStatus(ctx context.Context, machineID uuid.UUID, sta
 	return nil
 }
 func (m *MockRegComp) QueryLogs(ctx context.Context, query registry.LogQuery) ([]registry.LogEntry, error) {
+	return nil, nil
+}
+func (m *MockRegComp) LogStats(ctx context.Context, q registry.LogQuery) ([]registry.LogCount, error) {
 	return nil, nil
 }
 func (m *MockRegComp) QueryMetrics(ctx context.Context, query registry.MetricQuery) ([]registry.MetricEntry, error) {

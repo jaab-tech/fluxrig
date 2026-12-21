@@ -171,6 +171,7 @@ type generator struct {
 	zoneID      map[string]string // model zone id -> CALM unique-id
 	containerID map[string]string // model container id -> CALM unique-id
 	gearID      map[string]string // gear name -> CALM unique-id
+	extID       map[string]string // model external id -> CALM unique-id
 	mixerID     string
 }
 
@@ -178,6 +179,7 @@ func (g *generator) build() *Architecture {
 	g.zoneID = map[string]string{}
 	g.containerID = map[string]string{}
 	g.gearID = map[string]string{}
+	g.extID = map[string]string{}
 
 	g.addMixer()
 	g.addZones()
@@ -228,11 +230,11 @@ func (g *generator) addMixer() {
 
 func (g *generator) addZones() {
 	for _, z := range g.m.Zones {
-		id := g.ids.claim("zone-" + slug(z.Title))
+		id := g.ids.claim("zone-" + slug(z.Path))
 		g.zoneID[z.ID] = id
 		g.nodes = append(g.nodes, Node{
 			UniqueID: id, NodeType: nodeNetwork, Name: z.Title,
-			Description: "A zone that groups Racks by their label.",
+			Description: "A zone that groups Racks by their placement labels.",
 			Metadata:    fluxrig(KindZone, nil),
 		})
 	}
@@ -334,6 +336,7 @@ func (g *generator) addGears() {
 func (g *generator) addExternals() {
 	for _, e := range g.m.Externals {
 		id := g.ids.claim("external-" + e.Gear)
+		g.extID[e.ID] = id
 		g.nodes = append(g.nodes, Node{
 			UniqueID: id, NodeType: nodeActor, Name: e.Title, Description: e.Desc,
 			Metadata: fluxrig(KindExternal, map[string]any{"gear": e.Gear, "inbound": e.Inbound}),
@@ -342,6 +345,17 @@ func (g *generator) addExternals() {
 		src, dst := id, gear
 		if !e.Inbound {
 			src, dst = gear, id
+		}
+		if !e.Socket {
+			// Only the labels name this far side: the scenario knows no
+			// address and no protocol for it, so the relationship claims none.
+			g.rels = append(g.rels, Relationship{
+				UniqueID:    g.ids.claim("far-side-" + e.Gear),
+				Description: e.Label,
+				Type:        RelationshipType{Connects: connects(src, dst)},
+				Metadata:    fluxrig("far_side", map[string]any{"gear": e.Gear}),
+			})
+			continue
 		}
 		g.rels = append(g.rels, Relationship{
 			UniqueID:    g.ids.claim("socket-" + e.Gear),
@@ -357,14 +371,26 @@ func (g *generator) addExternals() {
 // Racks, a Rack holds the gears deployed to it, and the two synthetic
 // containers hold the global and the unresolved gears.
 func (g *generator) addContainment() {
-	// zones hold their Racks, and the Mixer when the scenario names its region.
+	// zones hold the zones of the level below, their Racks, the external
+	// endpoints their labels place there, and the Mixer when the scenario
+	// places it.
 	byZone := map[string][]string{}
-	var zoneOrder []string
+	zoneOrder := make([]string, 0, len(g.m.Zones))
+	for _, z := range g.m.Zones {
+		zoneOrder = append(zoneOrder, z.ID)
+	}
 	add := func(zone, node string) {
-		if _, ok := byZone[zone]; !ok {
-			zoneOrder = append(zoneOrder, zone)
-		}
 		byZone[zone] = append(byZone[zone], node)
+	}
+	for _, z := range g.m.Zones {
+		if z.Parent != "" {
+			add(z.Parent, g.zoneID[z.ID])
+		}
+	}
+	for _, e := range g.m.Externals {
+		if e.Zone != "" {
+			add(e.Zone, g.extID[e.ID])
+		}
 	}
 	for _, c := range g.m.Containers {
 		if c.IsRack && c.Zone != "" {
@@ -375,6 +401,9 @@ func (g *generator) addContainment() {
 		add(g.m.MixerZone, g.mixerID)
 	}
 	for _, z := range zoneOrder {
+		if len(byZone[z]) == 0 {
+			continue
+		}
 		g.rels = append(g.rels, Relationship{
 			UniqueID: g.ids.claim("compose-" + g.zoneID[z]),
 			Type:     RelationshipType{ComposedOf: &Container{Container: g.zoneID[z], Nodes: byZone[z]}},

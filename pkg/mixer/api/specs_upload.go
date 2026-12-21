@@ -5,6 +5,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +53,7 @@ type SpecUploaded struct {
 //	@Produce		json
 //	@Param			name	query		string	false	"Name to file under. Required for lookup data; overrides a spec's declared id."
 //	@Param			tag		query		string	false	"Version tag (e.g. v1). Required for lookup data; overrides a spec's declared version."
+//	@Param			body	body		string	true	"The artefact, as YAML"
 //	@Success		201		{object}	SpecUploaded
 //	@Failure		400		{string}	string	"the artefact does not validate"
 //	@Failure		409		{string}	string	"name:tag already names other content"
@@ -99,7 +101,7 @@ func (s *Server) handleSpecUpload(w http.ResponseWriter, r *http.Request) {
 			// import is retryable, not invalid.
 			status = http.StatusServiceUnavailable
 		}
-		http.Error(w, err.Error(), status)
+		s.writeError(w, err, err.Error(), status)
 		return
 	}
 	s.emit(r.Context(), record.Event{Action: "spec.import", Object: finalName + ":" + finalTag,
@@ -116,6 +118,65 @@ func (s *Server) handleSpecUpload(w http.ResponseWriter, r *http.Request) {
 // with the loader of that kind, so that a Rack never receives one it cannot
 // load.
 func (s *Server) validateArtefact(r *http.Request, content []byte, name, tag string) (string, error) {
+	kind, err := artefactKind(content)
+	if err != nil {
+		return "", err
+	}
+	switch kind {
+	case ArtefactData:
+		// Lookup data: records keyed by their lookup key.
+		if name == "" || tag == "" {
+			return "", fmt.Errorf("the artefact has no spec header, so it is data: give its name and tag as query parameters")
+		}
+		var records map[string]map[string]string
+		if err := yaml.Unmarshal(content, &records); err != nil {
+			return "", fmt.Errorf("lookup data is a map of records, each a map of fields: %w", err)
+		}
+		return ArtefactData, nil
+	case ArtefactTranslation:
+		resolve := s.storeResolver(r.Context())
+		t, err := translation.Load(content, resolve)
+		if err != nil {
+			return "", err
+		}
+		if err := t.LoadLookups(resolve); err != nil {
+			return "", err
+		}
+		return ArtefactTranslation, nil
+	case ArtefactISO20022:
+		if _, err := iso20022spec.Load(content); err != nil {
+			return "", err
+		}
+		return ArtefactISO20022, nil
+	default:
+		if _, _, err := sdl.LoadSpecContent(content, ""); err != nil {
+			return "", err
+		}
+		return ArtefactISO8583, nil
+	}
+}
+
+// storeResolver resolves the references a translation spec names from the
+// spec store. A translation spec in the store names store references only: a
+// file path would resolve on the Mixer's disk, which is not what a Rack reads.
+func (s *Server) storeResolver(ctx context.Context) translation.Resolver {
+	return func(ref string) ([]byte, string, error) {
+		if strings.ContainsAny(ref, `/\`) || strings.HasSuffix(ref, ".yaml") || strings.HasSuffix(ref, ".yml") {
+			return nil, "", fmt.Errorf("a translation spec in the store names store references (name:tag), not files")
+		}
+		b, err := s.specs.Load(ctx, ref)
+		if err != nil {
+			return nil, "", fmt.Errorf("not in the store; upload it first: %w", err)
+		}
+		return b, "", nil
+	}
+}
+
+// artefactKind tells the kind of an artefact from its header alone, without
+// loading it: lookup data has no spec header, a translation spec says so in
+// spec.kind, and an ISO 20022 spec names its wire source. Anything else is an
+// ISO 8583 spec.
+func artefactKind(content []byte) (string, error) {
 	var head struct {
 		Spec *struct {
 			Kind string `yaml:"kind"`
@@ -129,43 +190,12 @@ func (s *Server) validateArtefact(r *http.Request, content []byte, name, tag str
 	}
 	switch {
 	case head.Spec == nil:
-		// Lookup data: records keyed by their lookup key.
-		if name == "" || tag == "" {
-			return "", fmt.Errorf("the artefact has no spec header, so it is data: give its name and tag as query parameters")
-		}
-		var records map[string]map[string]string
-		if err := yaml.Unmarshal(content, &records); err != nil {
-			return "", fmt.Errorf("lookup data is a map of records, each a map of fields: %w", err)
-		}
 		return ArtefactData, nil
 	case head.Spec.Kind == ArtefactTranslation:
-		resolve := func(ref string) ([]byte, string, error) {
-			if strings.ContainsAny(ref, `/\`) || strings.HasSuffix(ref, ".yaml") || strings.HasSuffix(ref, ".yml") {
-				return nil, "", fmt.Errorf("a translation spec in the store names store references (name:tag), not files")
-			}
-			b, err := s.specs.Load(r.Context(), ref)
-			if err != nil {
-				return nil, "", fmt.Errorf("not in the store; upload it first: %w", err)
-			}
-			return b, "", nil
-		}
-		t, err := translation.Load(content, resolve)
-		if err != nil {
-			return "", err
-		}
-		if err := t.LoadLookups(resolve); err != nil {
-			return "", err
-		}
 		return ArtefactTranslation, nil
 	case head.Spec.Wire.Source == rtp.WireSource:
-		if _, err := iso20022spec.Load(content); err != nil {
-			return "", err
-		}
 		return ArtefactISO20022, nil
 	default:
-		if _, _, err := sdl.LoadSpecContent(content, ""); err != nil {
-			return "", err
-		}
 		return ArtefactISO8583, nil
 	}
 }

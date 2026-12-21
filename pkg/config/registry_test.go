@@ -19,6 +19,7 @@ func TestLoadMixer_RegistryDefaults(t *testing.T) {
 		SweepInterval: "10m", OrphanMinAge: "5m",
 		LeaseBucket: "fluxrig_lease", LeaseTTL: "30s", LeaseRenew: "10s",
 		SpecBucket: "fluxrig_specs", SpecMaxSize: 1 << 20,
+		SessionBucket: "fluxrig_sessions",
 	}
 	if cfg.Registry != want {
 		t.Errorf("registry defaults: got %+v, want %+v", cfg.Registry, want)
@@ -89,6 +90,23 @@ func TestLoadMixer_FormTimeoutMustBePositive(t *testing.T) {
 	}
 }
 
+// A large store that recovers from an unclean stop takes more than a few
+// seconds to open, so the wait for the embedded server is a setting with a
+// default measured in minutes.
+func TestLoadMixer_StartTimeout(t *testing.T) {
+	cfg, err := LoadMixer(writeTempTOML(t, "[base]\nname = \"m\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Snake.StartTimeout != "2m" {
+		t.Errorf("default snake.start_timeout = %q, want 2m", cfg.Snake.StartTimeout)
+	}
+	_, err = LoadMixer(writeTempTOML(t, "[snake]\nstart_timeout = \"0s\"\n"))
+	if err == nil || !strings.Contains(err.Error(), "snake.start_timeout") {
+		t.Errorf("want a start_timeout error, got %v", err)
+	}
+}
+
 // The embedded server runs alone, so more than one copy of a stream needs an
 // external NATS, and a config written for a cluster of embedded servers no
 // longer loads.
@@ -128,5 +146,66 @@ func TestLoadMixer_SpecBucketSettings(t *testing.T) {
 	cfg, err := LoadMixer(writeTempTOML(t, "[registry]\nlease_enabled = true\nspec_bucket = \"specs\"\nspec_max_size = 65536\n"))
 	if err != nil || cfg.Registry.SpecBucket != "specs" || cfg.Registry.SpecMaxSize != 65536 {
 		t.Errorf("custom spec settings: %v, %+v", err, cfg.Registry)
+	}
+}
+
+// The sessions need a bucket of their own: the registry buckets have other
+// lifetimes, and with the lease on so do the lease and spec buckets.
+func TestLoadMixer_SessionBucketSettings(t *testing.T) {
+	for _, toml := range []string{
+		"[registry]\nsession_bucket = \"fluxrig_registry\"\n",
+		"[registry]\nsession_bucket = \"fluxrig_liveness\"\n",
+		"[registry]\nlease_enabled = true\nsession_bucket = \"fluxrig_lease\"\n",
+		"[registry]\nlease_enabled = true\nsession_bucket = \"fluxrig_specs\"\n",
+	} {
+		if _, err := LoadMixer(writeTempTOML(t, toml)); err == nil || !strings.Contains(err.Error(), "registry.session_bucket") {
+			t.Errorf("%q: want a session_bucket error, got %v", toml, err)
+		}
+	}
+	cfg, err := LoadMixer(writeTempTOML(t, "[registry]\nsession_bucket = \"console_sessions\"\n"))
+	if err != nil || cfg.Registry.SessionBucket != "console_sessions" {
+		t.Errorf("custom session bucket: %v, %+v", err, cfg.Registry)
+	}
+	if got := (RegistryConfig{}).WithDefaults().SessionBucket; got != DefaultRegistrySessionBucket {
+		t.Errorf("WithDefaults: session bucket %q", got)
+	}
+}
+
+func TestLoadMixer_SessionCookieSecure(t *testing.T) {
+	cfg, err := LoadMixer("")
+	if err != nil {
+		t.Fatalf("LoadMixer: %v", err)
+	}
+	if cfg.API.SessionCookieSecure != SessionCookieSecureAuto {
+		t.Errorf("api.session_cookie_secure default: got %q, want %q", cfg.API.SessionCookieSecure, SessionCookieSecureAuto)
+	}
+	cfg, err = LoadMixer(writeTempTOML(t, "[api]\nsession_cookie_secure = \"always\"\n"))
+	if err != nil {
+		t.Fatalf("LoadMixer with always: %v", err)
+	}
+	if cfg.API.SessionCookieSecure != SessionCookieSecureAlways {
+		t.Errorf("api.session_cookie_secure: got %q, want %q", cfg.API.SessionCookieSecure, SessionCookieSecureAlways)
+	}
+	if _, err := LoadMixer(writeTempTOML(t, "[api]\nsession_cookie_secure = \"yes\"\n")); err == nil || !strings.Contains(err.Error(), "api.session_cookie_secure") {
+		t.Errorf("a value that is neither auto nor always must refuse the start, got %v", err)
+	}
+}
+
+func TestLoadMixer_SigninLimit(t *testing.T) {
+	cfg, err := LoadMixer("")
+	if err != nil {
+		t.Fatalf("LoadMixer: %v", err)
+	}
+	if cfg.API.SigninLimit != DefaultSigninLimit || cfg.API.SigninLimitPerAddress != DefaultSigninLimitPerAddress || cfg.API.SigninLimitInterval != DefaultSigninLimitInterval {
+		t.Errorf("sign-in limit defaults: got %d, %d, %q", cfg.API.SigninLimit, cfg.API.SigninLimitPerAddress, cfg.API.SigninLimitInterval)
+	}
+	for _, bad := range []string{
+		"[api]\nsignin_limit = -1\n",
+		"[api]\nsignin_limit_per_address = -1\n",
+		"[api]\nsignin_limit_interval = \"0s\"\n",
+	} {
+		if _, err := LoadMixer(writeTempTOML(t, bad)); err == nil || !strings.Contains(err.Error(), "api.signin_limit") {
+			t.Errorf("%q must refuse the start, got %v", bad, err)
+		}
 	}
 }

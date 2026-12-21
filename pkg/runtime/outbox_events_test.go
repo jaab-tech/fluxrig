@@ -194,7 +194,9 @@ func TestOutbox_ParkedEventsLeaveInABatch(t *testing.T) {
 	m.SetBus(b)
 	require.Eventually(t, func() bool { return len(b.arrived()) == 50 }, 5*time.Second, 10*time.Millisecond)
 	assert.Equal(t, want, b.arrived(), "the order must be kept")
-	assert.Zero(t, m.outbox.len())
+	// The outbox drops a batch after the publish call returns, so the last
+	// arrival can come before the drop.
+	assert.Eventually(t, func() bool { return m.outbox.len() == 0 }, 5*time.Second, 10*time.Millisecond, "the outbox kept parked events after they left")
 	assert.LessOrEqual(t, b.calls.Load()-callsWhileDown, int32(2), "the backlog left one event per call")
 }
 

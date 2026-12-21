@@ -72,6 +72,23 @@ func (s *Specs) ImportScenarioContent(ctx context.Context, content []byte, name,
 	return resp.SpecHash, resp.SpecName, resp.SpecTag, nil
 }
 
+// SetRetired marks a version on the holder, and forwards it from a Mixer that
+// does not hold the lease, as an import is.
+func (s *Specs) SetRetired(ctx context.Context, kind manager.Kind, name, tag string, mark *manager.Retirement) error {
+	if !s.forwarding() {
+		r, ok := s.Manager.(manager.Retirer)
+		if !ok {
+			return fmt.Errorf("forward: this store does not retire versions")
+		}
+		return r.SetRetired(ctx, kind, name, tag, mark)
+	}
+	resp, err := s.fwd.Do(ctx, Request{Op: OpSetRetired, ArtifactKind: string(kind), SpecName: name, SpecTag: tag, Retirement: mark})
+	if err != nil {
+		return err
+	}
+	return ErrorOf(resp.ErrorCode, resp.ErrorText)
+}
+
 // ListScenarios lists the scenarios of the store on this Mixer. Reads stay local.
 func (s *Specs) ListScenarios(ctx context.Context) ([]manager.ArtifactInfo, error) {
 	l, ok := s.Manager.(manager.ScenarioLister)
@@ -105,4 +122,7 @@ func (s *Specs) Import(ctx context.Context, filePath, name, tag string) (string,
 	return s.ImportContent(ctx, content, name, tag)
 }
 
-var _ manager.Manager = (*Specs)(nil)
+var (
+	_ manager.Manager = (*Specs)(nil)
+	_ manager.Retirer = (*Specs)(nil)
+)

@@ -75,6 +75,15 @@ func TestRackPermissions_EachRackGetsItsOwn(t *testing.T) {
 	assert.Contains(t, a.Subscribe, "flux.ctrl.server_io")
 	assert.NotContains(t, a.Subscribe, "flux.ctrl.on_connect")
 
+	// A Rack answers tap requests addressed to it, and publishes the records of
+	// its own gears only.
+	assert.Contains(t, a.Subscribe, "flux.tapctl.rack-a")
+	assert.NotContains(t, a.Subscribe, "flux.tapctl.rack-b")
+	assert.Contains(t, a.Publish, "flux.tap.rack-a.>")
+	assert.NotContains(t, a.Publish, "flux.tap.rack-b.>")
+	assert.Contains(t, a.Publish, "flux.tapkeep.rack-a.>")
+	assert.NotContains(t, a.Publish, "flux.tapkeep.rack-b.>")
+
 	// The telemetry handshake reads back only this Rack's own probes.
 	assert.Contains(t, a.Publish, "$JS.API.CONSUMER.CREATE.flux-telemetry.*.flux.telemetry.rack-a.logs")
 	assert.NotContains(t, a.Publish, "$JS.API.CONSUMER.CREATE.flux-telemetry.*.flux.telemetry.rack-b.logs")

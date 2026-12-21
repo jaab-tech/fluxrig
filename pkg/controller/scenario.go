@@ -115,6 +115,9 @@ type ScenarioController struct {
 	mixerID     uuid.UUID
 	waitTimeout time.Duration
 	specs       manager.Manager // resolves the spec artefacts a scenario names
+	// tapLimits are what the Mixer can store of a scenario's taps. Nil
+	// checks nothing: a controller in a test without a tap store.
+	tapLimits *registry.TapLimits
 
 	// deliveryMu guards the delivery record. It is separate from mu so an
 	// enrollment-triggered push consults the record without waiting on an
@@ -144,6 +147,20 @@ type delivery struct {
 func (c *ScenarioController) WithSpecStore(m manager.Manager) *ScenarioController {
 	c.specs = m
 	return c
+}
+
+// WithTapLimits makes Import and Activate refuse a scenario whose taps the
+// Mixer cannot store as the scenario says.
+func (c *ScenarioController) WithTapLimits(l registry.TapLimits) *ScenarioController {
+	c.tapLimits = &l
+	return c
+}
+
+func (c *ScenarioController) checkTaps(s *registry.Scenario) error {
+	if c.tapLimits == nil {
+		return nil
+	}
+	return s.CheckTaps(*c.tapLimits)
 }
 
 // NewScenarioController builds the controller. topo and racks may be nil in
@@ -253,6 +270,9 @@ func (c *ScenarioController) Import(ctx context.Context, content []byte, dryRun 
 
 	// 2. Validate (Logic Gate)
 	if err := s.Validate(); err != nil {
+		return "", fmt.Errorf("validation failed: %w", err)
+	}
+	if err := c.checkTaps(&s); err != nil {
 		return "", fmt.Errorf("validation failed: %w", err)
 	}
 
@@ -397,6 +417,10 @@ func (c *ScenarioController) Activate(ctx context.Context, name string) error {
 	// its racks enroll.
 	if err := c.validateDeployTargets(ctx, &s); err != nil {
 		return fmt.Errorf("deploy target validation failed: %w", err)
+	}
+	// The Mixer's tap.store settings can change after the import.
+	if err := c.checkTaps(&s); err != nil {
+		return fmt.Errorf("tap validation failed: %w", err)
 	}
 
 	// 2. Register entities in DuckDB (if store available), before anything is
@@ -596,6 +620,25 @@ func (c *ScenarioController) registerScenarioEntities(ctx context.Context, s *re
 	// Track generated port IDs for wire registration: gearName -> portSuffix -> ID
 	gearPortIDs := make(map[string]map[string]uuid.UUID)
 
+	// The ports the wires use, besides in and out, by gear: each gets an ID
+	// here like in and out do, so that its metrics land on one entity on every
+	// Rack and across restarts.
+	wiredPorts := make(map[string]map[string]idgen.EntityType)
+	addWired := func(endpoint string, etype idgen.EntityType) {
+		gear, port, ok := wireEnd(endpoint)
+		if !ok || port == "in" || port == "out" {
+			return
+		}
+		if wiredPorts[gear] == nil {
+			wiredPorts[gear] = make(map[string]idgen.EntityType)
+		}
+		wiredPorts[gear][port] = etype
+	}
+	for _, w := range s.Wires {
+		addWired(w.From, idgen.EntityPortOutput)
+		addWired(w.To, idgen.EntityPortInput)
+	}
+
 	for i := range s.Gears {
 		g := &s.Gears[i] // Pointer to modify
 
@@ -667,6 +710,20 @@ func (c *ScenarioController) registerScenarioEntities(ctx context.Context, s *re
 		ports := map[string]uuid.UUID{
 			"in":  inPortID,
 			"out": outPortID,
+		}
+		for port, etype := range wiredPorts[g.Name] {
+			name := registry.PortEntityName(g.Name, port)
+			id := g.Ports[port]
+			if id == uuid.Nil {
+				var errID error
+				if id, errID = c.topo.GetEntityIDByName(ctx, name); errID != nil {
+					id = c.idGen.NextEntityID(etype)
+				}
+			}
+			if errReg := c.topo.RegisterPort(ctx, id, name, uint16(etype), gearEID, scenarioEID, machineID, c.mixerID); errReg != nil {
+				c.log.Warn("failed to register port", "name", name, "error", errReg)
+			}
+			ports[port] = id
 		}
 		g.Ports = ports // Assign to spec for Rack transmission
 		gearPortIDs[g.Name] = ports
@@ -792,6 +849,8 @@ func (c *ScenarioController) pushScenarioToRacks(ctx context.Context, s *registr
 			}
 		}
 	}
+
+	targets = c.withoutOtherKinds(ctx, targets)
 
 	// A scenario without push targets activates into nothing. Say so
 	// loudly: this used to be a silent no-op (HTTP 200, zero delivery).
@@ -930,6 +989,36 @@ func hasGlobalGear(s *registry.Scenario) bool {
 }
 
 // waitForRack polls the registry for a rack registration for up to 5 seconds.
+// withoutOtherKinds drops from targets every node that is not a Rack: a node
+// of another kind, such as a runner of the Robot suites, runs no scenario,
+// even when a scenario names it. When the registry cannot be listed, the
+// failure is logged and targets are kept, so an activation is not lost to it.
+func (c *ScenarioController) withoutOtherKinds(ctx context.Context, targets []string) []string {
+	if c.racks == nil || len(targets) == 0 {
+		return targets
+	}
+	all, err := c.racks.List(ctx, "")
+	if err != nil {
+		c.log.Warn("cannot list the registry to leave out nodes that are not Racks", "error", err)
+		return targets
+	}
+	other := make(map[string]string)
+	for _, r := range all {
+		if r.Kind != "" {
+			other[r.Name] = r.Kind
+		}
+	}
+	out := targets[:0:0]
+	for _, name := range targets {
+		if kind, ok := other[name]; ok {
+			c.log.Warn("not sending the scenario to a node that is not a Rack", "node", name, "kind", kind)
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
 func (c *ScenarioController) waitForRack(ctx context.Context, name string) (uuid.UUID, error) {
 	deadline := time.Now().Add(c.waitTimeout)
 	for time.Now().Before(deadline) {
@@ -1016,4 +1105,18 @@ func (c *ScenarioController) collectSpecs(ctx context.Context, s *registry.Scena
 		}
 	}
 	return out
+}
+
+// wireEnd reads the gear and the port of a wire end: gear.port, or
+// rack.gear.port.
+func wireEnd(endpoint string) (gear, port string, ok bool) {
+	parts := strings.Split(endpoint, ".")
+	switch len(parts) {
+	case 2:
+		return parts[0], parts[1], parts[0] != "" && parts[1] != ""
+	case 3:
+		return parts[1], parts[2], parts[1] != "" && parts[2] != ""
+	default:
+		return "", "", false
+	}
 }

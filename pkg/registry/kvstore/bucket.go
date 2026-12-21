@@ -53,6 +53,10 @@ func NewJetStreamBucket(js jetstream.JetStream, kv jetstream.KeyValue) Bucket {
 	return &jsBucket{js: js, kv: kv}
 }
 
+// IsNotFound reports whether err from a Bucket means that the key has no
+// live value.
+func IsNotFound(err error) bool { return errors.Is(err, errKeyNotFound) }
+
 func mapJSError(err error) error {
 	if err == nil {
 		return nil

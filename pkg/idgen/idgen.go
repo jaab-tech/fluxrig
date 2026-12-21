@@ -120,3 +120,39 @@ func RandomSuffix(n int) (string, error) {
 	}
 	return fmt.Sprintf("%x", b)[:n], nil
 }
+
+// entityTypeNames are the names of the entity types, as the logs carry them
+// in entity_type.
+var entityTypeNames = map[EntityType]string{
+	EntityCluster:     "CLUSTER",
+	EntityMixer:       "MIXER",
+	EntityFluxMsg:     "FLUXMSG",
+	EntityRack:        "RACK",
+	EntityGear:        "GEAR",
+	EntityPortInput:   "PORT_INPUT",
+	EntityPortOutput:  "PORT_OUTPUT",
+	EntityWire:        "WIRE",
+	EntitySnake:       "SNAKE",
+	EntityScenario:    "SCENARIO",
+	EntitySession:     "SESSION",
+	EntitySpecVersion: "SPEC_VERSION",
+}
+
+// String names the type, or returns "" for a type with no name.
+func (t EntityType) String() string {
+	return entityTypeNames[t]
+}
+
+// TypeOf reads the entity type that NewEntityID put in an entity ID. It
+// returns false for an ID that NewEntityID did not make: not a version 7
+// UUID, or a type byte with no name.
+func TypeOf(id uuid.UUID) (EntityType, bool) {
+	if id.Version() != 7 || id.Variant() != uuid.RFC4122 {
+		return EntityReserved, false
+	}
+	t := EntityType(id[13])
+	if _, ok := entityTypeNames[t]; !ok {
+		return EntityReserved, false
+	}
+	return t, true
+}

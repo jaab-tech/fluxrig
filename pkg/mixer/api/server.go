@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -67,6 +68,7 @@ type Server struct {
 	wasmCatalog   WasmCatalog
 	gearFactory   *gears.Factory
 	specs         manager.Manager
+	kinds         sync.Map // spec hash -> artefact kind, see specKind
 	// ctrlNC is a persistent NATS connection used to confirm a control-plane
 	// command reached a listening gear (see handleSimControl). Nil in tests
 	// that do not exercise that endpoint; handleSimControl reports 503 rather
@@ -89,9 +91,22 @@ type Server struct {
 	sink *record.SinkReader
 	// recordMetrics counts writes, queries, and verification failures.
 	recordMetrics *record.Metrics
+	// inflight counts the open requests of each read session.
+	inflight inflight
+	// signin limits the sign-in attempts of POST /api/v1/session.
+	signin *signinLimit
 
 	// sessions are the browser sessions that POST /api/v1/session made.
-	sessions sessions
+	sessions *sessionStore
+
+	// tapStore reads and purges the kept tap records. Nil with
+	// tap.store.enabled off; those routes then answer 501.
+	tapStore TapStore
+
+	// The listing of GET /api/v1/registry (SetRegistryListing).
+	registryNodes    EntityLister
+	registryActive   ActiveReader
+	registryScenario EntityLister
 }
 
 // SetRecordSink gives verification the reader of the object sink. Called once
@@ -119,14 +134,16 @@ func (s *Server) emit(ctx context.Context, ev record.Event) {
 	if ev.Actor == "" {
 		ev.Actor = actorOf(ctx)
 	}
+	ev.Attrs = withSessionAttrs(ctx, ev.Attrs)
 	if err := s.records.Emit(ctx, ev); err != nil {
 		slog.Warn("record: the audit event was not written", "action", ev.Action, "error", err)
 	}
 }
 
-// actorOf names who asked. The API authenticates with one token, so the
-// caller can say who it is on behalf of with a header; without it the trail
-// records that the request came through the API.
+// actorOf names who asked: the subject of a session that an extension
+// started, or "api" for the API token, by bearer header or by a session made
+// from it. Two people who sign in with the token are both "api"; the session
+// attribute that emit adds tells their sessions apart.
 func actorOf(ctx context.Context) string {
 	if v, ok := ctx.Value(actorKey{}).(string); ok && v != "" {
 		return v
@@ -180,6 +197,10 @@ func NewServer(reg registry.Registry, pub message.Publisher, signer *pki.Cluster
 		// the same build does.
 		gearFactory: gears.NewFactory(),
 		ctrlNC:      ctrlNC,
+		// Until WithSessionBucket, the sessions live in this Mixer's memory,
+		// for as long as a session lasts.
+		sessions: newSessionStore(kvstore.NewMemoryBucket(SessionTTL(cfg)), defaultSessionTimeout),
+		signin:   newSigninLimitFor(cfg, time.Now),
 	}
 }
 
@@ -187,6 +208,25 @@ func NewServer(reg registry.Registry, pub message.Publisher, signer *pki.Cluster
 // can exercise the real request path (including auth) without binding a
 // socket. Start serves exactly this handler.
 func (s *Server) Handler() http.Handler {
+	mux := s.apiMux()
+
+	// The routes of registered extensions sit beside the API, each behind
+	// its own authentication, and get the API past authentication to call it
+	// in process. POST /api/v1/session takes the token in its body.
+	outer := http.NewServeMux()
+	outer.HandleFunc("POST /api/v1/session", s.handleSessionCreate)
+	outer.HandleFunc("GET /api/v1/session", s.handleSessionCheck)
+	outer.HandleFunc("DELETE /api/v1/session", s.handleSessionEnd)
+	s.mountExtensions(outer, mux)
+	// The whole API takes the bearer token or a browser session. A write made
+	// with a session must also send the console header, and a read session
+	// reaches only readRoutes.
+	outer.Handle("/", s.sessionAuth(mux, readableBy(readRoutes)))
+	return outer
+}
+
+// apiMux holds the routes of the API, before authentication.
+func (s *Server) apiMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
@@ -194,7 +234,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/racks", s.handleRacks)
 	mux.HandleFunc("DELETE /api/v1/racks/{id}", s.handleRackRemove)
 	mux.HandleFunc("POST /api/v1/racks/{id}/{action}", s.handleRackAction)
+	mux.HandleFunc("POST /api/v1/racks/{rack}/gears/{gear}/ports/{port}/tap", s.handleTapOpen)
+	mux.HandleFunc("DELETE /api/v1/racks/{rack}/gears/{gear}/ports/{port}/tap", s.handleTapClose)
+	mux.HandleFunc("GET /api/v1/racks/{rack}/taps", s.handleTapList)
+	mux.HandleFunc("GET /api/v1/racks/{rack}/gears", s.handleGearList)
+	mux.HandleFunc("POST /api/v1/racks/{rack}/gears/{gear}/{action}", s.handleGearAction)
+	mux.HandleFunc("POST /api/v1/racks/{rack}/gears/{gear}/ports/{port}/inject", s.handleGearInject)
+	mux.HandleFunc("GET /api/v1/taps/records", s.handleTapRecords)
+	mux.HandleFunc("GET /api/v1/taps/records/histogram", s.handleTapHistogram)
+	mux.HandleFunc("DELETE /api/v1/taps/records", s.handleTapPurge)
+	mux.HandleFunc("GET /api/v1/taps/storage", s.handleTapStorage)
 	mux.HandleFunc("GET /api/v1/telemetry/{type}", s.handleTelemetry)
+	mux.HandleFunc("GET /api/v1/telemetry/logs/stats", s.handleLogStats)
+	mux.HandleFunc("GET /api/v1/store/stats", s.handleStoreStats)
+	mux.HandleFunc("GET /api/v1/registry", s.handleRegistry)
 	mux.HandleFunc("GET /api/v1/records", s.handleRecords)
 	mux.HandleFunc("POST /api/v1/records", s.handleRecordsWrite)
 	mux.HandleFunc("GET /api/v1/records/export", s.handleRecordsExport)
@@ -217,32 +270,82 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/specs", s.handleSpecUpload)
 	mux.HandleFunc("POST /api/v1/scenarios", s.handleScenarioUpload)
 	mux.HandleFunc("POST /api/v1/scenarios/validate", s.handleScenarioValidate)
+	mux.HandleFunc("POST /api/v1/specs/validate", s.handleSpecValidate)
 	mux.HandleFunc("GET /api/v1/scenarios", s.handleScenarioList)
 	mux.HandleFunc("GET /api/v1/scenarios/{name}", s.handleScenarioHistory)
 	mux.HandleFunc("GET /api/v1/scenarios/{name}/{tag}", s.handleScenarioSource)
+	mux.HandleFunc("GET /api/v1/scenarios/{name}/{tag}/calm", s.handleScenarioCalm)
 	mux.HandleFunc("POST /api/v1/scenarios/{name}/{tag}/activate", s.handleScenarioActivate)
+	mux.HandleFunc("POST /api/v1/scenarios/{name}/{tag}/retire", s.handleScenarioRetire)
+	mux.HandleFunc("DELETE /api/v1/scenarios/{name}/{tag}/retire", s.handleScenarioRestore)
 	mux.HandleFunc("GET /api/v1/specs/{name}", s.handleSpecHistory)
 	mux.HandleFunc("GET /api/v1/specs/{name}/{tag}", s.handleSpecSource)
 	mux.HandleFunc("GET /api/v1/specs/{name}/{tag}/doc", s.handleSpecDoc)
+	mux.HandleFunc("POST /api/v1/specs/{name}/{tag}/retire", s.handleSpecRetire)
+	mux.HandleFunc("DELETE /api/v1/specs/{name}/{tag}/retire", s.handleSpecRestore)
 
 	// Simulator control plane endpoints
 	mux.HandleFunc("POST /api/v1/control/sim/{action}", s.handleSimControl)
 
 	// Swagger UI
 	mux.Handle("/swagger/", httpSwagger.WrapHandler)
+	return mux
+}
 
-	// The routes of registered extensions sit beside the API, each behind
-	// its own authentication, and get the API past authentication to call it
-	// in process. POST /api/v1/session takes the token in its body.
-	outer := http.NewServeMux()
-	outer.HandleFunc("POST /api/v1/session", s.handleSessionCreate)
-	outer.HandleFunc("GET /api/v1/session", s.handleSessionCheck)
-	outer.HandleFunc("DELETE /api/v1/session", s.handleSessionEnd)
-	s.mountExtensions(outer, mux)
-	// The whole API takes the bearer token or a browser session. A write made
-	// with a session must also send the console header.
-	outer.Handle("/", s.sessionAuth(mux))
-	return outer
+// readRoutes are the routes of the API that a read session may call: the
+// topology, the scenarios and the specs, the Racks, their open taps and the
+// state of their gears, the gear catalog, the logs and the metrics, and the
+// counts. The list of open taps names gears and expiries only, and a reader
+// needs it to know which gears it can watch. Every other route answers 403 to
+// a read session, so a route added to the API is closed to a reader until it
+// is added here.
+//
+// Left out on purpose: the audit trail (it names every session's subject, and
+// each read of it is itself recorded), the configuration of the Mixer (file
+// paths and addresses a reader has no use for), the Wasm catalog and keys,
+// the Swagger UI, and every write.
+var readRoutes = []string{
+	"GET /api/v1/health",
+	"GET /api/v1/racks",
+	"GET /api/v1/racks/{rack}/taps",
+	"GET /api/v1/racks/{rack}/gears",
+	"GET /api/v1/taps/records",
+	"GET /api/v1/taps/records/histogram",
+	"GET /api/v1/taps/storage",
+	"GET /api/v1/telemetry/{type}",
+	"GET /api/v1/telemetry/logs/stats",
+	"GET /api/v1/store/stats",
+	"GET /api/v1/registry",
+	"GET /api/v1/entities/stats",
+	"GET /api/v1/scenario/active",
+	"GET /api/v1/topology/status",
+	"GET /api/v1/topology/list",
+	"GET /api/v1/topology/calm",
+	"GET /api/v1/scenario/active/gears/{gear}/spec/doc",
+	"GET /api/v1/gears",
+	"GET /api/v1/gears/{type}",
+	"GET /api/v1/specs",
+	"GET /api/v1/scenarios",
+	"GET /api/v1/scenarios/{name}",
+	"GET /api/v1/scenarios/{name}/{tag}",
+	"GET /api/v1/scenarios/{name}/{tag}/calm",
+	"GET /api/v1/specs/{name}",
+	"GET /api/v1/specs/{name}/{tag}",
+	"GET /api/v1/specs/{name}/{tag}/doc",
+}
+
+// readableBy reports whether a request matches one of patterns, by the rules
+// of the ServeMux that serves the API, so the list and the routes cannot
+// disagree on what a pattern matches.
+func readableBy(patterns []string) func(*http.Request) bool {
+	allow := http.NewServeMux()
+	for _, p := range patterns {
+		allow.Handle(p, http.NotFoundHandler())
+	}
+	return func(r *http.Request) bool {
+		_, pattern := allow.Handler(r)
+		return pattern != ""
+	}
 }
 
 // authMiddleware requires "Authorization: Bearer <api.auth_token>" on every
@@ -439,10 +542,11 @@ func redactNATSURLUserInfo(raw string) string {
 
 // handleRacks godoc
 // @Summary List Racks
-// @Description Returns a list of all known Racks
+// @Description Returns a list of all known Racks, and the nodes of another kind that enrolled like one. kind filters by kind: kind=robot-runner lists the runners of the Robot suites, and kind= with no value lists the Racks only.
 // @Tags registry
 // @Produce json
 // @Param status query string false "Filter by status (active, pending, offline)"
+// @Param kind query string false "Filter by kind; empty for the Racks only"
 // @Success 200 {array} api.RackResponse
 // @Router /racks [get]
 // @externalDocs.description Node Architecture
@@ -452,8 +556,18 @@ func (s *Server) handleRacks(w http.ResponseWriter, r *http.Request) {
 		status := r.URL.Query().Get("status")
 		list, err := s.reg.List(r.Context(), status)
 		if err != nil {
-			http.Error(w, err.Error(), errorStatus(err, http.StatusInternalServerError))
+			s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 			return
+		}
+		if q := r.URL.Query(); q.Has("kind") {
+			kind := q.Get("kind")
+			kept := make([]*registry.Rack, 0, len(list))
+			for _, rack := range list {
+				if rack.Kind == kind {
+					kept = append(kept, rack)
+				}
+			}
+			list = kept
 		}
 		// Marshal before writing: an encode failure after the header is sent
 		// answers 200 with an empty body, which reads as "no Racks".
@@ -531,7 +645,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "Rack not found", http.StatusNotFound)
 				return
 			}
-			http.Error(w, err.Error(), errorStatus(err, http.StatusInternalServerError))
+			s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -575,7 +689,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				slog.Error("Approve failed", "error", err)
-				http.Error(w, err.Error(), errorStatus(err, http.StatusInternalServerError))
+				s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 				return
 			}
 			var passportBytes []byte
@@ -612,7 +726,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "Rack not found", http.StatusNotFound)
 					return
 				}
-				http.Error(w, err.Error(), errorStatus(err, http.StatusInternalServerError))
+				s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 				return
 			}
 			var passportBytes []byte
@@ -644,7 +758,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "Rack not found", http.StatusNotFound)
 					return
 				}
-				http.Error(w, err.Error(), errorStatus(err, http.StatusInternalServerError))
+				s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 				return
 			}
 			var passportBytes []byte
@@ -691,7 +805,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "Rack not found", http.StatusNotFound)
 					return
 				}
-				http.Error(w, err.Error(), errorStatus(err, http.StatusInternalServerError))
+				s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 				return
 			}
 
@@ -710,7 +824,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "Rack not found", http.StatusNotFound)
 					return
 				}
-				http.Error(w, err.Error(), errorStatus(err, http.StatusInternalServerError))
+				s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 				return
 			}
 
@@ -719,6 +833,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "shutdown_command_sent"})
+			return
 		}
 	}
 
@@ -731,9 +846,18 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 // @Tags telemetry
 // @Produce json
 // @Param type path string true "Type of telemetry (logs, metrics)"
-// @Param entity query string false "Filter by Entity Name"
-// @Param min_level query string false "Filter by Level (logs only)"
+// @Param name query []string false "Metric name (metrics only). Repeat it for several: the limit then applies to each name" collectionFormat(multi)
+// @Param entity query []string false "Filter by entity name. Repeat it for several (logs only)" collectionFormat(multi)
+// @Param min_level query string false "Minimum level (logs only): TRACE, DEBUG, INFO, WARN or ERROR. Keeps that level and every level above it"
+// @Param level query []string false "These levels only (logs only). Repeat it for several" collectionFormat(multi)
+// @Param q query string false "Text in the body or the attributes, ignoring case (logs only)"
+// @Param attr query []string false "key=value: the attribute key contains value, ignoring case (logs only). Repeat it for several" collectionFormat(multi)
+// @Param message_id query string false "The lines of this message: the flux_id attribute (logs only)"
+// @Param trace_id query string false "The lines of this trace (logs only)"
+// @Param order query string false "newest (default), oldest, source or level (logs only)"
+// @Param offset query int false "Skip this many lines of the order: the page (logs only)"
 // @Param since query string false "Start time (e.g. 1h, 2023-01-01T00:00:00Z)"
+// @Param until query string false "End time, as since"
 // @Param limit query int false "Max records (default 100)"
 // @Success 200 {array} map[string]interface{}
 // @Router /telemetry/{type} [get]
@@ -767,12 +891,22 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if path == "logs" {
-		query := registry.LogQuery{
-			Limit:      limit,
-			MinLevel:   q.Get("min_level"),
-			EntityName: q.Get("entity"),
-			Since:      parseTime("since"),
-			Until:      parseTime("until"),
+		query, err := logFilterQuery(q)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		query.Limit = limit
+		query.Since = parseTime("since")
+		query.Until = parseTime("until")
+		query.Order = q.Get("order")
+		if v := q.Get("offset"); v != "" {
+			n, errOffset := strconv.Atoi(v)
+			if errOffset != nil || n < 0 {
+				http.Error(w, "offset is a number of lines, 0 or more", http.StatusBadRequest)
+				return
+			}
+			query.Offset = n
 		}
 
 		logs, err := s.reg.QueryLogs(r.Context(), query)
@@ -780,9 +914,13 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusNotImplemented)
 			return
 		}
+		if errors.Is(err, registry.ErrUnknownLevel) || errors.Is(err, registry.ErrBadLogQuery) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		if err != nil {
 			slog.Error("QueryLogs failed", "error", err, "query", query)
-			http.Error(w, err.Error(), errorStatus(err, http.StatusInternalServerError))
+			s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 			return
 		}
 		if err := json.NewEncoder(w).Encode(logs); err != nil {
@@ -794,7 +932,7 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	if path == "metrics" {
 		query := registry.MetricQuery{
 			Limit:      limit,
-			Name:       q.Get("name"),
+			Names:      q["name"],
 			EntityName: q.Get("entity"),
 			Since:      parseTime("since"),
 			Until:      parseTime("until"),
@@ -806,7 +944,7 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			http.Error(w, err.Error(), errorStatus(err, http.StatusInternalServerError))
+			s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 			return
 		}
 		_ = json.NewEncoder(w).Encode(metrics)
@@ -818,11 +956,11 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 
 // handleEntityStats godoc
 // @Summary Get Entity Stats
-// @Description Returns cached metrics for a specific entity or all entities.
+// @Description Returns the cached metrics of every entity, as an array. With id, returns the one entity as an object. entity_type names the kind of each entity, read from its ID.
 // @Tags telemetry
 // @Produce json
 // @Param id query string false "Entity ID"
-// @Success 200 {object} map[string]interface{}
+// @Success 200 {array} telemetry.EntityStats
 // @Router /entities/stats [get]
 func (s *Server) handleEntityStats(w http.ResponseWriter, r *http.Request) {
 	if s.metricsCache == nil {
@@ -922,7 +1060,7 @@ func (s *Server) handleScenarioImport(w http.ResponseWriter, r *http.Request) {
 	name, err := s.scenarioCtrl.Import(r.Context(), data, dryRun)
 	if err != nil {
 		slog.Error("Import failed", "error", err)
-		http.Error(w, fmt.Sprintf("Import failed: %v", err), errorStatus(err, http.StatusBadRequest))
+		s.writeError(w, err, fmt.Sprintf("Import failed: %v", err), errorStatus(err, http.StatusBadRequest))
 		return
 	}
 	if !dryRun {
@@ -976,7 +1114,7 @@ func (s *Server) activateScenario(w http.ResponseWriter, r *http.Request, name, 
 		}
 		status = errorStatus(err, status)
 		slog.Error("Activation failed", "scenario", name, "error", err)
-		http.Error(w, fmt.Sprintf("%s but activation failed: %v", stored, err), status)
+		s.writeError(w, err, fmt.Sprintf("%s but activation failed: %v", stored, err), status)
 		return true
 	}
 	s.emit(r.Context(), record.Event{Action: "scenario.activate", Object: object, Attrs: attrs})
@@ -1510,6 +1648,16 @@ func (s *Server) handleSimControl(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to publish command", http.StatusInternalServerError)
 		return
 	}
+
+	// One audit record per command a gear acknowledged, as for a Rack action:
+	// a load run started, stopped, re-rated or reset is a change made through
+	// the control plane. The arguments of the command name the run, the test
+	// case, the scenario and the rate.
+	attrs := make(map[string]string, len(cmd.Args))
+	for k, v := range cmd.Args {
+		attrs[k] = v
+	}
+	s.emit(r.Context(), record.Event{Action: "sim." + action, Object: args.Gear, Attrs: attrs})
 
 	w.WriteHeader(http.StatusOK)
 	status := "ok"

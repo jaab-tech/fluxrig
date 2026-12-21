@@ -30,6 +30,9 @@ var (
 	// store, so the forwarder can recognise it without importing the store.
 	ErrNotLeaseHolder = errors.New("registry: this Mixer does not hold the write lease")
 
+	// ErrUnknownLevel reports a minimum log level that is not a level.
+	ErrUnknownLevel = errors.New("unknown log level: use TRACE, DEBUG, INFO, WARN or ERROR")
+
 	// ErrTelemetryElsewhere is returned for a telemetry query when the Mixers
 	// send the telemetry to the operator's collector and keep none.
 	ErrTelemetryElsewhere = errors.New("telemetry is sent to the OpenTelemetry collector (observability.storage.type otlp): query it there")
@@ -67,6 +70,47 @@ type Rack struct {
 	UpdateCount int            `json:"update_count"`
 	Stats       map[string]any `json:"stats"`
 	Config      map[string]any `json:"config"`
+	// Kind is empty for a Rack. A node of another kind enrolls, is approved,
+	// suspended and removed like a Rack, and is never sent a scenario.
+	Kind string `json:"kind,omitempty"`
+}
+
+// KindRobotRunner is the kind of a node that runs the Robot suites.
+const KindRobotRunner = "robot-runner"
+
+// AttrKind is the registry attribute that keeps the kind of a node.
+const AttrKind = "kind"
+
+// ValidKind reports whether a node may enroll with kind: a Rack (empty) or a
+// kind the Mixer knows.
+func ValidKind(kind string) bool {
+	return kind == "" || kind == KindRobotRunner
+}
+
+// KindOf reads the kind from the attributes of a registry entry.
+func KindOf(attrs map[string]any) string {
+	k, _ := attrs[AttrKind].(string)
+	return k
+}
+
+// KeepKind returns incoming with the kind of stored: a node keeps the kind of
+// its first registration, so a Rack cannot enroll again as another kind, nor
+// a node of another kind as a Rack.
+func KeepKind(stored, incoming map[string]any) map[string]any {
+	kind := KindOf(stored)
+	if KindOf(incoming) == kind {
+		return incoming
+	}
+	out := make(map[string]any, len(incoming)+1)
+	for k, v := range incoming {
+		out[k] = v
+	}
+	if kind == "" {
+		delete(out, AttrKind)
+	} else {
+		out[AttrKind] = kind
+	}
+	return out
 }
 
 // ActiveScenario is the active-scenario pointer: which scenario is active,
@@ -120,13 +164,64 @@ type MetricEntry struct {
 	Attributes map[string]any `json:"attributes"`
 }
 
-// LogQuery defines filters for retrieving logs.
+// LogQuery defines filters for retrieving logs. Every filter that is set
+// must match; the values inside one list are alternatives.
 type LogQuery struct {
 	Limit      int
 	EntityName string
 	MinLevel   string
 	Since      time.Time
 	Until      time.Time
+
+	// Entities adds sources: a line of any of them matches. EntityName is
+	// one more.
+	Entities []string
+	// Levels keeps these levels only (WARN also matches WARNING). It
+	// combines with MinLevel.
+	Levels []string
+	// Text is found in the body or in the attributes, ignoring case.
+	Text string
+	// Attrs are attributes whose value as text contains Value, ignoring
+	// case.
+	Attrs []AttrMatch
+	// MessageID matches the flux_id attribute, as a UUID or in the hex
+	// form that older lines carry.
+	MessageID string
+	// TraceID matches the trace of the line.
+	TraceID string
+	// Order is one of LogOrders. Empty is the newest first.
+	Order string
+	// Offset skips that many lines of the order: the page.
+	Offset int
+}
+
+// AttrMatch is one attribute filter of a LogQuery.
+type AttrMatch struct {
+	Key   string
+	Value string
+}
+
+// The orders of a LogQuery. Lines of the same source or level keep the
+// newest first.
+const (
+	LogOrderNewest = "newest"
+	LogOrderOldest = "oldest"
+	LogOrderSource = "source"
+	LogOrderLevel  = "level"
+)
+
+// ErrBadLogQuery is a LogQuery filter that cannot be read.
+var ErrBadLogQuery = errors.New("bad log query")
+
+// DefaultLogWindow is how far back a log query reaches when it names no
+// start.
+const DefaultLogWindow = 24 * time.Hour
+
+// LogCount is the number of logs of one entity at one severity.
+type LogCount struct {
+	EntityName string
+	Severity   string
+	Count      int64
 }
 
 // MetricQuery defines filters for retrieving metrics.
@@ -134,8 +229,12 @@ type MetricQuery struct {
 	Limit      int
 	EntityName string
 	Name       string
-	Since      time.Time
-	Until      time.Time
+	// Names adds metric names: a point of any of them matches. Name is one
+	// more. With more than one name, Limit applies to each name, so a busy
+	// metric does not crowd the others out of the answer.
+	Names []string
+	Since time.Time
+	Until time.Time
 }
 
 // RegistryScenario represents an orchestrated workflow in the registry.
@@ -168,6 +267,9 @@ type Registry interface {
 
 	// Telemetry Queries
 	QueryLogs(ctx context.Context, q LogQuery) ([]LogEntry, error)
+	// LogStats counts the logs of q's window by entity and severity. It
+	// ignores q.Limit.
+	LogStats(ctx context.Context, q LogQuery) ([]LogCount, error)
 	QueryMetrics(ctx context.Context, q MetricQuery) ([]MetricEntry, error)
 
 	// Maintenance

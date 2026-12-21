@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Version | Date | Status | Summary |
 | :--- | :--- | :--- | :--- |
+| [v0.19.0](#v0190) | 2026-12-21 | Delivered |  |
 | [v0.18.0](#v0180) | 2026-12-14 | Delivered |  |
 | [v0.17.1](#v0171) | 2026-12-08 | Delivered | A Mixer that lost its trail no longer writes over the copy in its sink, and nats-server 2.15.3 fixes a queue subscription weight amplification and two races |
 | [v0.17.0](#v0170) | 2026-12-07 | Delivered |  |
@@ -35,6 +36,565 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | [v0.7.1](#v071) | 2026-08-10 | Delivered | ISO 8583 TLV length hardening |
 | [v0.7.0](#v070) | 2026-08-01 | Delivered | Payment switch: Conductor gear, gear manifests, ISO 8583 TLS |
 
+
+## [v0.19.0] - 2026-12-21 {#v0190}
+
+### Upgrading
+
+- **The far side of a socket is named by the gear labels `name` and
+  `played_by`.** `peer` and `peer_played_by` still work in this release. The
+  topology views report a problem for each, and a later release removes them.
+- **An external box is no longer drawn in the zone of its gear's Rack.** The
+  LikeC4 view placed it there. Now the labels of the gear place it, in every
+  view. To keep a box in its region, add that region to the labels of the
+  gear.
+- **A shared telemetry store can merge its hours, behind a setting.** With
+  `observability.storage.compact`, the lease holder merges the files of each
+  hour of `s3` or `nats` into one file per kind. Every Mixer of this release
+  reads a merged hour correctly, with the setting on or off. A Mixer of an
+  earlier release reads the records of a merged hour twice. Turn the setting
+  on only after every Mixer runs this release.
+
+### Added
+
+- **`GET /api/v1/registry` lists the registry.** It gives the node records
+  (Mixers, Racks, Snakes and the nodes of other kinds, such as the Robot
+  runners) with their presence, the active-scenario pointer, and the
+  entities of the scenarios this Mixer registered: the scenario, its gears,
+  their ports and the wires, each with its entity ID. It carries no secret
+  and no configuration. A part that cannot be read is named in `problems`,
+  and the other parts are still listed. A read session can call it.
+- **`io_iso8583` gives the header it removes in the metadata.** With
+  `tpdu_enabled`, `iso8583.tpdu` holds the TPDU in hex, and a 5 byte TPDU
+  also gives `iso8583.tpdu.id`, `iso8583.tpdu.destination` and
+  `iso8583.tpdu.source`. With `protocol_header_size` and no TPDU,
+  `iso8583.protocol_header` holds the protocol header in hex. Neither needs
+  `preserve_headers`, which still keeps `iso8583.raw_header` for the reply.
+
+- **A tap counts its viewers.** An open can name its `viewer`, and the
+  Rack keeps the part of each viewer with its own expiry. The tap lives as
+  long as its longest part, and `viewers` in each tap of an answer counts
+  them. `DELETE .../tap?viewer=<name>` ends only that viewer's part, and the
+  tap stays open while another viewer holds it. A close without a viewer
+  ends every part, as before. The audit trail records a close that ended
+  the tap, not one viewer leaving.
+- **The stored tap records can be counted by interval.** `GET
+  /api/v1/taps/records/histogram` takes the filters of the records query and
+  an `interval` (default `1m`), and answers the count of each interval,
+  oldest first. A client can draw what is stored before it reads it.
+- **An operator can pause, resume and restart a gear.** `POST
+  /api/v1/racks/{rack}/gears/{gear}/pause`, `/resume` and `/restart` ask
+  the Rack that runs the gear. A paused gear is stopped: the bus wires into
+  it stop taking messages, which wait in the stream, and what the wires
+  inside the Rack bring waits in the lane. A resume starts a new instance
+  with the configuration of the scenario, and what waited reaches it. What a
+  gear keeps only in memory does not survive. `GET
+  /api/v1/racks/{rack}/gears` lists the gears of a Rack, which are paused,
+  by whom, when and why. A Rack answers on `flux.gearctl.<rack>`, which its
+  permissions now allow.
+- **An operator can inject a message into a gear.** `POST
+  /api/v1/racks/{rack}/gears/{gear}/ports/{port}/inject` hands one message,
+  with a payload in base64, hex or text, fields and metadata, to an input
+  port. It takes the path a wire delivers on, so it crosses the tap and the
+  metrics of the port, and it carries `flux.injected` and
+  `flux.injected_by`. The answer comes once the gear has processed it, with
+  the gear's error when it refuses the message.
+- Each gear action and each injection is recorded in the audit trail before
+  it is sent, as `rack.gear.pause`, `rack.gear.resume`, `rack.gear.restart`
+  and `rack.gear.inject`, and its outcome after. An injection records the
+  size and the SHA-256 of the payload, not its bytes.
+- **A version of a scenario or a spec can be retired.** `POST
+  /api/v1/scenarios/{name}/{tag}/retire` and `POST
+  /api/v1/specs/{name}/{tag}/retire` mark one version retired, with an
+  optional reason. `DELETE` on the same path restores it. The bytes stay in
+  the store, and the listings show the version with a `retired` object that
+  says when, by whom and why. A retired scenario cannot be activated, and the
+  active one cannot be retired. `latest` still resolves to the highest
+  version. Both changes go to the audit trail as `scenario.retire`,
+  `scenario.restore`, `spec.retire` and `spec.restore`.
+- **The lease holder merges the hours of a shared telemetry store.** With
+  `observability.storage.compact` on, the holder merges the batch files of
+  each settled hour of `s3` or `nats` into one file of each kind. An hour
+  settles when it ended more than two hours ago and the telemetry stream
+  confirmed all of its batches. The name of a merged file gives the range
+  of batches it holds, and no Mixer reads a batch in that range. A merge
+  that stops halfway does not make a Mixer read a record twice.
+  `observability.storage.compact_interval` (default `10m`) sets how often
+  the holder looks. The setting is off by default.
+- **One metrics query reads several metrics.** `GET /api/v1/telemetry/metrics`
+  takes `name` more than once, and answers the points of each name. With
+  more than one name, `limit` applies to each name, so a metric with many
+  points does not crowd out one with few. A client that showed several
+  metrics sent one request for each.
+- **`GET /api/v1/scenarios/{name}/{tag}/calm` draws any stored version.** It
+  describes one version of a scenario in the content store as a CALM
+  architecture, the same document that `GET /api/v1/topology/calm` gives for
+  the active scenario. The version does not need to be active, so a client
+  can show the topology of a scenario that nothing runs. A read session can
+  call it.
+
+- **An extension counts the live read sessions.** `ExtensionDeps.ReadSessions`
+  gives the number of read sessions that are live now, the number that
+  `api.max_read_sessions` caps. An extension can report it in its own
+  statistics. It carries no subject.
+- **`POST /api/v1/specs/validate` checks a spec and stores nothing.** It
+  runs the checks of the upload: the YAML, the loader of the kind, the store
+  references of a translation, the name and the version, and a version that
+  already names other content. It answers `200` with `valid`, the `kind`, the
+  `name` and `tag` an upload would file it under, and each finding with the
+  line it is about when the finding names one. It takes the `name` and `tag`
+  parameters of the upload. As every write, it is closed to a read session.
+- **A translation spec has a reference.** `GET /api/v1/specs/{name}/{tag}/doc`
+  of a translation spec in the store renders the translation reference, in
+  HTML or Markdown. It names the protocol specs the translation connects,
+  with a link to the reference of each. For each translation, it gives the
+  source and target messages and, for every field written, where its value
+  comes from: a field of the source, a constant, a lookup or a generated
+  value, with the table or the amount format that transforms it. Every
+  field shows where it is on the wire, as a data element in ISO 8583 or an
+  element path in ISO 20022. The reference also lists the tables and the
+  lookups, with the record count of each lookup.
+- **The complete reference marks each private element.** With
+  `?scope=complete`, the reference of an ISO 8583 or ISO 20022 spec shows
+  the elements that the spec marks `scope: private`, with a `private` mark
+  beside the name in each message and in the element's own heading or row.
+  The header counts them. The public variant still leaves them out.
+- **Every stored spec has a reference.** `GET /api/v1/specs/{name}/{tag}/doc`
+  of an ISO 20022 spec renders its protocol reference: each message of the
+  catalog with the elements it carries, their aliases, usage and meaning;
+  each element with its format, value set, sensitivity and usage by message;
+  the value sets; and the checks. The public variant leaves out the elements
+  marked `scope: private`. Lookup data renders as a table of its records, by
+  key, with a column for each field. HTML or Markdown, like the other
+  references.
+- **The spec listing names the kind of each version.** `GET /api/v1/specs`
+  and `GET /api/v1/specs/{name}` give each version a `kind`: `iso8583`,
+  `iso20022`, `translation` or `data` (lookup records), read from the stored
+  document as the upload reads it. A spec that declares no `protocol` gets
+  the one its kind names, so `iso8583-v87-ascii` lists as `iso8583`.
+- **A tap record names the scenario that ran.** The field `scenario_urn`
+  names the scenario the Rack ran when it saw the message, as the content
+  store names it: `name:version`, such as `showcase:v2.3.1`. The Rack sets
+  it before the first gear of a scenario starts, so no message of a new
+  scenario carries the name of the earlier one. The kept copy carries it
+  too, so a stored record leads to the scenario and, with `spec_id`,
+  `spec_version` and `spec_hash`, to the spec that decoded it.
+- **The diagram joins a socket that crosses Racks.** A client whose
+  `connect` names the Rack of a server gear, such as `rack-issuer:18583`, is
+  drawn as one socket to the server that binds every interface on that port
+  on that Rack. Before, each end got its own external box.
+- **A source or a sink can name its far side.** The labels `name` and
+  `played_by` on a gear that is not an I/O gear draw a box for what it reads
+  or writes, such as a public API. The line runs from the gear to the box, as
+  a socket runs from its client to its server: the gear opens the
+  connection, whether it reads or writes. Its label says which: `read by` for
+  a source, `written by` for a sink. In CALM, the relationship has the kind
+  `far_side` and no protocol. A gear with wires both in and out gets no box, and the diagram
+  reports a problem.
+- **A Rack can copy the messages that cross one port while somebody looks.**
+  A tap is opened on `flux.tapctl.<rack>` for one port of one gear, with a
+  time to live that the Rack caps at `rack.tap.max_ttl`. Any port of the
+  running scenario can be tapped. While the tap lives, the Rack publishes a
+  record for each message that crosses the port on
+  `flux.tap.<rack>.<gear>.<port>`, on core NATS, with no stream. Every
+  record carries the identity of the message: its ID, the message it refers
+  to, the trace, the source gear, the flags, the time it was made and its
+  path. A gear that knows the spec of its messages, in this release
+  `codec_iso8583`, adds the fields. It masks every value its spec marks
+  sensitive, and leaves out the raw frame of a message that carries one. Any
+  other gear gives the metadata of the message, and its payload and raw frame
+  only when the tap is clear: a masked record says `payload_withheld`. Every
+  record also carries the whole fluxMSG as the bus encodes it, in CBOR
+  diagnostic notation (`envelope`), and a clear record its CBOR bytes in hex
+  (`envelope_hex`). A masked envelope leaves out the data and the raw payload,
+  and says `envelope_masked`. The hops of the path on the tapping Rack name
+  their gear and port. A tap
+  can ask for clear values, and the Rack sends them only when
+  `rack.tap.allow_clear` is on. A reply carries the
+  request it pairs with and the round trip, by the spec's `correlate_on`
+  and `pairs_with`, when both sides are tapped on the same Rack. Each
+  request waits on its own, so requests that share a key pair with their
+  replies one for one, oldest first. A reply whose `RefFluxID` names a
+  request that is waiting pairs with that request.
+  `rack.tap.max_rate`, `rack.tap.max_record_bytes`, `rack.tap.pair_ttl` and
+  `rack.tap.max_pending` bound the cost. `fluxrig scenario permissions`
+  gives each Rack its own tap subjects only.
+- **A tap can ask for its records to be kept.** A tap request with `keep_ms`
+  makes the Rack publish a second copy of each record on
+  `flux.tapkeep.<rack>.<gear>.<port>`, with the keep in the record. The copy is
+  masked unless the request says the Mixer stores clear values
+  (`keep_clear`). For a clear tap, the gear builds a masked copy, and both
+  copies carry the same pair and round trip. A change of keep on renewal
+  counts as an opening. A request without `keep_set` leaves the keep of a
+  live tap as it is, so a viewer that renews a tap does not stop the keep
+  that another one asked for. In the same way, a request without
+  `clear_set` leaves a live tap clear or masked, and a new tap is masked.
+  The open and the list of taps report the keep.
+- **The Mixer API opens, renews, lists and closes taps.**
+  `POST /api/v1/racks/{rack}/gears/{gear}/ports/{port}/tap` opens a tap, or renews one
+  that is open, with an optional `ttl` (default `api.tap_ttl`, `2m`) and
+  `clear`. `DELETE` on the same path closes it, and
+  `GET /api/v1/racks/{rack}/taps` lists the open taps. The Rack is named by
+  its name or its machine ID. A Rack that does not answer within
+  `api.tap_timeout` (default `2s`) gives `504`. An unknown gear or port
+  gives `404` (`unknown_gear`, `unknown_port`), and a clear tap on a Rack
+  that does not allow it `403`, each with the Rack's code and reason. The
+  audit trail records `rack.tap.open`, with the port and whether the tap is
+  clear, and `rack.tap.close`. A renewal is not recorded.
+- **The Mixer stores the records of a tap that asks for it.** A tap opened
+  through the API with `keep`, a duration such as `2h`, asks the Rack for a
+  kept copy of each record. The Mixer caps the keep at `tap.store.max_keep`
+  (default `24h`). A renewal without `keep` leaves the keep as it is, and
+  `"0s"` stops it. A renewal without `clear` leaves the tap clear or masked. A keep while `tap.store.enabled` is off gives `403` with
+  the code `keep_not_allowed`, and a keep that is not a duration gives `400`.
+  The kept copies are masked unless `tap.store.keep_clear` is on. The audit
+  trail records the keep and whether the kept copies are clear. The Mixer
+  provisions the stream `tap.store.stream` (default `flux-tap-records`) on
+  `flux.tapkeep.>`, with a max age of the max keep and a size of
+  `tap.store.max_bytes` (default 1 GiB). The Mixer that holds the write lease
+  reads the stream and writes the records every `tap.store.batch_interval`
+  (default `5s`) as Parquet files under `<store.dir>/taps`, one directory for
+  each Rack, gear, port and hour. It confirms a batch to the stream only once its
+  files are written, so a Mixer that stops loses no records: the next holder
+  writes the batch again and its files replace the old ones. Every
+  `tap.store.sweep_interval` (default `1m`), it removes the files whose
+  records all expired, then the oldest files of a Rack over
+  `tap.store.max_rows` (default 1000000). The telemetry retention does not
+  touch the stored records.
+- **The API reads, counts and removes the stored tap records.**
+  `GET /api/v1/taps/records` returns the records that have not expired, as
+  the Rack published them, newest first. It filters by `rack`, `gear`,
+  `port`, `from`, `to`, `message_id`, `request_id`, `message` and `direction`, and
+  takes `order`, `limit` (at most `tap.store.max_page`, default 1000) and
+  `offset`. A read session gets the masked records only. A read that returns
+  clear records is recorded in the audit trail as `tap.records.read`.
+  `GET /api/v1/taps/storage` gives, by port, the files, their size, and the
+  records with the oldest and the newest. `DELETE /api/v1/taps/records`
+  removes the records of a Rack, of a gear, of a port, or seen before
+  `before`. A gear needs its Rack, and a port its gear. With none of these it needs `all=true`. A file that holds
+  records on both sides of `before` is written again with the later ones.
+  The Mixer that holds the write lease does the purge: a Mixer without the
+  lease forwards it on `flux.tapstore.purge`, and answers `503` with
+  `Retry-After` when no Mixer takes it. The audit trail records
+  `tap.records.purge` with the filters and the records removed. With
+  `tap.store.enabled` off, the three routes answer `501`. The reads use the
+  files on the disk of the Mixer that answers.
+- **`fluxrig taps storage` and `fluxrig taps purge`** call these routes.
+- **A scenario can tap ports.** A gear with `taps: {out: {keep: 24h}}` has
+  its `out` port tapped by its Rack from the moment the Rack applies the
+  scenario, with no time to live, and the Mixer stores each record for the
+  keep. `keep` is required. A gear that declares its ports in
+  `config.ports` can be tapped on those ports, and on `in` and `out`.
+  `clear: true` stores the records with clear values. It needs
+  `rack.tap.allow_clear` on the Rack: without it, the Rack keeps the records
+  masked and logs a warning. The Mixer refuses, at import and at activation,
+  a scenario with a tap while `tap.store.enabled` is off, a keep longer than
+  `tap.store.max_keep`, or `clear` without `tap.store.keep_clear`. A viewer
+  that taps the same port joins the tap: it gets live records while it
+  watches, the records are kept for the longer of the two keeps, and its
+  close or its expiry ends only its own part. With nobody watching, the Rack
+  publishes the kept copies only. A scenario that no longer declares the tap
+  closes it, unless a viewer has it open. The list of taps reports the
+  scenario's keep and clear as `scenario_keep_ms` and `scenario_clear`, and
+  omits `expires` while no viewer has the tap.
+- **A `503` that a client can retry has `Retry-After`.** When no Mixer holds
+  the write lease, or the NATS cluster cannot apply a write yet, the request
+  was not applied. The answer now has `Retry-After`, set to one
+  `registry.lease_renew` in whole seconds (at least 1). Other `503` answers
+  have no `Retry-After`, so a client can retry only the requests that did
+  not happen.
+- **The Mixers of a bus share the browser sessions.** A session that
+  `POST /api/v1/session` starts is kept in the key-value bucket
+  `registry.session_bucket` (default `fluxrig_sessions`). Every Mixer on the
+  same bus accepts it, a sign-out on one Mixer ends it on all of them, and
+  the session outlives a restart of the Mixer. The bucket holds a hash of
+  the session id, not the id. While the bucket cannot be read, a Mixer
+  accepts the sessions it already checked until they end, and starts no new
+  ones. A Mixer that cannot make the bucket at start keeps its sessions in
+  memory and logs an error. Set `api.session_ttl` to the same value on every
+  Mixer: it is the max age of the bucket.
+- **A scenario declares its placement hierarchy.** `meta.placement` lists the
+  label keys that nest Racks into containers, the outermost first, for
+  example `[region, zone]` or `[site, hall]`. Without it, the one level is
+  `region`. A Rack can give a lower level only: the topology views complete
+  the path when the other Racks put that value in one place, and report a
+  problem when they put it in more than one.
+- **The far side of a socket goes into its container.** On an I/O gear whose
+  socket leads out of the scenario, the placement keys in its labels put the
+  external box into that container. A value that no Rack declares is
+  reported, and the box stays outside.
+- **`meta.mixer.labels` places the Mixer** with the same keys as a Rack.
+  `meta.mixer_region` stays as the short form for the outermost level.
+- **Each port and each wire reports its traffic.** A port counts
+  `flux.port.messages_in` or `flux.port.messages_out`, under the entity
+  `gear.port`. A wire counts `flux.wire.messages_received` and
+  `flux.wire.errors` (messages its target gear did not process), under the
+  entity `from_gear.port->to_gear.port`. A wire is counted on the Rack that
+  delivers its messages, so a wire between two Racks is counted once. The
+  Mixer gives an ID to every port that a wire uses, not only to `in` and
+  `out`, so a port keeps its entity on every Rack and after a restart.
+- **`GET /api/v1/telemetry/logs` filters, orders and pages on the Mixer.**
+  `entity` and `level` can repeat: several sources at once, and exact
+  severities, where `WARN` also finds `WARNING`. `q` searches the body and the
+  attributes, without regard to case. `message_id` finds the lines of one
+  message by its `flux_id`, and `trace_id` the lines of one trace. `attr`
+  takes `key=value` and can repeat. The key names one attribute as written,
+  dots included, and the value matches part of its value, without regard to
+  case. `order` is `newest` (the default), `oldest`, `source` or `level`, and
+  `offset` skips that many lines of the order, for pages of `limit` lines. A
+  filter that cannot be read, such as an `attr` without `=` or a negative
+  `offset`, gives `400`.
+- **`GET /api/v1/telemetry/logs/stats` counts the logs of a window.** It
+  takes the filters of `GET /api/v1/telemetry/logs` and returns the total, the
+  count by severity and the count by entity. It reads the whole window, not
+  the `limit` lines of a query, so its total gives the number of pages.
+- **`GET /api/v1/store/stats` totals the content store.** For specs,
+  scenarios and Wasm modules, it gives the number of names, of stored versions
+  and their size in bytes. A kind that the Mixer cannot read carries an error,
+  and the other kinds are still counted.
+- **A browser session has a scope, `read` or `write`.** A session made from the
+  API token writes, as before. A read session reaches only the routes that a
+  reader may call: the topology, the scenarios and the specs, the Racks, the
+  gear catalog, the logs, the metrics and the counts. Every other route
+  answers 403 to it, the audit trail and the configuration included, and so
+  does a route that the API adds later. `GET /api/v1/session` gives the
+  scope. The engine alone has no route that starts a read session: an
+  extension starts one (see below).
+- **An extension can start a session for a subject it has checked.**
+  `ExtensionDeps.StartSession` starts a session with a subject, such as an
+  email address, and a scope. The audit trail names the subject as the actor
+  of the session. No log line, metric or response carries it. An extension
+  route that a read session may call sets `Route.Read`, and a handler reads
+  the scope of its caller with `api.SessionScope`.
+- **Read sessions can be capped.** `api.max_read_sessions` caps the read
+  sessions that live at once, over every Mixer that shares the session
+  bucket. A sign-in past it gets 503. `api.read_session_max_requests` caps
+  the requests that one read session has open at once, event streams
+  included. A request past it gets 429. Both are 0 by default, which sets no
+  cap. Sessions of the API token are never capped.
+- **The session cookie can be `Secure` behind a proxy.**
+  `api.session_cookie_secure = "always"` sets the `Secure` flag on every
+  session cookie. Use it when a proxy in front of the Mixer ends TLS and
+  reaches the Mixer over plain HTTP: without it the cookie has no `Secure`
+  flag there, and a browser can send it over plain HTTP. The default,
+  `auto`, sets the flag only when the Mixer itself serves TLS. Any other
+  value refuses the start. The cookie that a sign-out clears carries the
+  same flag.
+- **Sign-in attempts are limited.** `POST /api/v1/session` takes at most
+  `api.signin_limit` attempts (60 by default) from all addresses, and
+  `api.signin_limit_per_address` (10 by default) from one address, in each
+  `api.signin_limit_interval` (1 minute). Every attempt counts, with a right
+  token or a wrong one. An attempt past a limit gets 429 with `Retry-After`,
+  and its token is not checked. The audit trail records a wrong token as
+  before, plus one record when the refusals of a window start and one with
+  their count when the window has passed. The counts are in the memory of
+  each Mixer. Behind a proxy, set `api.client_address_header` to the header
+  that carries the client's address, or every attempt counts against the
+  proxy's address. 0 turns a limit off. A tool that signs in often from one
+  address, such as a load test, needs a higher per-address limit or 0.
+- **The audit trail tells browser sessions apart.** A record of a request
+  made in a browser session has the attributes `auth` (`session`) and
+  `session`, a short reference to the session that cannot be turned back
+  into its ID. Two people who sign in with the API token are both the actor
+  `api`, and their records now carry different references. A request with
+  the bearer token has neither attribute.
+- **A node can enroll with a kind.** The Hello carries an optional `kind`.
+  Empty is a Rack, and `robot-runner` is a node that runs test suites. The
+  Mixer refuses a Hello with any other kind and writes nothing. The first
+  enrollment sets the kind, and a later Hello cannot change it. A node of
+  another kind gets no scenario: not on enrollment, and not from a deploy
+  that names it. `GET /api/v1/racks` returns `kind`, and `?kind=` lists one
+  kind only (`?kind=` with no value lists the Racks). The audit trail
+  records the kind with the enrollment.
+- **`rack.kind` sets the kind a node enrolls with.** A node starts only when
+  its binary has code for the kind. That code runs while the enrollment is
+  active, on the node's bus connection, and stops with the session. The
+  open-source Rack has no code for `robot-runner`, so it refuses that kind.
+
+### Changed
+
+- **Built with `nats-server` v2.15.4.** It fixes JetStream recovery of a
+  file store and of consumer state, and checks a subscription against its
+  permission as a filter: a grant that ends in `*` no longer allows a
+  subscription to `>`. The grants fluxrig writes are exact subjects or end in
+  `>`, so none of them changes.
+
+- **The Mixer merges the telemetry files of each closed hour into one.**
+  A flush writes a file of logs, of metrics and of spans every few seconds,
+  so an hour held hundreds of files, and a query opened every file of its
+  window. A few minutes after an hour ends, the Mixer that keeps its
+  telemetry on its own disk merges the files of that hour into one, with
+  every record. A query never sees the files of an hour twice or not at
+  all. The merged file is named by the time of the newest file it replaces,
+  so retention keeps the hour as long as before. With a shared telemetry
+  store the files stay as they are.
+- **A log or metric query reads only the hours of its window.** The Mixer
+  keeps its flushed telemetry in a folder per hour, and a query read every
+  folder, so it took longer as the files grew. It now reads the folders from
+  one hour before its window on, the hour before for a record whose clock
+  runs ahead of the Mixer's. On a store with about 30,000 log files, about 42
+  hours of a running showcase on one workstation, a one-hour log query of one
+  entity went from about 4.8 s to about 0.2 s, and a 24-hour one from about
+  5.0 s to about 2.5 s, with the same results.
+- **An error is logged as a warning while the process settles.** After a
+  start, while the bus is down or a TCP client gear has no connection and for
+  `logging.error_grace` (default `30s`) after it comes back, and while the
+  process stops, an ERROR line is written as a WARN with its cause and
+  `settling=true`. A failure that lasts longer is an ERROR. `"0s"` turns this
+  off.
+- **The reference spec `iso8583-v87-ascii` is now v3.1.1, and DE 14 (the
+  expiry date) is no longer masked.** v3.1.0 classified DE 14 as cardholder
+  data, so logs, the trail and every message view masked it. PCI DSS requires
+  only the PAN to be unreadable where it is stored, and the expiry date alone
+  identifies no card. DE 14 is now classified `none`. The PAN (DE 2) and the
+  track data (DE 35, DE 45) stay masked. The examples and `billpay_rtp` refer
+  to v3.1.1. A scenario that still refers to v3.1.0 keeps the old behaviour.
+
+- **A gear logs a message at debug, not at info.** The ISO 8583 codec
+  ("Codec message processed"), the ISO 8583 server ("Egress Processing"),
+  the Bento output ("Bento Output Emitted") and the coat check daemon ("coat
+  expired") wrote one info line for each message. On the showcase, two
+  messages a second, that was 99% of the logs: about 36,000 lines an hour.
+  At `info` a gear now logs its events, not its messages. To find the lines
+  of one message by its `flux_id`, run the Rack at `debug`, or open the
+  message in Studio from a tapped port.
+
+- **Info carries events, not routine renewals.** A tap that a viewer renews
+  without a change is logged at debug; its opening, a change, its closing
+  and a refusal stay at info. The tap store logs its regular sweep at debug.
+  On the showcase these were about 240 lines an hour.
+
+### Fixed
+
+- **A Mixer whose store recovers from an unclean stop starts again.** After a
+  crash or a forced stop, the embedded NATS rebuilds the index of each stream,
+  which takes longer as the store grows. The Mixer waited 5 seconds and then
+  stopped it, so the next start had the same work to do and failed the same
+  way. It now waits up to `snake.start_timeout` (default `"2m"`). A store that
+  cannot be opened still fails the start at once.
+- **One outage of the bus is a few log lines, not one each second.** While
+  the bus refused its logs, a Rack logged "Failed to process log" at each try,
+  once a second, and every line reached the Mixer once the bus was back. It
+  now logs when shipping stops, once a minute while it stays stopped, and
+  when the logs go out again, with how long it took and how many tries.
+- **The bus logs a transient publish failure once a minute.** While the
+  server was away or too slow, the bus logged each failed publish, from every
+  caller, every time. It now logs one such failure a minute, with
+  `similar_not_logged`, the number it left out. A timeout, a stalled
+  connection, no server and a closed or reconnecting connection count as
+  transient. Any other failure is still logged each time, at error.
+- **A Mixer and its Snake stay online in the registry while they run.** The
+  Mixer recorded their presence once, at start, and the liveness bucket
+  dropped it after `registry.liveness_ttl`, so both were listed offline a
+  few minutes later. The Mixer now renews both every third of the TTL.
+- **A request that ends first no longer reads as a session bucket fault.**
+  When a browser left a page before the Mixer read its session, the Mixer
+  warned that the session bucket could not be read. It now says nothing for
+  a request that ended.
+- **A Rack shutdown is recorded in the audit trail.** `POST
+  /api/v1/racks/{id}/shutdown` answered the command and then wrote "Not
+  found" after it, so the audit trail took the request for a failure and
+  kept no record of it. It answers once now, and records `rack.shutdown`.
+
+- **A metrics query keeps to its `until`.** `GET /api/v1/telemetry/metrics`
+  read `until` and then left it out of the query, so the answer ran to the
+  newest point.
+- **`GET /api/v1/specs/{name}/{tag}/doc` says why a stored spec has no
+  protocol reference.** Only an ISO 8583 spec has one. For lookup data, a
+  translation spec or an ISO 20022 spec, the route answered 422 with the
+  loader's error, as if the spec were broken. For an ISO 20022 spec, the error
+  also asked for a change that is wrong. It still answers 422, and the message
+  now names the kind and tells you to read the document itself.
+
+- **The protocol reference shows where each part of a composite sits when
+  the spec gives the ranges in its wire section.** A spec can write the
+  ranges of a positional composite under the field's own `wire` or under
+  `wire.fields`. The codec reads both, but the reference, the spec views and
+  the message view of Studio read only the first. Now they read both, and a
+  field that has its own ranges keeps them.
+- **A log line keeps the cause of an error.** The lines that a Rack and the
+  Mixer ship wrote each `error` attribute as an empty object, so "processing
+  failed" never said why. The error is now its text, a group gives dotted keys,
+  and a duration and a time are written as text.
+- **A Mixer that cannot provision its stream says why.** On an encrypted
+  store, every failure to provision the message stream was reported as a key
+  that changed. A full disk read the same way. Now the key is named only when
+  the server could not open the store of the stream. When the server has no
+  room for the stream, the error says so and asks to free disk space or to
+  lower the stream's max bytes. Any other failure keeps its own error.
+- **A read session can list the open taps of a Rack.** A reader cannot open a
+  tap, so the gears it can watch are the ones an operator tapped, and
+  `GET /api/v1/racks/{rack}/taps` answered it 403. The list names each gear,
+  when its tap expires and whether it shows clear values. Each call asks the
+  Rack, within the limit of open requests of a read session.
+- **A Rack answers each tap request once.** A Rack replaces its runtime when
+  it enrolls, and the runtime it stopped went on answering on
+  `flux.tapctl.<rack>`. With no gears, it answered `unknown_gear` to an open
+  and an empty list to a list. The Mixer takes the first reply, so opening a
+  tap failed or succeeded by chance, on every Rack that had enrolled since
+  it started.
+- **The ISO 8583 gears log `flux_id` as the message ID.** `codec_iso8583`
+  and the ISO 8583 client and server wrote it as `0x` and the hex of the ID's
+  text, so a log search for the ID did not find their lines. `message_id`
+  on `GET /api/v1/telemetry/logs` still finds lines written the old way.
+- **A decoded message carries the parts of a positional field under their
+  aliases.** A spec can give a part of a field an `alias`, such as
+  `txn_type` for the first part of DE 3. The decoding `codec_iso8583` stored
+  the part only when the wire layer made the field a composite. A positional
+  field that stays a string, so that it still accepts a short value, kept
+  its parts inside the whole value, and a mapping or a responder rule could
+  not read them. The codec now cuts the parts at their lengths when they add
+  up to the length of the value, and stores each part that has an alias. The
+  parts of a sensitive field get no key of their own.
+- **A Rack that enrolls while a scenario is activated gets the scenario.**
+  The Mixer pushes the active scenario to a Rack after it enrolls, and skips
+  that push when an activation already reached the Rack. A Rack listens for
+  its scenario only after it receives its Passport, and
+  `enrollment.push_delay` is the time the Mixer gives it for that. An
+  activation in that time did not reach the Rack, but it still made the
+  Mixer skip the push, so the Rack ran no scenario until the next
+  activation. Only an activation after the push delay makes the Mixer skip
+  the push now.
+- **The trail records the commands of a load run.** A start, stop, rate
+  change or reset sent to `POST /api/v1/control/sim/{action}` that a gear
+  acknowledged writes a `sim.<action>` record. The record names the gear, and
+  the run, the test case, the scenario and the rate the command carries. A
+  command that no gear acknowledged is not recorded.
+- **`GET /api/v1/entities/stats` names the kind of each entity.**
+  `entity_type` was empty for every entity, because no exporter sends it. The
+  Mixer now reads it from the entity ID, which carries the kind: `MIXER`,
+  `RACK`, `GEAR`, `PORT_INPUT`, `PORT_OUTPUT`, `WIRE` or `SNAKE`, as the logs
+  name it. This also works for Racks of earlier releases.
+- **`GET /api/v1/topology/calm` keeps what the views read from the
+  scenario.** The Mixer dropped `meta.mixer_region` and the `labels` of gears
+  and wires when it activated a scenario. The served architecture drew the
+  Mixer outside every region and named the far side of a socket by its
+  address, not by the labels of its gear. `GET /api/v1/scenario/active`
+  now returns these fields too. A scenario activated before the upgrade gets
+  them when it is activated again.
+- **The live metrics of a Rack change together.** A Rack sent each metric
+  point as its own message, and the Mixer updated its live metrics one point
+  at a time. A read could show a wire's count from one export next to its
+  gear's count from the export before. Now a Rack sends each export as one
+  batch of at most `telemetry.max_batch_size` points, and the Mixer applies a
+  batch in one step. A Mixer of an earlier release accepts these batches.
+- **`--min-level` and `min_level` keep that level and every level above it.**
+  The log query kept the named level only, so `fluxrig logs --min-level WARN`
+  did not show errors, and a level in lower case found nothing. A name that
+  is not a level now answers 400.
+- **A stored log line keeps the place in the code that wrote it.** The Rack
+  and the Mixer write it as `code.file.path`, `code.function.name` and
+  `code.line.number`. The Mixer read only the older names, so `source_file`,
+  `source_func` and `source_line` stayed empty. The OTLP export of the logs
+  now carries `code.filepath` and `code.lineno` for these lines.
+
+- **A log line names its source once, from the root of its module.** The
+  Mixer wrote the source of each line twice, as `code.file.path`,
+  `code.function.name` and `code.line.number`, and again as `source`. It
+  now writes only the `code.*` attributes. A path from the module cache
+  read `github.com/jaab-tech/fluxrig@v0.18.0/pkg/...`, with the version that
+  go.mod requires rather than the version that was built; it now reads
+  `pkg/...`, for the engine and for fluxrig-ent.
 
 ## [v0.18.0] - 2026-12-14 {#v0180}
 
@@ -834,7 +1394,8 @@ The payment-switch release: the **Conductor** transaction switch, a manifest sys
 - **Snake Protocol**: Secure tunneling implementation for Rack-to-Mixer connectivity.
 - **FluxMsg**: Canonical JSON schema for inter-gear communication.
 
-[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.19.0...HEAD
+[v0.19.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.19.0
 [v0.18.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.18.0
 [v0.17.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.17.1
 [v0.17.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.17.0

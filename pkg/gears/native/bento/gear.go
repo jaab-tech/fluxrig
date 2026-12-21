@@ -389,7 +389,7 @@ func (o *fluxOutput) Write(ctx context.Context, msg *service.Message) error {
 	case o.g.emitFn != nil:
 		o.g.emitFn(fm)
 	}
-	o.g.logger.Info("Bento Output Emitted", "id", fm.FluxID, "port", port)
+	o.g.logger.Debug("Bento Output Emitted", "id", fm.FluxID, "port", port)
 	return nil
 }
 func (o *fluxOutput) Close(ctx context.Context) error { return nil }

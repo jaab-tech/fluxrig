@@ -39,7 +39,7 @@ gears:
     type: io_iso8583
     deploy: rack-east
     config: { mode: server, bind: ":8583" }
-    labels: { peer: Terminals }
+    labels: { name: Terminals }
   - name: decode-east
     type: codec_iso8583
     deploy: rack-east
@@ -355,6 +355,37 @@ func TestGeneratedDocumentsAreValidCALM(t *testing.T) {
 	}
 }
 
+// A scenario that declares its levels nests zones in zones, and the far side of
+// a socket goes in the zone its gear's labels name.
+func TestNestedPlacement(t *testing.T) {
+	a, problems := generate(t, `
+meta:
+  name: sites
+  version: 1.0.0
+  placement: [site, hall]
+  mixer: {labels: {site: north}}
+racks:
+  - {name: r1, labels: {site: north, hall: h1}}
+  - {name: r2, labels: {hall: h1}}
+gears:
+  - name: scheme
+    type: io_iso8583
+    deploy: r1
+    config: {mode: client, connect: "scheme.example:8583"}
+    labels: {name: Card scheme, hall: h1}
+`)
+	require.Empty(t, problems)
+	site := node(t, a, "zone-site-north")
+	hall := node(t, a, "zone-site-north-hall-h1")
+	require.Equal(t, "site: north", site.Name)
+	require.Equal(t, "hall: h1", hall.Name)
+
+	held := holders(a, false)
+	require.ElementsMatch(t, []string{"zone-site-north-hall-h1", "mixer"}, held["zone-site-north"])
+	require.ElementsMatch(t, []string{"r1", "r2", "external-scheme"}, held["zone-site-north-hall-h1"])
+	validate(t, calmSchema(t), a)
+}
+
 // The schema is not a rubber stamp: a document with a node that lacks a
 // description does not validate.
 func TestTheSchemaRefusesABrokenDocument(t *testing.T) {
@@ -364,4 +395,37 @@ func TestTheSchemaRefusesABrokenDocument(t *testing.T) {
 	res, err := schema.Validate(gojsonschema.NewBytesLoader(out))
 	require.NoError(t, err)
 	require.False(t, res.Valid(), "a node with no description must not validate")
+}
+
+// A far side that only labels name is an actor with a relationship that claims
+// no protocol: the scenario knows none for it. The schema still accepts it.
+func TestAFarSideNamedByLabelsIsNotASocket(t *testing.T) {
+	a, _ := generate(t, `
+meta: {name: Public Feed, version: 1.0.0}
+racks:
+  - name: rack-a
+gears:
+  - name: feed
+    type: bento
+    deploy: rack-a
+    labels: {name: Public API, played_by: mempool.space}
+  - name: log
+    type: log
+    deploy: rack-a
+wires:
+  - {from: feed.out, to: log.in}
+`)
+	var found bool
+	for _, r := range a.Relationships {
+		meta, _ := r.Metadata[MetadataKey].(map[string]any)
+		if meta["kind"] != "far_side" {
+			continue
+		}
+		found = true
+		require.Empty(t, r.Protocol)
+		require.Equal(t, "read by feed", r.Description)
+		require.Equal(t, "feed", r.Type.Connects.Source.Node, "the gear connects to the API it reads")
+		require.Equal(t, "external-feed", r.Type.Connects.Destination.Node)
+	}
+	require.True(t, found, "the API is drawn")
 }

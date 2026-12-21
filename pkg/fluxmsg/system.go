@@ -61,6 +61,10 @@ type HelloPayload struct {
 	Port      int            `cbor:"port"`
 	Version   string         `cbor:"version"`
 	Config    map[string]any `cbor:"config"`
+	// Kind says what the node is: empty for a Rack, registry.KindRobotRunner
+	// for a runner of the Robot suites. The Mixer keeps the kind of the
+	// first registration.
+	Kind string `cbor:"kind,omitempty"`
 }
 
 // HeartbeatPayload is sent periodically by the Rack.

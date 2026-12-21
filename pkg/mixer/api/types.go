@@ -51,6 +51,10 @@ type RackResponse struct {
 	Name string `json:"name" example:"rack-01"`
 	// Status of the rack (active, inactive, pending).
 	Status string `json:"status" example:"active"`
+	// Kind is absent for a Rack. robot-runner is a node that runs the Robot
+	// suites: it enrolls and is approved like a Rack, and is never sent a
+	// scenario.
+	Kind string `json:"kind,omitempty" example:"robot-runner"`
 	// Online reports whether a heartbeat arrived within registry.liveness_ttl.
 	// It is presence, separate from Status: a suspended Rack can be online and
 	// an active one offline.

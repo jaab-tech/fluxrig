@@ -33,6 +33,7 @@ type Document struct {
 	Elements  int // rendered, after the scope filter
 	Messages  int
 	Withheld  int  // omitted by the scope filter, and said out loud
+	Private   int  // shown in the complete scope, each one marked private
 	UsesValue bool // any rendered rule carries a response_value
 
 	MessageViews []MessageView
@@ -96,6 +97,7 @@ type MessageRow struct {
 	ResponseValue string
 	Rules         []RuleLine // empty when a single unconditional rule applies
 	When          string     // set instead when exactly one condition applies
+	Private       bool       // the spec marks the element scope: private
 }
 
 // RuleLine is one folded rule: "mandatory when field(22) == '05'".
@@ -120,6 +122,7 @@ type FieldView struct {
 	ValueTables []ValueTable
 	Source      string
 	SourceLine  int
+	Private     bool // the spec marks it scope: private
 	// Wire is the element's wire layer as it ends up: the named base and the
 	// spec's overrides, resolved. What the spec wrote is often only the delta,
 	// which says almost nothing about how the bytes are read.
@@ -230,6 +233,9 @@ func Build(spec *sdl.Spec, opts Options) *Document {
 		counted[de] = true
 		if b.visible(de) {
 			doc.Elements++
+			if !b.spec.Fields[de].IsPublic() {
+				doc.Private++
+			}
 		} else {
 			doc.Withheld++
 		}
@@ -527,6 +533,7 @@ func (b *builder) messages() []MessageView {
 				Name:          b.label(de, b.spec.Fields[de]),
 				Usage:         usageOf(rules),
 				ResponseValue: responseValueOf(rules),
+				Private:       !b.spec.Fields[de].IsPublic(),
 			}
 			if len(rules) == 1 {
 				row.When = rules[0].When
@@ -576,7 +583,7 @@ func (b *builder) fields() []FieldView {
 		f := b.spec.Fields[de]
 		text, line := b.fieldSource(de)
 		v := FieldView{DE: de, Name: b.label(de, f), Description: f.Meaning, Note: f.Note,
-			Source: text, SourceLine: line, Wire: b.wire[de]}
+			Source: text, SourceLine: line, Wire: b.wire[de], Private: !f.IsPublic()}
 
 		if f.Alias != "" {
 			v.Facts = append(v.Facts, [2]string{"Alias", f.Alias})

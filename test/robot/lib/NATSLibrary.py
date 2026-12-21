@@ -13,6 +13,7 @@ import nats
 from nats.js.api import DeliverPolicy
 from robot.api import logger
 from robot.api.deco import keyword, library
+from ports import port as shifted_port
 
 @library
 class NATSLibrary:
@@ -29,7 +30,7 @@ class NATSLibrary:
         self._publisher = None
 
     @keyword
-    def connect_to_nats(self, url: str = "nats://localhost:4222"):
+    def connect_to_nats(self, url: str = f"nats://localhost:{shifted_port(4222)}"):
         """Connects to the NATS server."""
         asyncio.run(self._connect(url))
 
@@ -101,7 +102,7 @@ class NATSLibrary:
     @keyword
     def every_streamed_message_should_arrive(self, subject: str, received_file: str,
                                               timeout: str = "60", quiet: str = "3",
-                                              url: str = "nats://localhost:4222"):
+                                              url: str = f"nats://localhost:{shifted_port(4222)}"):
         """Fails unless every message the stream holds on subject reached the consumer.
 
         The stream is the ground truth: it holds what actually reached the bus,
@@ -131,7 +132,7 @@ class NATSLibrary:
 
     @keyword
     def start_background_publisher(self, subject: str, interval_ms: str = "2",
-                                   url: str = "nats://localhost:4222"):
+                                   url: str = f"nats://localhost:{shifted_port(4222)}"):
         """Publishes a FluxMsg on subject every interval_ms until the stop keyword.
 
         The publisher runs in its own thread with its own connection, so it
@@ -185,7 +186,7 @@ class NATSLibrary:
         return state["sent"]
 
     @keyword
-    def streamed_message_count(self, subject: str, url: str = "nats://localhost:4222"):
+    def streamed_message_count(self, subject: str, url: str = f"nats://localhost:{shifted_port(4222)}"):
         """Returns how many messages the stream holds on subject, the sync probes included.
 
         It reads the count from the stream, not the messages, so it stays fast
@@ -204,7 +205,7 @@ class NATSLibrary:
         return asyncio.run(run())
 
     @keyword
-    def delete_consumers(self, stream: str, prefix: str, url: str = "nats://localhost:4222"):
+    def delete_consumers(self, stream: str, prefix: str, url: str = f"nats://localhost:{shifted_port(4222)}"):
         """Deletes the consumers of stream whose name starts with prefix.
 
         It stands for what the server does to a consumer that passed its

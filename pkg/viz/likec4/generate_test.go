@@ -396,7 +396,7 @@ gears:
     type: io_iso8583
     deploy: rack-east
     config: { mode: server, bind: ":8583" }
-    labels: { pci: "true" }
+    labels: { pci: "true", region: east }
   - name: gw-west
     type: bento
     deploy: rack-west
@@ -428,7 +428,7 @@ wires:
 		// Zone-qualified paths in wires.
 		"zone_region__east.rack_east.gw_east -[wire]-> zone_region__west.rack_west.gw_west 'out -> in' {",
 		"#cross_region",
-		// External endpoint nests inside its gear's zone.
+		// The external endpoint nests inside the zone its gear's labels name.
 		"zone_region__east.ext_gw_east",
 		// Zone drill-down views exist; index expands zones into groups but
 		// keeps racks collapsed.

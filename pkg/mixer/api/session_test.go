@@ -4,6 +4,12 @@
 package api
 
 import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +21,7 @@ import (
 
 	"github.com/jaab-tech/fluxrig/pkg/config"
 	"github.com/jaab-tech/fluxrig/pkg/record"
+	"github.com/jaab-tech/fluxrig/pkg/registry/kvstore"
 )
 
 const sessionToken = "real-token"
@@ -120,30 +127,124 @@ func TestSessionExpires(t *testing.T) {
 	cookie := sh.signIn()
 	require.Contains(t, sh.do(call{method: "GET", path: "/api/v1/session", cookie: cookie}).Body.String(), `"active":true`)
 
-	sh.s.sessions.mu.Lock()
-	sh.s.sessions.expires[cookie.Value] = time.Now().Add(-time.Second)
-	sh.s.sessions.mu.Unlock()
+	later := time.Now().Add(time.Hour + time.Second)
+	sh.s.sessions.now = func() time.Time { return later }
 
 	require.Contains(t, sh.do(call{method: "GET", path: "/api/v1/session", cookie: cookie}).Body.String(), `"active":false`)
 	require.Equal(t, http.StatusUnauthorized, sh.do(call{method: "GET", path: "/api/v1/racks", cookie: cookie}).Code)
 	sh.s.sessions.mu.Lock()
-	_, kept := sh.s.sessions.expires[cookie.Value]
+	_, kept := sh.s.sessions.seen[sessionKey(cookie.Value)]
 	sh.s.sessions.mu.Unlock()
 	require.False(t, kept, "an expired session is dropped as it is found")
 }
 
-// A new session sweeps the ones that expired before it.
-func TestNewSessionSweepsTheExpired(t *testing.T) {
+// A new session drops the ones this Mixer saw that ended before it.
+func TestNewSessionForgetsTheEnded(t *testing.T) {
 	sh := newSessionHarness(t)
 	old := sh.signIn()
-	sh.s.sessions.mu.Lock()
-	sh.s.sessions.expires[old.Value] = time.Now().Add(-time.Minute)
-	sh.s.sessions.mu.Unlock()
+	later := time.Now().Add(time.Hour + time.Second)
+	sh.s.sessions.now = func() time.Time { return later }
 	fresh := sh.signIn()
 	sh.s.sessions.mu.Lock()
 	defer sh.s.sessions.mu.Unlock()
-	require.NotContains(t, sh.s.sessions.expires, old.Value)
-	require.Contains(t, sh.s.sessions.expires, fresh.Value)
+	require.NotContains(t, sh.s.sessions.seen, sessionKey(old.Value))
+	require.Contains(t, sh.s.sessions.seen, sessionKey(fresh.Value))
+}
+
+// failingBucket is a bucket that the bus cannot reach.
+type failingBucket struct {
+	kvstore.Bucket
+	err error
+}
+
+func (f *failingBucket) Get(context.Context, string) ([]byte, uint64, error) { return nil, 0, f.err }
+func (f *failingBucket) Put(context.Context, string, []byte) (uint64, error) { return 0, f.err }
+func (f *failingBucket) Delete(context.Context, string, uint64) error        { return f.err }
+
+// Two Mixers that share the session bucket accept each other's sessions, and
+// a sign-out on one ends the session on both.
+func TestSessionsAreSharedThroughTheBucket(t *testing.T) {
+	bucket := kvstore.NewMemoryBucket(time.Hour)
+	a, b := newSessionHarness(t), newSessionHarness(t)
+	a.s.WithSessionBucket(bucket, time.Second)
+	b.s.WithSessionBucket(bucket, time.Second)
+
+	cookie := a.signIn()
+	require.Contains(t, b.do(call{method: "GET", path: "/api/v1/session", cookie: cookie}).Body.String(), `"active":true`)
+	require.NotEqual(t, http.StatusUnauthorized, b.do(call{method: "GET", path: "/api/v1/racks", cookie: cookie}).Code,
+		"the other Mixer accepts the session")
+
+	// The bucket holds the hash of the id, never a value a browser could send.
+	keys, err := bucket.Keys(context.Background(), "")
+	require.NoError(t, err)
+	require.Equal(t, []string{sessionKey(cookie.Value)}, keys)
+	require.NotContains(t, keys, cookie.Value)
+
+	require.Equal(t, http.StatusNoContent, b.do(call{method: "DELETE", path: "/api/v1/session", cookie: cookie, headers: withConsoleHeader}).Code)
+	require.Contains(t, a.do(call{method: "GET", path: "/api/v1/session", cookie: cookie}).Body.String(), `"active":false`,
+		"the sign-out on one Mixer ends the session on the other")
+	require.Equal(t, http.StatusUnauthorized, a.do(call{method: "GET", path: "/api/v1/racks", cookie: cookie}).Code)
+}
+
+// A session outlives a restart of its Mixer: a new Mixer on the same bucket
+// accepts it.
+func TestSessionOutlivesARestart(t *testing.T) {
+	bucket := kvstore.NewMemoryBucket(time.Hour)
+	before := newSessionHarness(t)
+	before.s.WithSessionBucket(bucket, time.Second)
+	cookie := before.signIn()
+
+	after := newSessionHarness(t)
+	after.s.WithSessionBucket(bucket, time.Second)
+	require.Contains(t, after.do(call{method: "GET", path: "/api/v1/session", cookie: cookie}).Body.String(), `"active":true`)
+}
+
+// While the bucket cannot be read, the sessions this Mixer saw still count
+// until they end, and no new session can start.
+func TestSessionsWhenTheBucketCannotBeRead(t *testing.T) {
+	sh := newSessionHarness(t)
+	bucket := &failingBucket{Bucket: kvstore.NewMemoryBucket(time.Hour)}
+	sh.s.WithSessionBucket(bucket, time.Second)
+	cookie := sh.signIn()
+	other := &http.Cookie{Name: cookie.Name, Value: strings.Repeat("ab", 32)}
+
+	bucket.err = errors.New("nats: timeout")
+	require.Contains(t, sh.do(call{method: "GET", path: "/api/v1/session", cookie: cookie}).Body.String(), `"active":true`,
+		"a session this Mixer saw still counts")
+	require.Contains(t, sh.do(call{method: "GET", path: "/api/v1/session", cookie: other}).Body.String(), `"active":false`,
+		"a session it never saw does not")
+	later := time.Now().Add(time.Hour + time.Second)
+	sh.s.sessions.now = func() time.Time { return later }
+	require.Contains(t, sh.do(call{method: "GET", path: "/api/v1/session", cookie: cookie}).Body.String(), `"active":false`,
+		"until it ends")
+
+	sh.s.sessions.now = time.Now
+	rec := sh.do(call{method: "POST", path: "/api/v1/session", body: `{"token":"` + sessionToken + `"}`})
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code, "a session that cannot be kept is not given")
+	require.Empty(t, rec.Result().Cookies())
+}
+
+// A request that ends before the bucket answers is not a bucket that cannot be
+// read: it logs no warning.
+func TestSessionReadOfAnEndedRequestIsQuiet(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	bucket := &failingBucket{Bucket: kvstore.NewMemoryBucket(time.Hour)}
+	ss := newSessionStore(bucket, time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	bucket.err = context.Canceled
+	_, ok := ss.live(ctx, strings.Repeat("ab", 32))
+	require.False(t, ok)
+	require.Empty(t, logs.String(), "a request that ended first says nothing about the bucket")
+
+	bucket.err = errors.New("nats: timeout")
+	_, ok = ss.live(context.Background(), strings.Repeat("ab", 32))
+	require.False(t, ok)
+	require.Contains(t, logs.String(), "The session bucket cannot be read")
 }
 
 func TestSignOut(t *testing.T) {
@@ -173,4 +274,50 @@ func TestSessionTTLDefaultsWhenTheConfigDoesNotParse(t *testing.T) {
 	require.Equal(t, defaultSessionTTL, s.sessionTTL())
 	s.cfg.API.SessionTTL = "30m"
 	require.Equal(t, 30*time.Minute, s.sessionTTL())
+}
+
+// The session cookie carries Secure when the Mixer serves TLS, and with
+// api.session_cookie_secure = "always" also when it does not: a proxy in
+// front ends TLS and reaches the Mixer over plain HTTP. The cookie that a
+// sign-out clears carries the same flag as the one that a sign-in set.
+func TestSessionCookieSecure(t *testing.T) {
+	for _, tc := range []struct {
+		setting string
+		tls     bool
+		want    bool
+	}{
+		{setting: "", tls: false, want: false},
+		{setting: "", tls: true, want: true},
+		{setting: config.SessionCookieSecureAuto, tls: false, want: false},
+		{setting: config.SessionCookieSecureAuto, tls: true, want: true},
+		{setting: config.SessionCookieSecureAlways, tls: false, want: true},
+		{setting: config.SessionCookieSecureAlways, tls: true, want: true},
+	} {
+		t.Run(fmt.Sprintf("%q tls=%v", tc.setting, tc.tls), func(t *testing.T) {
+			sh := newSessionHarness(t)
+			sh.s.cfg.API.SessionCookieSecure = tc.setting
+			send := func(method, body string, cookie *http.Cookie) *http.Cookie {
+				req := httptest.NewRequest(method, "/api/v1/session", strings.NewReader(body))
+				if tc.tls {
+					req.TLS = &tls.ConnectionState{}
+				}
+				if cookie != nil {
+					req.AddCookie(cookie)
+					req.Header.Set(ConsoleHeader, ConsoleHeaderValue)
+				}
+				w := httptest.NewRecorder()
+				sh.h.ServeHTTP(w, req)
+				require.Equal(t, http.StatusNoContent, w.Code)
+				cookies := w.Result().Cookies()
+				require.Len(t, cookies, 1)
+				return cookies[0]
+			}
+			set := send("POST", `{"token":"`+sessionToken+`"}`, nil)
+			require.Equal(t, tc.want, set.Secure, "the cookie of a sign-in")
+			require.True(t, set.HttpOnly)
+			require.Equal(t, http.SameSiteStrictMode, set.SameSite)
+			cleared := send("DELETE", "", set)
+			require.Equal(t, tc.want, cleared.Secure, "the cookie that a sign-out clears")
+		})
+	}
 }

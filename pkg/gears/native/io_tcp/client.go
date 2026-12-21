@@ -84,10 +84,14 @@ func (c *Client) Start(ctx context.Context) error {
 }
 
 func (c *Client) runLoop() {
+	// The process settles while this connection is down: a send that fails
+	// meanwhile is a warning until logging.error_grace after it is up.
+	defer logger.Drop(c.settleKey())
 	for {
 		if !isActive(c.done) {
 			return
 		}
+		logger.Hold(c.settleKey())
 
 		conn, err := net.Dial("tcp", c.config.Connect)
 		if err != nil {
@@ -119,6 +123,7 @@ func (c *Client) handleConn(conn net.Conn) {
 	connection := &Connection{id: connID, conn: conn}
 
 	c.connPtr.Store(connection)
+	logger.Release(c.settleKey())
 	c.connsActive.Add(context.Background(), 1, metric.WithAttributes(
 		attribute.String("gear_type", "io_tcp"),
 		attribute.String("mode", "client"),
@@ -325,3 +330,6 @@ func (c *Client) Stop() error {
 	})
 	return nil
 }
+
+// settleKey names the hold of this client on the settling of the process.
+func (c *Client) settleKey() string { return fmt.Sprintf("tcp client %s %p", c.config.Connect, c) }

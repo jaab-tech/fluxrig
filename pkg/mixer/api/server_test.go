@@ -18,10 +18,12 @@ import (
 
 	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 
 	"github.com/jaab-tech/fluxrig/pkg/config"
 	"github.com/jaab-tech/fluxrig/pkg/controller"
 	"github.com/jaab-tech/fluxrig/pkg/pki"
+	"github.com/jaab-tech/fluxrig/pkg/record"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 )
@@ -31,6 +33,7 @@ type MockRegistry struct {
 	ListFunc         func(ctx context.Context, status string) ([]*registry.Rack, error)
 	ApproveFunc      func(ctx context.Context, machineID uuid.UUID, name string) (*registry.Rack, error)
 	QueryLogsFunc    func(ctx context.Context, query registry.LogQuery) ([]registry.LogEntry, error)
+	LogStatsFunc     func(ctx context.Context, query registry.LogQuery) ([]registry.LogCount, error)
 	QueryMetricsFunc func(ctx context.Context, query registry.MetricQuery) ([]registry.MetricEntry, error)
 	CalledHeartbeat  bool
 	// Add helpers for extended tests
@@ -102,6 +105,13 @@ func (m *MockRegistry) UpdateStatus(ctx context.Context, machineID uuid.UUID, st
 }
 func (m *MockRegistry) UpdateStatusEntity(ctx context.Context, typeID uint8, machineID uuid.UUID, status string) error {
 	return nil
+}
+
+func (m *MockRegistry) LogStats(ctx context.Context, query registry.LogQuery) ([]registry.LogCount, error) {
+	if m.LogStatsFunc != nil {
+		return m.LogStatsFunc(ctx, query)
+	}
+	return nil, nil
 }
 
 func (m *MockRegistry) QueryLogs(ctx context.Context, query registry.LogQuery) ([]registry.LogEntry, error) {
@@ -468,10 +478,11 @@ func TestHandleTopology(t *testing.T) {
 	}
 }
 
+// A shutdown answers once, and the audit trail records it.
 func TestHandleRackAction_Shutdown(t *testing.T) {
-	mockReg := &MockRegistry{}
-	signer := &pki.ClusterKey{} // Mock signer
-	s := NewServer(mockReg, nil, signer, nil, nil, uuid.Nil, uuid.Nil, nil, nil, nil)
+	events := &capturePub{}
+	s := NewServer(&MockRegistry{}, &MockPublisher{}, nil, nil, nil, uuid.Nil, uuid.Nil, nil, nil, nil)
+	s.records = &record.Emitter{Pub: events, Subject: "flux.record.mixer"}
 
 	id1 := "00000000-0000-0000-0000-000000000001"
 	req := httptest.NewRequest("POST", "/api/v1/racks/"+id1+"/shutdown", nil)
@@ -480,10 +491,10 @@ func TestHandleRackAction_Shutdown(t *testing.T) {
 	w := httptest.NewRecorder()
 	s.handleRackAction(w, req)
 
-	// Will fail if rack not found in Get
-	if w.Result().StatusCode != http.StatusOK {
-		t.Logf("Shutdown failed as expected (no rack in mock): %d", w.Result().StatusCode)
-	}
+	require.Equal(t, http.StatusOK, w.Code)
+	require.JSONEq(t, `{"status":"shutdown_command_sent"}`, w.Body.String(), "the answer is the command sent, and nothing after it")
+	require.Len(t, events.events, 1)
+	require.Equal(t, "rack.shutdown", events.events[0].Action)
 }
 
 func TestHandleRackAction_LogLevel(t *testing.T) {

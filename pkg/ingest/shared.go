@@ -364,6 +364,14 @@ type Cache struct {
 	Dir    string // the store's telemetry directory
 	Remote Remote
 	Log    *slog.Logger
+	// Lock, when set, is held while fetched files go in place and replaced
+	// ones go away, so no query reads an hour half swapped (the store's
+	// FilesLocker).
+	Lock sync.Locker
+	// CompactDelay is the interval of the holder's merge pass: an hour is
+	// listed until it could have been merged, so this Mixer reads the merged
+	// file and drops the batch files it holds.
+	CompactDelay time.Duration
 
 	mu      sync.Mutex
 	settled map[string]bool // hours that no longer change, synced once
@@ -399,7 +407,7 @@ func (c *Cache) Sync(ctx context.Context, kind string, since, until time.Time) e
 		if err := c.syncHour(ctx, hour); err != nil {
 			return fmt.Errorf("fetch the telemetry of %s: %w", strings.TrimSuffix(hour, "/"), err)
 		}
-		if time.Since(h) > settleAfter+time.Hour {
+		if time.Since(h) > settleAfter+c.CompactDelay+time.Hour {
 			c.settled[hour] = true
 		}
 	}
@@ -411,13 +419,16 @@ func (c *Cache) syncHour(ctx context.Context, hour string) error {
 	if err != nil {
 		return err
 	}
+	// A merged file replaces the batch files it holds: those are not read.
+	live, _ := liveObjects(objs)
 	dir := filepath.Join(c.Dir, filepath.FromSlash(hour))
 	want := map[string]RemoteObject{} // local tagged name -> object
-	for _, o := range objs {
+	for _, o := range live {
 		want[filepath.Base(taggedPath(o.Key, o.Tag))] = o
 	}
 	entries, _ := os.ReadDir(dir)
 	have := map[string]bool{}
+	var stale []string
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".parquet") {
 			continue
@@ -432,9 +443,17 @@ func (c *Cache) syncHour(ctx context.Context, hour string) error {
 			// (RemoveUnstored).
 			continue
 		}
-		// Replaced or removed in the store: this copy is not the store's.
-		_ = os.Remove(filepath.Join(dir, e.Name()))
+		// Replaced, merged or removed in the store: not the store's.
+		stale = append(stale, filepath.Join(dir, e.Name()))
 	}
+	// Fetched files wait under a name no query reads, and go in place with
+	// the removals in one step.
+	parts := map[string]string{} // part -> final
+	defer func() {
+		for part := range parts {
+			_ = os.Remove(part)
+		}
+	}()
 	for name, o := range want {
 		if have[name] {
 			continue
@@ -443,13 +462,26 @@ func (c *Cache) syncHour(ctx context.Context, hour string) error {
 			return err
 		}
 		tmp := filepath.Join(dir, "."+name+".part")
+		parts[tmp] = filepath.Join(dir, name)
 		if err = c.Remote.Get(ctx, o.Key, tmp); err != nil {
-			_ = os.Remove(tmp)
 			return err
 		}
-		if err = os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+	}
+	if len(parts) == 0 && len(stale) == 0 {
+		return nil
+	}
+	if c.Lock != nil {
+		c.Lock.Lock()
+		defer c.Lock.Unlock()
+	}
+	for part, final := range parts {
+		if err = os.Rename(part, final); err != nil {
 			return err
 		}
+		delete(parts, part)
+	}
+	for _, f := range stale {
+		_ = os.Remove(f)
 	}
 	return nil
 }

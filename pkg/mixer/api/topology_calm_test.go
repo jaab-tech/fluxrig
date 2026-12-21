@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/jaab-tech/fluxrig/pkg/config"
 	"github.com/jaab-tech/fluxrig/pkg/gears"
@@ -88,6 +89,79 @@ func TestTopologyCalmDescribesTheActiveScenario(t *testing.T) {
 	problems, _ := a.Metadata[calm.MetadataKey].(map[string]any)["problems"].([]any)
 	require.Len(t, problems, 1)
 	require.Contains(t, problems[0], "missing")
+}
+
+// The controller holds the active scenario as a registry.Scenario decoded from
+// its YAML. The fields only the views read (the region of the Mixer, the labels
+// of a gear) must survive that decoding, or the served architecture loses them.
+func TestTopologyCalmKeepsTheMixerRegionAndTheGearLabels(t *testing.T) {
+	const doc = `
+meta:
+  name: two-regions
+  version: 1.0.0
+  mixer_region: east
+racks:
+  - name: rack-east
+    labels: {region: east}
+  - name: rack-west
+    labels: {region: west}
+gears:
+  - name: acquirer
+    type: io_iso8583
+    deploy: rack-east
+    config: {mode: client, connect: "scheme:8583"}
+    labels: {name: Card scheme, played_by: simulator}
+  - name: router
+    type: bento
+    deploy: rack-west
+wires:
+  - from: acquirer.out
+    to: router.in
+    labels: {path: auth}
+`
+	var active registry.Scenario
+	require.NoError(t, yaml.Unmarshal([]byte(doc), &active))
+
+	rec := getCalm(calmServer(t, &active), true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var a calm.Architecture
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &a))
+
+	names := map[string]string{}
+	var gearLabels map[string]any
+	for _, n := range a.Nodes {
+		names[n.UniqueID] = n.Name
+		if meta, _ := n.Metadata[calm.MetadataKey].(map[string]any); meta["gear"] == "acquirer" && meta["kind"] == calm.KindGear {
+			gearLabels, _ = meta["labels"].(map[string]any)
+		}
+	}
+	require.Equal(t, "Card scheme", names["external-acquirer"], "the name label names the far side of the socket")
+	require.Equal(t, map[string]any{"name": "Card scheme", "played_by": "simulator"}, gearLabels)
+
+	var mixerZone string
+	for _, r := range a.Relationships {
+		if c := r.Type.ComposedOf; c != nil {
+			for _, n := range c.Nodes {
+				if n == "mixer" {
+					mixerZone = c.Container
+				}
+			}
+		}
+	}
+	require.NotEmpty(t, mixerZone, "meta.mixer_region nests the Mixer in its zone")
+	require.Contains(t, names[mixerZone], "east")
+	if p, ok := a.Metadata[calm.MetadataKey].(map[string]any)["problems"]; ok {
+		require.Empty(t, p)
+	}
+
+	// The fields survive the encoding the controller stores and pushes.
+	registered, err := yaml.Marshal(&active)
+	require.NoError(t, err)
+	var back registry.Scenario
+	require.NoError(t, yaml.Unmarshal(registered, &back))
+	require.Equal(t, "east", back.Meta.MixerRegion)
+	require.Equal(t, "Card scheme", back.Gears[0].Labels["name"])
+	require.Equal(t, map[string]string{"path": "auth"}, back.Wires[0].Labels)
 }
 
 func TestTopologyCalmNeedsAnActiveScenarioAndTheToken(t *testing.T) {

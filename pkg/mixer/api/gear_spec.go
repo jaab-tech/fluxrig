@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/jaab-tech/fluxrig/pkg/registry"
+	"github.com/jaab-tech/fluxrig/pkg/translation"
 	"github.com/jaab-tech/fluxrig/pkg/viz/protodoc"
 )
 
@@ -126,5 +127,12 @@ func (s *Server) handleGearSpecDoc(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeSpecDoc(w, content, scope, format)
+	// A translation spec in the store names other specs of the store. One read
+	// from a file names files beside it on the Rack, which the Mixer does not
+	// have, so it has no reference here.
+	var resolve translation.Resolver
+	if !looksLikeFile(ref) {
+		resolve = s.storeResolver(r.Context())
+	}
+	writeSpecDoc(w, content, scope, format, resolve, ref, "")
 }

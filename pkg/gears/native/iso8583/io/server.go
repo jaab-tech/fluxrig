@@ -458,7 +458,7 @@ func (s *Server) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Fl
 		return nil, fmt.Errorf("missing conn.id in metadata")
 	}
 
-	s.log.Info("Egress Processing", "conn_id", connID, "flux_id", fmt.Sprintf("0x%x", msg.FluxID), "payload_len", len(msg.RawPayload))
+	s.log.Debug("Egress Processing", "conn_id", connID, "flux_id", msg.FluxID.String(), "payload_len", len(msg.RawPayload))
 
 	val, ok := s.conns.Load(connID)
 	var conn *Connection
@@ -532,7 +532,7 @@ func (s *Server) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Fl
 	// TRACE logging
 	if s.log.Enabled(ctx, logger.LevelTrace) {
 		args := []any{
-			"flux_id", fmt.Sprintf("0x%x", msg.FluxID),
+			"flux_id", msg.FluxID.String(),
 			"conn_id", connID,
 			"payload_len", len(msg.RawPayload),
 		}

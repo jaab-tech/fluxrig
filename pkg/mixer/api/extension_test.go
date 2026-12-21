@@ -4,6 +4,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -63,4 +64,54 @@ func TestExtensionRoutesAndSessions(t *testing.T) {
 	require.Contains(t, do("GET", "/api/v1/session", "", nil).Body.String(), `"active":false`, "asking needs no credentials and is not an error")
 	require.Equal(t, http.StatusOK, do("GET", "/api/v1/racks", "", cookies[0]).Code, "a session opens the API's own routes too")
 	require.Equal(t, http.StatusUnauthorized, do("GET", "/ext-test/data", "", &http.Cookie{Name: sessionCookie, Value: "made-up"}).Code, "an unknown session is refused")
+}
+
+// An extension learns the telemetry subject prefix from the Mixer's
+// configuration, so it can follow the logs that the Racks publish.
+func TestExtensionTelemetrySubject(t *testing.T) {
+	var got string
+	RegisterExtension("test-subject", func(d ExtensionDeps) []Route {
+		got = d.TelemetrySubject
+		return nil
+	})
+	t.Cleanup(func() { extMu.Lock(); delete(extensions, "test-subject"); extMu.Unlock() })
+
+	cfg := &config.MixerConfig{API: config.ApiConfig{AuthToken: "real-token"}}
+	cfg.Telemetry.BaseSubject = "site.telemetry."
+	_ = NewServer(&MockRegistry{}, nil, nil, nil, nil, uuid.Nil, uuid.Nil, cfg, nil, nil).Handler()
+	require.Equal(t, "site.telemetry", got, "the trailing dot is not part of the prefix")
+}
+
+// An extension counts the live read sessions, for its own statistics.
+func TestExtensionCountsTheReadSessions(t *testing.T) {
+	var deps ExtensionDeps
+	RegisterExtension("count", func(d ExtensionDeps) []Route {
+		deps = d
+		return []Route{{Pattern: "POST /ext-count/sign-in", Auth: AuthOwn, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			scope := ScopeRead
+			if r.URL.Query().Get("write") == "yes" {
+				scope = ScopeWrite
+			}
+			if err := d.StartSession(w, r, "a***@e***.org h:0123456789abcdef", scope); err != nil {
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			}
+		})}}
+	})
+	t.Cleanup(func() { extMu.Lock(); delete(extensions, "count"); extMu.Unlock() })
+
+	cfg := &config.MixerConfig{API: config.ApiConfig{AuthToken: "real-token", SessionTTL: "1h"}}
+	h := NewServer(&MockRegistry{}, nil, nil, nil, nil, uuid.Nil, uuid.Nil, cfg, nil, nil).Handler()
+	require.NotNil(t, deps.ReadSessions)
+	count := func() int {
+		n, err := deps.ReadSessions(context.Background())
+		require.NoError(t, err)
+		return n
+	}
+	require.Equal(t, 0, count())
+	for _, q := range []string{"", "", "?write=yes"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/ext-count/sign-in"+q, nil))
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+	require.Equal(t, 2, count(), "two read sessions; a write session is not counted")
 }

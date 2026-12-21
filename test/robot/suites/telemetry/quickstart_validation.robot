@@ -11,7 +11,9 @@ Suite Setup       Setup Quickstart Suite
 Suite Teardown    Teardown Test Environment
 
 *** Variables ***
-${MIXER_PORT}      8090
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${MIXER_PORT}      ${{ str(8090 + int($PORT_OFFSET)) }}
 ${WORK_DIR}        ${EMPTY}
 ${SCENARIO_PATH}   ${CURDIR}/../../../../examples/scenarios/getting_started.yaml
 

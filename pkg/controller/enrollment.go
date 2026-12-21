@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
+	"github.com/jaab-tech/fluxrig/pkg/idgen"
 	"github.com/jaab-tech/fluxrig/pkg/pki"
 	"github.com/jaab-tech/fluxrig/pkg/record"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
@@ -185,7 +186,14 @@ func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Mes
 		return nil, nil
 	}
 
-	c.logger.Info("Received Hello", "name", hello.Name, "id", hello.MachineID, "ip", hello.IP, "port", hello.Port)
+	c.logger.Info("Received Hello", "name", hello.Name, "id", hello.MachineID, "ip", hello.IP, "port", hello.Port, "kind", hello.Kind)
+
+	// A kind the Mixer does not know is refused before anything is written.
+	// It is not a denial of the identity, so the node is not told to drop it.
+	if !registry.ValidKind(hello.Kind) {
+		c.logger.Warn("Hello refused: unknown node kind", "name", hello.Name, "kind", hello.Kind)
+		return nil, nil
+	}
 
 	// Deduplication Check with TTL. This used to skip entirely whenever a
 	// secret was present ("bypassed for recovery"), but hello.Secret is
@@ -209,7 +217,11 @@ func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Mes
 	ctx, cancel := context.WithTimeout(context.Background(), c.registerTimeout)
 	defer cancel()
 
-	rack, err := c.reg.Register(ctx, hello.MachineID, hello.Name, hello.Secret, hello.IP, hello.Port, hello.Version, hello.Config, c.mixerID)
+	var attrs map[string]any
+	if hello.Kind != "" {
+		attrs = map[string]any{registry.AttrKind: hello.Kind}
+	}
+	rack, err := c.reg.RegisterEntity(ctx, uint8(idgen.EntityRack), hello.MachineID, hello.Name, hello.Secret, hello.IP, hello.Port, hello.Version, hello.Config, attrs, c.mixerID)
 	if err != nil {
 		c.logger.Error("failed to register rack", "error", err)
 		if err == registry.ErrNameConflict {
@@ -237,8 +249,11 @@ func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Mes
 		if hello.MachineID == uuid.Nil {
 			action = "rack.enroll"
 		}
-		auditErr := c.audit(ctx, record.Event{Action: action, Actor: "rack:" + rack.Name, Object: rack.Name,
-			Attrs: map[string]string{"rack_id": rack.MachineID.String(), "status": rack.Status}})
+		auditAttrs := map[string]string{"rack_id": rack.MachineID.String(), "status": rack.Status}
+		if rack.Kind != "" {
+			auditAttrs["kind"] = rack.Kind
+		}
+		auditErr := c.audit(ctx, record.Event{Action: action, Actor: "rack:" + rack.Name, Object: rack.Name, Attrs: auditAttrs})
 		if auditErr != nil {
 			c.logger.Warn("audit trail did not take the enrollment record", "rack", rack.Name, "error", auditErr)
 		}
@@ -307,11 +322,14 @@ func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Mes
 
 	c.logger.Info("Issued Passport", "name", rack.Name, "topic", topic)
 
-	// 5. If there is an active scenario, push it to the rack immediately
-	if c.scenario != nil {
-		// An activation between now and the push reaches the Rack already
-		// (it is active from here on), so the push skips it then.
-		enrolledAt := time.Now()
+	// 5. If there is an active scenario, push it to the rack immediately. A
+	// node of another kind runs no scenario.
+	if c.scenario != nil && rack.Kind == "" {
+		// The Rack subscribes to its scenario topic only after it receives
+		// its Passport, and pushDelay is the time this push gives it for
+		// that. An activation delivered before then can be lost, so only a
+		// delivery after the Rack listens lets the push skip.
+		listening := time.Now().Add(c.pushDelay)
 		// The push outlives the Hello. The subscriber cancels the message
 		// context as soon as this handler returns, so the push waits on
 		// the lifetime of the Mixer instead, and pushTimeout bounds it.
@@ -331,7 +349,7 @@ func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Mes
 			}
 			pushCtx, cancel := context.WithTimeout(lifetime, c.pushTimeout)
 			defer cancel()
-			if err := c.scenario.PushActiveToRackSince(pushCtx, rack.Name, enrolledAt); err != nil {
+			if err := c.scenario.PushActiveToRackSince(pushCtx, rack.Name, listening); err != nil {
 				c.logger.Warn("Failed to push active scenario to new rack", "rack", rack.Name, "error", err)
 			}
 		}()

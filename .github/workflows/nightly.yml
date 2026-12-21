@@ -24,6 +24,13 @@ on:
     # 03:00 UTC daily. A quiet hour for the self-hosted runner, and far from
     # any merge activity that would contend for ports or memory.
     - cron: '0 3 * * *'
+    # 04:00 UTC on Sundays: the HA testbed alone. It runs on a hosted runner,
+    # and the minutes of hosted runners are a monthly allowance shared by every
+    # private repository of the organisation. About 22 minutes a night spent
+    # a third of it, so the schedule runs it weekly. Run it by hand
+    # (`jobs: ha`) before a release and after a change to the HA code.
+    # The job conditions below name this exact string: change them together.
+    - cron: '0 4 * * 0'
   # A red nightly is investigated by re-running it by hand against a branch.
   # `jobs` runs one of them alone: a run of the HA testbed on a branch must
   # not take the self-hosted runner for the full regression.
@@ -35,13 +42,7 @@ on:
         options: [all, regression, ha]
         default: all
 
-# The duckdb CLI release the nightly installs. It tracks the DuckDB engine that
-# go.mod's duckdb-go driver embeds (v2.10506.0 is DuckDB v1.5.6), so the CLI
-# reads and writes the same Parquet the Go code does. Raise it together with
-# that driver. Do not use `latest`: DuckDB v2.0.0 renamed the CLI assets
-# (duckdb-cli-linux-<arch>.tar.gz) and a moving URL broke this job overnight.
 env:
-  DUCKDB_VERSION: v1.5.6
   # The zig toolchain that builds the Wasm payload of the 12_wasm_polyglot
   # suite. The build flags change between zig releases, so it is pinned to
   # 0.13.0, which builds that payload with the flags the suite uses today.
@@ -51,7 +52,7 @@ jobs:
   regression:
     # Not on the public repository: the self-hosted runner does not serve
     # public repositories, and the job waited there until it was cancelled.
-    if: github.repository != 'jaab-tech/fluxrig' && (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'regression')
+    if: github.repository != 'jaab-tech/fluxrig' && github.event.schedule != '0 4 * * 0' && (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'regression')
     runs-on: [self-hosted, oci-int]
     steps:
       # No ref: a scheduled run checks out the default branch, which is the
@@ -70,19 +71,44 @@ jobs:
       # The group, card-data and retention segments query Parquet through the
       # duckdb CLI. It is a single static binary; install it rather than
       # skipping those segments, or the nightly proves less than it claims.
-      # The version is pinned by DUCKDB_VERSION above. A nightly that cannot
-      # fetch still fails loudly instead of silently proving less.
+      #
+      # The CLI must be the DuckDB release that the duckdb-go driver in go.mod
+      # embeds, or it cannot open the database the Mixer writes. A pin kept by
+      # hand fell behind the driver once and the nightly was red for three
+      # nights, so the version comes from go.mod. The driver packs the DuckDB
+      # version into its minor number: v2.20001.0 is DuckDB 2.0.1 (major,
+      # then two digits of minor and two of patch). Never `latest`: a moving
+      # URL broke this job overnight. A nightly that cannot fetch the CLI
+      # fails loudly instead of silently proving less.
       - name: Install duckdb CLI
         run: |
+          driver=$(awk '$1 == "github.com/duckdb/duckdb-go/v2" { print $2 }' go.mod)
+          packed=${driver#v2.}
+          packed=${packed%%.*}
+          case "$packed" in
+            ''|*[!0-9]*) echo "cannot read the duckdb-go version from go.mod: '$driver'"; exit 1 ;;
+          esac
+          version="$((packed / 10000)).$((packed / 100 % 100)).$((packed % 100))"
           case "$(uname -m)" in
-            x86_64)  DUCKDB_ARCH=amd64 ;;
-            aarch64|arm64) DUCKDB_ARCH=arm64 ;;   # the asset name on the v1.5 line
+            x86_64)  arch=amd64 ;;
+            aarch64|arm64) arch=arm64 ;;
             *) echo "unsupported arch: $(uname -m)"; exit 1 ;;
           esac
-          curl -fSL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb_cli-linux-${DUCKDB_ARCH}.zip" -o /tmp/duckdb.zip
-          unzip -o -q /tmp/duckdb.zip duckdb -d /tmp
+          # DuckDB 2.0.0 renamed the asset and changed it from zip to tar.gz.
+          if [ "${version%%.*}" -ge 2 ]; then
+            curl -fSL "https://github.com/duckdb/duckdb/releases/download/v${version}/duckdb-cli-linux-${arch}.tar.gz" -o /tmp/duckdb.tar.gz
+            tar -xzf /tmp/duckdb.tar.gz -C /tmp duckdb
+          else
+            curl -fSL "https://github.com/duckdb/duckdb/releases/download/v${version}/duckdb_cli-linux-${arch}.zip" -o /tmp/duckdb.zip
+            unzip -o -q /tmp/duckdb.zip duckdb -d /tmp
+          fi
           install -m 0755 /tmp/duckdb /usr/local/bin/duckdb
-          duckdb --version
+          installed=$(duckdb --version)
+          echo "duckdb-go ${driver} embeds DuckDB ${version}; the CLI says: ${installed}"
+          case "$installed" in
+            "v${version} "*|"v${version}") ;;
+            *) echo "the CLI is not DuckDB v${version}"; exit 1 ;;
+          esac
       # make regression runs make build, and bin/fluxrig-mixer depends on
       # `openapi`, which needs swag. See the note in ci.yml.
       - name: Install swag
@@ -160,9 +186,10 @@ jobs:
   # certificates and a NATS user for each Rack (make test-ha). It needs
   # Docker with NET_ADMIN and sch_netem, so it runs on a hosted runner, not
   # the shared self-hosted one. The results directory holds every
-  # container's log and is kept whether the run passes or fails.
+  # container's log and is kept whether the run passes or fails. On a
+  # schedule it runs only from the weekly entry.
   ha:
-    if: github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'ha'
+    if: github.event.schedule == '0 4 * * 0' || (github.event_name == 'workflow_dispatch' && (inputs.jobs == 'all' || inputs.jobs == 'ha'))
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -193,3 +220,32 @@ jobs:
           name: ha-failover-results
           path: ${{ runner.temp }}/ha-failover-results
           retention-days: 14
+
+  # A red nightly that nobody sees protects nothing: the regression was red
+  # for three nights before anyone looked. A failed scheduled run opens an
+  # issue labelled nightly, or comments on the one that is open, so the
+  # failure reaches whoever watches the repository. Close the issue when the
+  # nightly is green again. It runs on the self-hosted runner, which costs
+  # no hosted minutes, and only in the private repository, where the
+  # regression runs.
+  report:
+    needs: [regression, ha]
+    if: failure() && github.event_name == 'schedule' && github.repository != 'jaab-tech/fluxrig'
+    runs-on: [self-hosted, oci-int]
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const day = new Date().toISOString().slice(0, 10);
+            const body = `The nightly of ${day} failed: ${run}\n\nThe logs of each segment are in the artifacts of the run.`;
+            const { data: open } = await github.rest.issues.listForRepo({
+              ...context.repo, state: 'open', labels: 'nightly', per_page: 1,
+            });
+            if (open.length > 0) {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: open[0].number, body });
+            } else {
+              await github.rest.issues.create({ ...context.repo, title: 'The nightly regression failed', labels: ['nightly'], body });
+            }

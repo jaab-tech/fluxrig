@@ -25,7 +25,11 @@ type RackConfig struct {
 
 // RackSettings defines identity and lifecycle timeouts.
 type RackSettings struct {
-	NamePrefix         string    `koanf:"name_prefix"`
+	NamePrefix string `koanf:"name_prefix"`
+	// Kind is empty for a Rack. A node of another kind enrolls with it, runs
+	// no scenario, and runs the code this binary registers for the kind once
+	// its enrollment is active. "robot-runner" is the only other kind.
+	Kind               string    `koanf:"kind" example:"robot-runner"`
 	MachineID          uuid.UUID `koanf:"-"` // Runtime only: set via Passport or Mixer assignment
 	IP                 string    `koanf:"ip" example:"10.0.0.5"`
 	ConvergenceTimeout string    `koanf:"convergence_timeout"`
@@ -80,6 +84,30 @@ type RackSettings struct {
 	// from its Passport instead; this value only matters for that first
 	// contact. Never serialized.
 	BootstrapSecret string `koanf:"bootstrap_secret" json:"-" cbor:"-" example:"fluxrig"`
+	// Tap bounds the taps of this Rack: copies of the messages of one gear,
+	// made while somebody looks.
+	Tap TapSettings `koanf:"tap"`
+}
+
+// TapSettings bounds the taps of a Rack.
+type TapSettings struct {
+	// AllowClear lets a tap carry values that are not masked. Off by default.
+	// Turn it on only on a Rack that handles synthetic data: the Mixer can ask
+	// for a clear tap, but only this setting allows it.
+	AllowClear bool `koanf:"allow_clear" example:"false"`
+	// MaxTTL caps the time to live of a tap. A tap that nobody renews stops.
+	MaxTTL string `koanf:"max_ttl" example:"10m"`
+	// MaxRate is how many records one tap publishes per second. Over it, the
+	// Rack drops records and says how many in the next one.
+	MaxRate int `koanf:"max_rate" example:"200"`
+	// MaxRecordBytes caps the size of one record. A bigger record loses the
+	// CBOR bytes of its envelope, then its raw frame, then its envelope, then
+	// its fields.
+	MaxRecordBytes int `koanf:"max_record_bytes" example:"65536"`
+	// PairTTL is how long a tapped request waits for its reply to pair with it.
+	PairTTL string `koanf:"pair_ttl" example:"60s"`
+	// MaxPending caps the tapped requests that wait for a reply.
+	MaxPending int `koanf:"max_pending" example:"10000"`
 }
 
 // LoadRack reads configuration from a TOML file and Environment Variables.
@@ -97,6 +125,7 @@ func LoadRack(path string) (*RackConfig, error) {
 	_ = k.Set("logging.max_size_mb", 100)
 	_ = k.Set("logging.max_backups", 7)
 	_ = k.Set("logging.compress", true)
+	_ = k.Set("logging.error_grace", "30s")
 	_ = k.Set("logging.throttling.enabled", true)
 	_ = k.Set("logging.throttling.rate", 500.0)
 	_ = k.Set("logging.throttling.burst", 50)
@@ -130,6 +159,12 @@ func LoadRack(path string) (*RackConfig, error) {
 	_ = k.Set("rack.max_hops", 64)
 	_ = k.Set("rack.max_payload_size", 2*1024*1024) // 2MB
 	_ = k.Set("rack.bootstrap_secret", "fluxrig")
+	_ = k.Set("rack.tap.allow_clear", false)
+	_ = k.Set("rack.tap.max_ttl", "10m")
+	_ = k.Set("rack.tap.max_rate", 200)
+	_ = k.Set("rack.tap.max_record_bytes", 65536)
+	_ = k.Set("rack.tap.pair_ttl", "60s")
+	_ = k.Set("rack.tap.max_pending", 10000)
 
 	_ = k.Set("snake.url", "nats://localhost:4222")
 	_ = k.Set("snake.domain", "flux")

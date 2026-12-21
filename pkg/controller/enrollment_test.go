@@ -35,8 +35,14 @@ func (m *MockRegistry) Register(ctx context.Context, machineID uuid.UUID, name s
 	return &registry.Rack{MachineID: uuid.New(), Name: name, Status: "active", Secret: "test-secret"}, nil
 }
 
+// RegisterEntity is what enrollment calls: it registers like Register and
+// keeps the kind the attributes carry.
 func (m *MockRegistry) RegisterEntity(ctx context.Context, typeID uint8, machineID uuid.UUID, name string, secret string, ip string, port int, version string, config map[string]any, attrs map[string]any, mixerID uuid.UUID) (*registry.Rack, error) {
-	return nil, nil
+	rack, err := m.Register(ctx, machineID, name, secret, ip, port, version, config, mixerID)
+	if rack != nil {
+		rack.Kind = registry.KindOf(attrs)
+	}
+	return rack, err
 }
 
 func (m *MockRegistry) Get(ctx context.Context, machineID uuid.UUID) (*registry.Rack, error) {
@@ -75,6 +81,9 @@ func (m *MockRegistry) UpdateStatusEntity(ctx context.Context, typeID uint8, id 
 func (m *MockRegistry) SetAutoAdopt(enabled bool)        {}
 func (m *MockRegistry) SetBootstrapSecret(secret string) {}
 func (m *MockRegistry) QueryLogs(ctx context.Context, query registry.LogQuery) ([]registry.LogEntry, error) {
+	return nil, nil
+}
+func (m *MockRegistry) LogStats(ctx context.Context, q registry.LogQuery) ([]registry.LogCount, error) {
 	return nil, nil
 }
 func (m *MockRegistry) QueryMetrics(ctx context.Context, query registry.MetricQuery) ([]registry.MetricEntry, error) {

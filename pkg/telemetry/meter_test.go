@@ -18,8 +18,8 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 )
 
-// The Mixer's own metrics take the path of a Rack's: one message per point
-// on <base>.<entity>.metrics, carrying the metric name and the entity.
+// The Mixer's own metrics take the path of a Rack's: a batch of points on
+// <base>.<entity>.metrics, each point carrying the metric name and the entity.
 func TestInitMeterProvider_PublishesOnTheTelemetrySubject(t *testing.T) {
 	mockBus := bus.NewMockBus()
 	id := uuid.New()
@@ -44,10 +44,15 @@ func TestInitMeterProvider_PublishesOnTheTelemetrySubject(t *testing.T) {
 	require.NotEmpty(t, msgs, "the shutdown exports the points")
 	found := false
 	for _, m := range msgs {
-		if m.Metadata["metric.name"] == "flux.mixer.lease.held" {
-			found = true
-			assert.Equal(t, "mixer-1", m.Data["entity_name"])
-			assert.EqualValues(t, 1, m.Data["value"])
+		assert.Equal(t, "telemetry.batch.metrics", m.Metadata["type"])
+		batch, _ := m.Data["batch"].([]any)
+		for _, item := range batch {
+			p, _ := item.(map[string]interface{})
+			if p["name"] == "flux.mixer.lease.held" {
+				found = true
+				assert.Equal(t, "mixer-1", p["entity_name"])
+				assert.EqualValues(t, 1, p["value"])
+			}
 		}
 	}
 	assert.True(t, found, "the lease gauge is exported")

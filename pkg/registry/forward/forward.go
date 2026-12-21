@@ -44,6 +44,7 @@ const (
 	OpSetActive          = "set_active"
 	OpImportSpec         = "import_spec"
 	OpImportScenario     = "import_scenario"
+	OpSetRetired         = "set_retired"
 )
 
 // Error codes that cross the hop. A caller maps the code back to the sentinel
@@ -96,6 +97,11 @@ type Request struct {
 	SpecName    string `json:"spec_name,omitempty"`
 	SpecTag     string `json:"spec_tag,omitempty"`
 
+	// SetRetired: the kind of the version named by SpecName and SpecTag, and
+	// the mark to set. A nil mark restores the version.
+	ArtifactKind string              `json:"artifact_kind,omitempty"`
+	Retirement   *manager.Retirement `json:"retirement,omitempty"`
+
 	// TTLNanos is how long the caller waits for the reply, in nanoseconds
 	// from when the request was sent. The holder applies no write past it:
 	// a caller that already gave up (the forwarder default is 5s) must not
@@ -137,7 +143,7 @@ func CodeOf(err error) string {
 		return ""
 	case errors.Is(err, registry.ErrNameConflict):
 		return CodeNameConflict
-	case errors.Is(err, registry.ErrNotFound):
+	case errors.Is(err, registry.ErrNotFound), errors.Is(err, manager.ErrNotFound):
 		return CodeNotFound
 	case errors.Is(err, registry.ErrBootstrapSecretMismatch):
 		return CodeBootstrapDenied

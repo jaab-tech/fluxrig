@@ -130,6 +130,10 @@ func assertEveryLeafFieldRoundTrips(t *testing.T, zero any, load func() (any, er
 			} else {
 				val = fmt.Sprintf("sentinel-%d", i)
 			}
+			// tap.store.max_keep is a duration whose name does not say so.
+			if strings.Join(l.path, ".") == "tap.store.max_keep" {
+				val = fmt.Sprintf("%dh", 1+i)
+			}
 			// The storage type is one of a set; s3 loads with the sentinel
 			// endpoint and bucket, and with the lease on (every bool is true).
 			if strings.Join(l.path, ".") == "observability.storage.type" {
@@ -140,6 +144,10 @@ func assertEveryLeafFieldRoundTrips(t *testing.T, zero any, load func() (any, er
 			// other record leaf still round-trips.
 			if strings.Join(l.path, ".") == "record.sink" {
 				val = "storage"
+			}
+			// The session cookie setting is one of a set as well.
+			if strings.Join(l.path, ".") == "api.session_cookie_secure" {
+				val = SessionCookieSecureAlways
 			}
 		}
 		// The s3 sink must reach a host the operator listed (record.sink_hosts),

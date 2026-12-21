@@ -20,8 +20,10 @@ Suite Setup       Initialize Reload Suite    ${CURDIR}
 Suite Teardown    Teardown Test Environment
 
 *** Variables ***
-${MIXER_PORT}     8090
-${NATS_URL}       nats://localhost:4222
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${MIXER_PORT}     ${{ str(8090 + int($PORT_OFFSET)) }}
+${NATS_URL}       nats://localhost:${{ 4222 + int($PORT_OFFSET) }}
 ${SUBJECT}        flux.msg.rack-a.sender.out
 ${STREAM}         flux-msg
 ${RACK_B_WIRES}    fw_rack-b_

@@ -12,10 +12,12 @@ Library           OperatingSystem
 Library           Collections
 
 *** Variables ***
-${MIXER_PORT}       8090
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${MIXER_PORT}       ${{ str(8090 + int($PORT_OFFSET)) }}
 # The ports of the tutorial's scenario, which this suite runs unchanged.
-${TERMINALS_PORT}   8583
-${RAIL_PORT}        7020
+${TERMINALS_PORT}   ${{ str(8583 + int($PORT_OFFSET)) }}
+${RAIL_PORT}        ${{ str(7020 + int($PORT_OFFSET)) }}
 ${EXAMPLES}         ${EMPTY}
 ${WORK_DIR}         ${EMPTY}
 

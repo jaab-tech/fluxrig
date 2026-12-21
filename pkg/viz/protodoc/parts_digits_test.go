@@ -80,3 +80,75 @@ func TestCompositeLengthSaysItsUnit(t *testing.T) {
 		t.Error("markdown does not say the length is 3 bytes and digits 1–6")
 	}
 }
+
+// A spec can write the part ranges in its spec-level wire section instead of
+// the field's own wire subsection. The reference shows them from there too, and
+// a field that has its own ranges keeps them.
+const specLevelWirePartsSpec = `spec:
+  id: parts
+  name: Parts
+  version: 1.0.0
+  protocol: iso8583
+  wire:
+    source: "moov:spec87ascii"
+    fields:
+      bitmap: {length: 8}
+      3:
+        subfields:
+          layout: positional
+          parts:
+            - {from: 9, to: 9}
+            - {from: 10, to: 10}
+      48:
+        subfields:
+          layout: positional
+          parts:
+            - {from: 1, to: 1}
+            - {from: 2, to: 6}
+  messages:
+    catalog:
+      "0200": {name: Financial Request, flow: request, pairs_with: "0210"}
+  fields:
+    3:
+      name: PROCESSING CODE
+      subfields:
+        layout: positional
+        parts:
+          - {name: Transaction type}
+          - {name: Account type}
+      wire:
+        subfields:
+          parts:
+            - {from: 1, to: 2}
+            - {from: 3, to: 4}
+    48:
+      name: Facts
+      subfields:
+        layout: positional
+        parts:
+          - {name: Band}
+          - {name: Rate}
+`
+
+func TestPositionalPartsTakeTheirDigitsFromTheSpecLevelWire(t *testing.T) {
+	spec, err := sdl.ParseSemantic([]byte(specLevelWirePartsSpec))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	doc := Build(spec, Options{Scope: ScopeComplete})
+	digits := map[int][]string{}
+	for _, fv := range doc.FieldViews {
+		if fv.Parts == nil {
+			continue
+		}
+		for _, r := range fv.Parts.Rows {
+			digits[fv.DE] = append(digits[fv.DE], r.Digits)
+		}
+	}
+	if got := strings.Join(digits[48], ","); got != "1,2–6" {
+		t.Errorf("DE 48 parts sit at %q, want 1,2–6 from the spec-level wire", got)
+	}
+	if got := strings.Join(digits[3], ","); got != "1–2,3–4" {
+		t.Errorf("DE 3 parts sit at %q, want its own ranges 1–2,3–4", got)
+	}
+}

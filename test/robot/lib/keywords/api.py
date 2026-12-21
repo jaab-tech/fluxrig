@@ -8,6 +8,7 @@ import os
 import urllib.parse
 from robot.api import logger
 from robot.api.deco import keyword
+from ports import materialize
 
 # Import the renderer (relative import handled by Python path setup in fluxrigLibrary)
 import sys
@@ -125,6 +126,8 @@ class ApiKeywords:
              
         if not os.path.exists(file_path):
              raise RuntimeError(f"Scenario file not found: {file_path}")
+        # With FLUXRIG_TEST_PORT_OFFSET, a copy with the ports moved.
+        file_path = materialize(file_path)
              
         # Use curl to POST data-binary
         cmd = [

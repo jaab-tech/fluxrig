@@ -57,11 +57,16 @@ func (s *Server) auditRead(ctx context.Context, action string, filter record.Fil
 // emitter (control-plane records off) there is no stream to write to, and the
 // action runs unlogged; config refuses that combination when the trail is on.
 func (s *Server) auditAttempt(ctx context.Context, action, object string, attrs map[string]string) (func(error), error) {
+	return s.auditAttemptOf(ctx, "access", action, object, attrs)
+}
+
+// auditAttemptOf is auditAttempt for a record of type typ.
+func (s *Server) auditAttemptOf(ctx context.Context, typ, action, object string, attrs map[string]string) (func(error), error) {
 	if s.records == nil {
 		return func(error) {}, nil
 	}
 	ev := record.Event{
-		Type: "access", Action: action, Actor: actorOf(ctx),
+		Type: typ, Action: action, Actor: actorOf(ctx),
 		Object: object, Outcome: "requested", Attrs: attrs,
 	}
 	if err := s.records.Emit(ctx, ev); err != nil {

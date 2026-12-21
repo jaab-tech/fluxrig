@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/nats-io/nats.go"
@@ -41,6 +42,10 @@ type Route struct {
 	Pattern string
 	Auth    AuthMode
 	Handler http.Handler
+	// Read lets a read session call a route that takes AuthSession. Without
+	// it, a read session gets 403 and only the API token or a write session
+	// reaches the route. A route that reads the audit trail must not set it.
+	Read bool
 }
 
 // ExtensionDeps is what the Mixer gives an extension.
@@ -55,7 +60,22 @@ type ExtensionDeps struct {
 	API http.Handler
 	// Emit records an event in the audit trail. A nil Emit records nothing.
 	Emit func(ctx context.Context, ev record.Event)
-	Log  *slog.Logger
+	// TelemetrySubject is the subject prefix that the Racks and the Mixer
+	// publish their logs, metrics and spans under (telemetry.base_subject).
+	// It is empty when the Mixer has no configuration.
+	TelemetrySubject string
+	Log              *slog.Logger
+	// StartSession starts a browser session for subject with scope and sets
+	// its cookie on w, as POST /api/v1/session does with the API token. Call it
+	// from a route that has proved who the caller is (AuthOwn). The audit
+	// trail names subject as the actor of every action of the session, and
+	// nothing else carries it: no log line, no metric, no response. It
+	// returns a *SessionError when the session is refused.
+	StartSession func(w http.ResponseWriter, r *http.Request, subject string, scope Scope) error
+	// ReadSessions counts the read sessions that are live now, the number
+	// api.max_read_sessions caps. An extension reports it in its own
+	// statistics; it learns no subject from it.
+	ReadSessions func(ctx context.Context) (int, error)
 }
 
 // Extension returns the routes an extension serves.
@@ -89,7 +109,10 @@ func registeredExtensions() []string {
 // mountExtensions adds the routes of every registered extension to mux, each
 // behind its own authentication. api is the Mixer's API past authentication.
 func (s *Server) mountExtensions(mux *http.ServeMux, api http.Handler) {
-	deps := ExtensionDeps{Bus: s.ctrlNC, Specs: s.specs, API: api, Emit: s.emit, Log: slog.Default()}
+	deps := ExtensionDeps{Bus: s.ctrlNC, Specs: s.specs, API: api, Emit: s.emit, Log: slog.Default(), StartSession: s.StartSession, ReadSessions: s.ReadSessions}
+	if s.cfg != nil {
+		deps.TelemetrySubject = strings.TrimSuffix(s.cfg.Telemetry.BaseSubject, ".")
+	}
 	for _, name := range registeredExtensions() {
 		extMu.Lock()
 		ext := extensions[name]
@@ -100,7 +123,8 @@ func (s *Server) mountExtensions(mux *http.ServeMux, api http.Handler) {
 			case AuthNone, AuthOwn:
 				h = rt.Handler
 			case AuthSession:
-				h = s.sessionAuth(rt.Handler)
+				read := rt.Read
+				h = s.sessionAuth(rt.Handler, func(*http.Request) bool { return read })
 			default:
 				h = s.authMiddleware(rt.Handler)
 			}

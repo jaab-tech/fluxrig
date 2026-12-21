@@ -130,8 +130,11 @@ until [ "$(stream_bytes)" -gt $((MESSAGES * 100)) ]; do
 done
 log_success "The traffic crossed the Mixer's message stream ($(stream_bytes) bytes)."
 
+# The count of the decode gear says that the ISO path ran, at any log level: the codec
+# logs each message only at debug.
 decoded() {
-    grep -ac "Codec message processed" "$WORK_DIR/rack-a/rack.stdout" 2>/dev/null
+    curl -s --max-time 2 "${API_URL}/telemetry/metrics?name=flux.gear.messages_out&entity=decode-request&since=10m&limit=100" \
+        | grep -c '"value":[1-9]'
 }
 deadline=$((SECONDS + STREAM_TIMEOUT))
 until [ "$(decoded)" -gt 0 ]; do
@@ -230,8 +233,13 @@ done < <(parquet_files)
 log_success "Searched $PARQUET_ROWS Parquet rows."
 
 # What was searched has to include the events of these messages, or a clean result says
-# nothing about them: the decode log of the codec, and the spans of the messages on the bus.
-[ "$DECODE_EVENTS" -gt 0 ] || fail "No decode event of the codec is in the Parquet logs: the messages left no trace to search."
+# nothing about them: the spans of the messages on the bus and, at debug, the decode log
+# of the codec. At info the codec writes no line per message.
+if [ "$LOG_LEVEL" = "debug" ] || [ "$LOG_LEVEL" = "trace" ]; then
+    [ "$DECODE_EVENTS" -gt 0 ] || fail "No decode event of the codec is in the Parquet logs: the messages left no trace to search."
+elif [ "$LOG_LEVEL" = "info" ]; then
+    [ "$DECODE_EVENTS" -eq 0 ] || fail "The codec logged $DECODE_EVENTS messages at info: a line per message belongs at debug."
+fi
 [ "$SPAN_EVENTS" -gt 0 ] || fail "No span of a message on the bus is in the Parquet files."
 log_success "The search covered $DECODE_EVENTS decode events and $SPAN_EVENTS message spans."
 

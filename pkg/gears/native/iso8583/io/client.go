@@ -120,10 +120,14 @@ func (c *Client) Start(_ context.Context) error {
 
 func (c *Client) runLoop() {
 	defer close(c.loopDone)
+	// The process settles while this connection is down: a send that fails
+	// meanwhile is a warning until logging.error_grace after it is up.
+	defer loggerPkg.Drop(c.settleKey())
 	for {
 		if !isActive(c.done) {
 			return
 		}
+		loggerPkg.Hold(c.settleKey())
 
 		d := net.Dialer{Timeout: time.Duration(c.config.ConnectTimeout)}
 		var conn net.Conn
@@ -161,6 +165,7 @@ func (c *Client) handleConn(conn net.Conn) {
 	connection := &Connection{id: connID, conn: conn}
 
 	c.connPtr.Store(connection)
+	loggerPkg.Release(c.settleKey())
 
 	ctx := context.Background()
 	c.connsTotal.Add(ctx, 1)
@@ -257,7 +262,7 @@ func (c *Client) handleConn(conn net.Conn) {
 		// TRACE logging
 		if c.log.Enabled(ctx, loggerPkg.LevelTrace) {
 			args := []any{
-				"flux_id", fmt.Sprintf("0x%x", msg.FluxID),
+				"flux_id", msg.FluxID.String(),
 				"conn_id", connID,
 				"mti", frameInfo.MTI,
 				"variant", c.config.Variant,
@@ -376,7 +381,7 @@ func (c *Client) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Fl
 		// Layer 1.5 inspection to provide MTI/Fields in trace even on egress
 		info := c.inspect(msg.RawPayload, msg.Metadata)
 		args := []any{
-			"flux_id", fmt.Sprintf("0x%x", msg.FluxID),
+			"flux_id", msg.FluxID.String(),
 			"target", c.config.Connect,
 			"variant", c.config.Variant,
 			"mti", info.MTI,
@@ -554,3 +559,6 @@ func (c *Client) inspect(payload []byte, meta map[string]string) FrameInfo {
 
 	return info
 }
+
+// settleKey names the hold of this client on the settling of the process.
+func (c *Client) settleKey() string { return fmt.Sprintf("tcp client %s %p", c.config.Connect, c) }

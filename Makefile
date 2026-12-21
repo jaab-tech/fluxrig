@@ -253,10 +253,20 @@ test-scenarios: $(VENV) build ## Run Robot Framework Scenarios (Multi-Rack)
 
 # Each Robot target checks the ports its own suite binds, just before it runs:
 # a suite that finds one taken would talk to somebody else's service.
-PORTS_FREE := bash test/e2e/utils/require_free_ports.sh
+# The ports are written unmoved; FLUXRIG_TEST_PORT_OFFSET moves them, as it moves
+# the suite's own (test/robot/README.md).
+PORTS_FREE := bash test/robot/ports_free.sh
 
 robot-prep: ## Check that the ports the Robot suites share are free (kills nothing)
 	@$(PORTS_FREE) 4222 8090 8583 8590 54321
+
+ROBOT_VENV := test/robot/.venv
+
+.PHONY: test-robot-events
+
+test-robot-events: ## Check the Robot run events listener (no binaries, no ports)
+	@test -d $(ROBOT_VENV) || (python3 -m venv $(ROBOT_VENV) && $(ROBOT_VENV)/bin/python3 -m pip install -q -r test/robot/requirements.txt)
+	@$(ROBOT_VENV)/bin/python3 test/robot/lib/run_events_check.py
 
 help: ## Display this help screen
 	@grep -h -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -358,6 +368,11 @@ test-robot-reload: robot-prep build-bin ## Run Robot Reload Suite (a scenario re
 	@echo "Running Reload Test..."
 	@cd test/robot && ./run.sh suites/reload/reload.robot
 
+test-robot-operator-actions: robot-prep build-bin ## Run Robot Operator Actions Suite (pause, resume, restart, inject, tap viewers, retire, Rack log level and shutdown)
+	@$(PORTS_FREE) 4222 8090
+	@echo "Running Operator Actions Test..."
+	@cd test/robot && ./run.sh suites/operator_actions/operator_actions.robot
+
 test-robot-specs: robot-prep build-bin ## Run Robot Spec Suite (the contract a spec states, and the documents derived from it)
 	@$(PORTS_FREE) 4222 4232 4233 8090 8095 8096
 	@echo "Running Spec Suite..."
@@ -430,7 +445,7 @@ test-robot-roaming-stress: robot-prep build-bin ## Run Robot Roaming Stress Suit
 	@echo "Running Roaming Stress Suite..."
 	@cd test/robot && ./run.sh suites/roaming/stress_load.robot
 
-test-robot: test-robot-iso test-robot-tlv test-robot-coatcheck test-robot-topology test-robot-reload test-robot-telemetry test-robot-roaming test-robot-specs test-robot-validation-rules test-robot-billpay test-robot-conn-events ## Run the functional Robot suites (the performance and chaos suites run on their own)
+test-robot: test-robot-iso test-robot-tlv test-robot-coatcheck test-robot-topology test-robot-reload test-robot-operator-actions test-robot-telemetry test-robot-roaming test-robot-specs test-robot-validation-rules test-robot-billpay test-robot-conn-events ## Run the functional Robot suites (the performance and chaos suites run on their own)
 
 # The hermetic subset: fast suites with hermetic dependencies only (pip
 # packages, no zig, no toxiproxy, no duckdb CLI, no external simulator).

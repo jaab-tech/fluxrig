@@ -13,10 +13,12 @@ Library           Collections
 Library           Process
 
 *** Variables ***
-${MIXER_PORT}       8090
-${SCHEME_PORT}      8586
-${CAMARA_PORT}      19500
-${AUTHORIZER_PORT}  18590
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${MIXER_PORT}       ${{ str(8090 + int($PORT_OFFSET)) }}
+${SCHEME_PORT}      ${{ str(8586 + int($PORT_OFFSET)) }}
+${CAMARA_PORT}      ${{ str(19500 + int($PORT_OFFSET)) }}
+${AUTHORIZER_PORT}  ${{ str(18590 + int($PORT_OFFSET)) }}
 ${WORK_DIR}         ${EMPTY}
 # Must equal the key the enrolment fixtures were derived under. Changing it
 # without regenerating them makes every card miss and every outcome `unknown`,

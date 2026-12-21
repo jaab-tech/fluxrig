@@ -21,8 +21,10 @@ Suite Setup       Fill A Store With A History
 Suite Teardown    Teardown Test Environment
 
 *** Variables ***
-${MIXER_PORT}     8096
-${API}            http://127.0.0.1:8096/api/v1
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${MIXER_PORT}     ${{ str(8096 + int($PORT_OFFSET)) }}
+${API}            http://127.0.0.1:${{ 8096 + int($PORT_OFFSET) }}/api/v1
 
 *** Keywords ***
 Fill A Store With A History
@@ -103,11 +105,11 @@ The API Listing Carries The Attributes The Store Kept
     ${first}=    Set Variable    ${items}[0]
     Should Be Equal    ${first}[title]    ISO 8583:1987 (ASCII)
     Should Be True     ${first}[size] > 0
-    # The reference spec declares no `spec.protocol` and relies on the loader's
-    # default, so the key is absent rather than guessed at. Absent is a fact a
-    # consumer can act on; a filled-in default would be this listing inventing
-    # something the document never said.
-    Dictionary Should Not Contain Key    ${first}    protocol
+    # The reference spec declares no `spec.protocol`. The Mixer reads the kind
+    # from the stored document's own header, and the protocol is the one that
+    # kind names: read from the bytes, not guessed from the name.
+    Should Be Equal    ${first}[kind]        iso8583
+    Should Be Equal    ${first}[protocol]    iso8583
     Dictionary Should Contain Key    ${first}    imported_at
     # A listing that made the reader assemble the doc URL would be one they have
     # to read the routing table to use.
@@ -129,7 +131,7 @@ The Doc Link In A Listing Is One That Works
     ${items}=    Parse Json    ${res}[body]
     ${old}=      Set Variable    ${items}[3]
     Should Be Equal    ${old}[tag]    v1.0.0
-    ${doc}=    Http Get    http://127.0.0.1:8096${old}[doc]
+    ${doc}=    Http Get    http://127.0.0.1:${MIXER_PORT}${old}[doc]
     Should Contain    ${doc}[body]    Version 1.0.0
 
 The API History Of An Unknown Spec Is Not Found

@@ -19,13 +19,18 @@ type BaseConfig struct {
 
 // LoggingConfig configures the structured logger.
 type LoggingConfig struct {
-	Level      string           `koanf:"level" example:"info"`
-	Filename   string           `koanf:"filename" example:"logs/fluxrig.log"`
-	MaxSizeMB  int              `koanf:"max_size_mb" example:"100"`
-	MaxBackups int              `koanf:"max_backups" example:"7"`
-	Compress   bool             `koanf:"compress" example:"true"`
-	Trace      bool             `koanf:"trace"` // Hard-override for trace level
-	Debug      bool             `koanf:"debug"` // Hard-override for debug level
+	Level      string `koanf:"level" example:"info"`
+	Filename   string `koanf:"filename" example:"logs/fluxrig.log"`
+	MaxSizeMB  int    `koanf:"max_size_mb" example:"100"`
+	MaxBackups int    `koanf:"max_backups" example:"7"`
+	Compress   bool   `koanf:"compress" example:"true"`
+	Trace      bool   `koanf:"trace"` // Hard-override for trace level
+	Debug      bool   `koanf:"debug"` // Hard-override for debug level
+	// ErrorGrace is how long an error is written as a warning while the
+	// process settles: after it starts, after a connection it depends on comes
+	// back, and while it stops. A failure that lasts longer is an error. "0s"
+	// turns it off.
+	ErrorGrace string           `koanf:"error_grace" example:"30s"`
 	Throttling ThrottlingConfig `koanf:"throttling"`
 }
 
@@ -99,6 +104,11 @@ type SnakeConfig struct {
 	// up starting. Generous by default: an operator restarting a NATS cluster
 	// brings its servers up one after another.
 	FormTimeout string `koanf:"form_timeout" example:"2m"`
+	// StartTimeout is how long the Mixer waits for its embedded server to
+	// open its store and take connections. After an unclean stop the server
+	// rebuilds the index of each stream from its blocks, which takes longer
+	// as the store grows.
+	StartTimeout string `koanf:"start_timeout" example:"2m"`
 	// StoreDir overrides where the embedded Snake keeps its JetStream store.
 	// Empty keeps the default: a "snake" directory under store.dir.
 	StoreDir                  string   `koanf:"store_dir" example:"./data/snake"`

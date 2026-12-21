@@ -96,6 +96,8 @@ func (s *TelemetrySink) Start(ctx context.Context) error {
 		return nil
 	}
 
+	go s.compactLoop(ctx)
+
 	// 2. Start Background Flusher
 	go func() {
 		// Wait a few seconds for system to stabilize before first flush
@@ -130,6 +132,36 @@ func (s *TelemetrySink) Start(ctx context.Context) error {
 	}()
 
 	return nil
+}
+
+// compactInterval is how often the local store merges the files of its closed
+// hours into one file per hour.
+const compactInterval = 5 * time.Minute
+
+// compactLoop compacts the closed hours of the local store, first one minute
+// after the start and then every compactInterval. Only the local sink runs
+// it: a shared store's files are written by whichever Mixer holds the lease.
+func (s *TelemetrySink) compactLoop(ctx context.Context) {
+	wait := time.Minute
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.stopCh:
+			return
+		case <-time.After(wait):
+		}
+		wait = compactInterval
+		start := time.Now()
+		n, err := s.store.CompactTelemetry(ctx, start.UTC())
+		if err != nil {
+			slog.Warn("telemetry compaction stopped", "error", err, "hours", n)
+			continue
+		}
+		if n > 0 {
+			slog.Debug("telemetry compacted", "hours", n, "took", time.Since(start))
+		}
+	}
 }
 
 // Stop is idempotent: closing stopCh a second time would panic, and a Rack
@@ -189,147 +221,20 @@ func (s *TelemetrySink) handleMessage(ctx context.Context, msg *fluxmsg.FluxMsg)
 }
 
 func (s *TelemetrySink) persistLogs(msg *fluxmsg.FluxMsg) error {
-	msgType := msg.Metadata["type"]
-	var logs []map[string]any
-
-	if msgType == TypeLog {
-		logs = []map[string]any{msg.Data}
-	} else if msgType == TypeLogJSON {
-		var record map[string]any
-		switch v := msg.Data["record"].(type) {
-		case json.RawMessage:
-			_ = json.Unmarshal(v, &record)
-		case []byte:
-			_ = json.Unmarshal(v, &record)
-		case string:
-			_ = json.Unmarshal([]byte(v), &record)
-		case map[string]any:
-			record = v
-		case map[interface{}]interface{}:
-			record = make(map[string]any)
-			for k, val := range v {
-				if ks, ok := k.(string); ok {
-					record[ks] = val
-				}
-			}
-		}
-		if record != nil {
-			logs = []map[string]any{record}
-		}
-	} else {
-		batch, ok := msg.Data["batch"].([]any)
-		if !ok {
-			return fmt.Errorf("invalid batch format for logs")
-		}
-		for _, item := range batch {
-			if l, ok := item.(map[string]any); ok {
-				logs = append(logs, l)
-			} else if lIface, okIface := item.(map[interface{}]interface{}); okIface {
-				lMap := make(map[string]any)
-				for k, v := range lIface {
-					if ks, okK := k.(string); okK {
-						lMap[ks] = v
-					}
-				}
-				logs = append(logs, lMap)
-			}
-		}
+	logs, err := DecodeLogs(msg)
+	if err != nil {
+		return err
 	}
 
 	var failed int
-	for _, log := range logs {
-		log = cleanMap(log).(map[string]any)
-
-		str := func(k string) string { v, _ := log[k].(string); return v }
-		u64 := func(k string) uint64 {
-			switch v := log[k].(type) {
-			case uint64:
-				return v
-			case float64:
-				return uint64(v)
-			case int64:
-				if v < 0 {
-					return 0
-				}
-				return uint64(v)
-			case int:
-				if v < 0 {
-					return 0
-				}
-				return uint64(v)
-			default:
-				return 0
-			}
-		}
-		parseUUID := func(k string) uuid.UUID {
-			switch v := log[k].(type) {
-			case uuid.UUID:
-				return v
-			case string:
-				id, _ := uuid.Parse(v)
-				return id
-			case []byte:
-				id, _ := uuid.FromBytes(v)
-				return id
-			default:
-				return uuid.Nil
-			}
-		}
-
-		baseName := str("entity_name")
-		eType, eName, sFile, sFunc, sLine := extractIdentityAndSource(baseName, log)
-
-		// Collect attributes: Use existing map or collect unknown top-level fields
-		attrs, ok := log["attributes"].(map[string]any)
-		if !ok {
-			// collect unknown fields as attributes for flat JSON logs
-			a := make(map[string]any)
-			for k, v := range log {
-				switch k {
-				case "timestamp", "entity_id", "entity_type", "entity_name", "trace_id", "span_id", "severity", "body", "level", "msg", "time":
-					continue
-				default:
-					a[k] = v
-				}
-			}
-			attrs = a
-		}
-		attrJSON, _ := json.Marshal(cleanMap(attrs))
-
-		severity := str("severity")
-		if severity == "" {
-			severity = str("level")
-		}
-
-		body := str("body")
-		if body == "" {
-			body = str("msg")
-		}
-
-		var ts int64
-		tsU64 := u64("timestamp")
-		if tsU64 != 0 {
-			if tsU64 > 1e17 { // Heuristic: it's nanoseconds
-				//nolint:gosec // timestamp in micros fits in int64 until year 2262
-				ts = int64(tsU64 / 1000)
-			} else {
-				//nolint:gosec // timestamp in micros fits in int64
-				ts = int64(tsU64)
-			}
-		} else if tStr, ok := log["time"].(string); ok {
-			if t, err := time.Parse(time.RFC3339Nano, tStr); err == nil {
-				ts = t.UTC().UnixMicro()
-			} else if t, err := time.Parse(time.RFC3339, tStr); err == nil {
-				ts = t.UTC().UnixMicro()
-			}
-		}
-
+	for _, rec := range logs {
+		attrJSON, _ := json.Marshal(rec.Attributes)
 		if _, errExec := s.store.DB().Exec(queryInsertLog,
-			ts, parseUUID("entity_id"), eType, eName, str("trace_id"), str("span_id"),
-			severity, sFile, sLine, sFunc, body, string(attrJSON)); errExec != nil {
+			rec.TimestampMicros, rec.EntityID, rec.EntityType, rec.EntityName, rec.TraceID, rec.SpanID,
+			rec.Severity, rec.SourceFile, rec.SourceLine, rec.SourceFunc, rec.Body, string(attrJSON)); errExec != nil {
 			// One malformed row must not cost every other row in the same
 			// batch; a batch can hold logs from many gears and racks.
-			slog.Error("Failed to insert log", "error", errExec, "entity_name", eName)
+			slog.Error("Failed to insert log", "error", errExec, "entity_name", rec.EntityName)
 			failed++
 			continue
 		}
@@ -367,6 +272,9 @@ func (s *TelemetrySink) persistMetrics(msg *fluxmsg.FluxMsg) error {
 	}
 
 	var failed int
+	// The cache takes the whole message in one step, after the loop, so a
+	// reader never sees part of a batch.
+	updates := make([]telemetry.GaugeUpdate, 0, len(metrics))
 	for _, metric := range metrics {
 		metric = cleanMap(metric).(map[string]any)
 		str := func(k string) string { v, _ := metric[k].(string); return v }
@@ -453,9 +361,10 @@ func (s *TelemetrySink) persistMetrics(msg *fluxmsg.FluxMsg) error {
 				continue
 			}
 		}
-		if s.cache != nil {
-			s.cache.SetGauge(eID, str("name"), valFloat, eName, "")
-		}
+		updates = append(updates, telemetry.GaugeUpdate{EntityID: eID, EntityName: eName, Name: str("name"), Value: valFloat})
+	}
+	if s.cache != nil {
+		s.cache.SetGauges(updates)
 	}
 	if failed > 0 {
 		return fmt.Errorf("failed to persist %d of %d metric record(s)", failed, len(metrics))
@@ -574,27 +483,42 @@ func extractIdentityAndSource(baseName string, log map[string]any) (eType, eName
 		eType = strings.ToUpper(val)
 	}
 
-	if log["attributes"] != nil {
-		if attrs, ok := log["attributes"].(map[string]any); ok {
-			// 2. Try attributes['entity_type'] or attributes['component']
-			if eType == "UNKNOWN" {
-				if val, ok := attrs["entity_type"].(string); ok && val != "" {
-					eType = strings.ToUpper(val)
-				} else if val, ok := attrs["component"].(string); ok && val != "" {
-					eType = strings.ToUpper(val)
-				}
+	// A structured line carries the code location in its attributes. A flat
+	// JSON line carries it as top-level keys.
+	attrs, ok := log["attributes"].(map[string]any)
+	if ok {
+		// 2. Try attributes['entity_type'] or attributes['component']
+		if eType == "UNKNOWN" {
+			if val, ok := attrs["entity_type"].(string); ok && val != "" {
+				eType = strings.ToUpper(val)
+			} else if val, ok := attrs["component"].(string); ok && val != "" {
+				eType = strings.ToUpper(val)
 			}
+		}
+	} else {
+		attrs = log
+	}
 
-			if val, ok := attrs["code.filepath"].(string); ok {
-				sFile = val
-			}
-			if val, ok := attrs["code.function"].(string); ok {
-				sFunc = val
-			}
-			if val, ok := attrs["code.lineno"].(float64); ok {
-				sLine = int(val)
-			}
+	// The logger writes the current OpenTelemetry names (code.file.path).
+	// The older names (code.filepath) are still read.
+	sFile = firstString(attrs, "code.file.path", "code.filepath")
+	sFunc = firstString(attrs, "code.function.name", "code.function")
+	for _, k := range []string{"code.line.number", "code.lineno"} {
+		if n := logUint(attrs[k]); n != 0 {
+			//nolint:gosec // a source line number fits in int
+			sLine = int(n)
+			break
 		}
 	}
 	return
+}
+
+// firstString returns the first non-empty string value among keys.
+func firstString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
 }

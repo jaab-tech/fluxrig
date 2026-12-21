@@ -10,6 +10,10 @@ import (
 )
 
 // Config holds the configuration for the Telemetry provider.
+// DefaultMaxBatchSize is the MaxBatchSize used when the configuration leaves
+// it at zero.
+const DefaultMaxBatchSize = 512
+
 type Config struct {
 	// ServiceName identifies the application (e.g. "flux-rack", "flux-mixer").
 	ServiceName string
@@ -34,8 +38,9 @@ type Config struct {
 	// Default: "flux.telemetry"
 	BaseSubject string
 
-	// MaxBatchSize is the number of items to buffer before forcing a flush.
-	// Default: 512
+	// MaxBatchSize is the number of items to buffer before forcing a flush,
+	// and the most metric points one telemetry message holds.
+	// Default: DefaultMaxBatchSize
 	MaxBatchSize int
 
 	// MaxWALSizeMB moved to StoreConfig

@@ -72,6 +72,9 @@ func HTMLDoc(doc *Document) string {
 			w(" %d private elements are omitted from this variant.", doc.Withheld)
 		}
 	}
+	if doc.Private > 0 {
+		w(" %s, each marked %s.", privateCount(doc.Private), privateChip)
+	}
 	lit("</p>\n")
 	// A reference outlives the deployment it described, and paper carries no
 	// URL. Without the version on it, a reader cannot tell which protocol they
@@ -205,8 +208,8 @@ func HTMLDoc(doc *Document) string {
 				// Both the number and the name lead to the element: the number is
 				// what a reader scans, the name is what they reach for.
 				w("<tr><td class=\"n\"><a class=\"xref\" href=\"#de-%d\">%d</a></td>"+
-					"<td><a class=\"xref\" href=\"#de-%d\">%s</a></td><td>%s</td>",
-					row.DE, row.DE, row.DE, esc(row.Name), chip("u", row.Usage))
+					"<td><a class=\"xref\" href=\"#de-%d\">%s</a>%s</td><td>%s</td>",
+					row.DE, row.DE, row.DE, esc(row.Name), privateMark(row.Private), chip("u", row.Usage))
 				if m.ShowResponse {
 					w("<td>%s</td>", chip("r", row.ResponseValue))
 				}
@@ -229,7 +232,7 @@ func HTMLDoc(doc *Document) string {
 	lit("<h2>Data elements</h2>\n")
 	for _, f := range doc.FieldViews {
 		lit(`<div class="head">`)
-		w("<h3 id=\"de-%d\">DE %d — %s</h3>", f.DE, f.DE, esc(f.Name))
+		w("<h3 id=\"de-%d\">DE %d — %s%s</h3>", f.DE, f.DE, esc(f.Name), privateMark(f.Private))
 		// The source belongs beside the title it explains, not at the foot of a
 		// section the reader has already scrolled past.
 		if f.Wire != "" || f.Source != "" {
@@ -539,11 +542,32 @@ func HTMLDoc(doc *Document) string {
 		}
 	}
 	w(`<div id="srcstore" hidden>%s</div>`+"\n", store.String())
-	w("<script>%s</script>\n</body>\n</html>\n", pageJS)
+	w("<script>%s%s</script>\n</body>\n</html>\n", themeJS, pageJS)
 	return b.String()
 }
 
 func esc(s string) string { return html.EscapeString(s) }
+
+// privateChip marks an element the spec declares scope: private. The complete
+// scope shows every element, so the mark is what tells a reader which ones the
+// public variant leaves out.
+const privateChip = `<span class="chip p-private" title="The spec marks this element scope: private. The public variant leaves it out.">private</span>`
+
+// privateMark is the chip after a name, or nothing for a public element.
+func privateMark(private bool) string {
+	if !private {
+		return ""
+	}
+	return " " + privateChip
+}
+
+// privateCount says how many shown elements are private.
+func privateCount(n int) string {
+	if n == 1 {
+		return "1 element is private"
+	}
+	return strconv.Itoa(n) + " elements are private"
+}
 
 // messageLabel reads a message as its code and, when the catalog names it, its
 // name: "0200 Financial Request".

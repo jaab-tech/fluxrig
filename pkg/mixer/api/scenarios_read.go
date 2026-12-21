@@ -34,7 +34,7 @@ func (s *Server) handleScenarioHistory(w http.ResponseWriter, r *http.Request) {
 	name := fluxmsg.SubjectToken(r.PathValue("name"))
 	items, err := s.specs.History(r.Context(), manager.KindScenario, name)
 	if err != nil {
-		http.Error(w, err.Error(), scenarioReadStatus(err))
+		s.writeError(w, err, err.Error(), scenarioReadStatus(err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -64,7 +64,7 @@ func (s *Server) handleScenarioList(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := lister.ListScenarios(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), scenarioReadStatus(err))
+		s.writeError(w, err, err.Error(), scenarioReadStatus(err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -123,6 +123,9 @@ type ScenarioSummary struct {
 	Latest     bool       `json:"latest" example:"true"`
 	// Active is set on the version that the Mixer runs as its active scenario.
 	Active bool `json:"active,omitempty" example:"true"`
+	// Retired is set on a version an operator withdrew: it is not activated
+	// until it is restored.
+	Retired *manager.Retirement `json:"retired,omitempty"`
 }
 
 // summariseScenarios keeps the scenarios of a listing: the spec summary drops
@@ -135,7 +138,7 @@ func summariseScenarios(items []manager.ArtifactInfo) []ScenarioSummary {
 		}
 		s := ScenarioSummary{
 			Name: it.Name, Tag: it.Tag, Hash: it.Hash, URN: it.Name + ":" + it.Tag,
-			Size: it.Size, Latest: it.Latest,
+			Size: it.Size, Latest: it.Latest, Retired: it.Retired,
 		}
 		if !it.ImportedAt.IsZero() {
 			at := it.ImportedAt.UTC()
@@ -172,7 +175,7 @@ func (s *Server) handleScenarioSource(w http.ResponseWriter, r *http.Request) {
 	name := fluxmsg.SubjectToken(r.PathValue("name"))
 	content, err := reader.LoadScenario(r.Context(), name, r.PathValue("tag"))
 	if err != nil {
-		http.Error(w, err.Error(), scenarioReadStatus(err))
+		s.writeError(w, err, err.Error(), scenarioReadStatus(err))
 		return
 	}
 	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")

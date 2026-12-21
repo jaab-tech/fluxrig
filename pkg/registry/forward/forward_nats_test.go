@@ -247,3 +247,52 @@ func TestForwardOverNATS_ImportScenario(t *testing.T) {
 	_, _, _, err = s.ImportScenarioContent(context.Background(), []byte("b"), "payments", "v1.0.0")
 	require.ErrorIs(t, err, manager.ErrVersionExists)
 }
+
+// retiringSpecs records the marks it was asked to set.
+type retiringSpecs struct {
+	fakeSpecs
+	marks map[string]*manager.Retirement
+}
+
+func (f *retiringSpecs) SetRetired(_ context.Context, kind manager.Kind, name, tag string, mark *manager.Retirement) error {
+	if name == "missing" {
+		return fmt.Errorf("%s %s:%s: %w", kind, name, tag, manager.ErrNotFound)
+	}
+	if f.marks == nil {
+		f.marks = map[string]*manager.Retirement{}
+	}
+	f.marks[string(kind)+":"+name+":"+tag] = mark
+	return nil
+}
+
+// A retire on a Mixer without the lease is set on the holder, a restore
+// crosses as a nil mark, and a version the holder does not hold is not found.
+func TestForwardOverNATS_SetRetired(t *testing.T) {
+	url := startNATS(t)
+	holderSpecs, followerSpecs := &retiringSpecs{}, &retiringSpecs{}
+	var conns []*nats.Conn
+	for i, specs := range []*retiringSpecs{holderSpecs, followerSpecs} {
+		nc, err := nats.Connect(url)
+		require.NoError(t, err)
+		t.Cleanup(nc.Close)
+		srv := NewServer(&memRegistry{}, nil, &staticHolder{held: i == 0}, slog.Default()).WithSpecs(specs)
+		require.NoError(t, srv.Start(nc))
+		t.Cleanup(srv.Stop)
+		require.NoError(t, nc.Flush())
+		conns = append(conns, nc)
+	}
+	s := NewSpecs(followerSpecs, NewForwarder(NewNATSTransport(conns[1]), 2*time.Second, slog.Default()), &staticHolder{held: false})
+
+	mark := &manager.Retirement{At: time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC), By: "api", Reason: "superseded"}
+	require.NoError(t, s.SetRetired(context.Background(), manager.KindScenario, "payments", "v1.0.0", mark))
+	assert.Equal(t, mark, holderSpecs.marks["scenario:payments:v1.0.0"])
+	assert.Empty(t, followerSpecs.marks, "nothing ran on the forwarding Mixer")
+
+	require.NoError(t, s.SetRetired(context.Background(), manager.KindScenario, "payments", "v1.0.0", nil))
+	got, ok := holderSpecs.marks["scenario:payments:v1.0.0"]
+	assert.True(t, ok)
+	assert.Nil(t, got, "a restore crosses as no mark")
+
+	err := s.SetRetired(context.Background(), manager.KindSpec, "missing", "v1.0.0", mark)
+	require.ErrorIs(t, err, registry.ErrNotFound)
+}

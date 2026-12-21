@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -24,6 +25,20 @@ type Scenario struct {
 type ScenarioMeta struct {
 	Name    string `json:"name" yaml:"name" example:"payment-switch"`
 	Version string `json:"version" yaml:"version" example:"1.0.0"`
+	// MixerRegion names the region (the value of a Rack `region` label) that
+	// hosts the Mixer. Only the topology views read it.
+	MixerRegion string `json:"mixer_region,omitempty" yaml:"mixer_region,omitempty" example:"eu-west"`
+	// Placement lists the label keys that nest Racks into containers in the
+	// topology views, the outermost first. Empty means [region].
+	Placement []string `json:"placement,omitempty" yaml:"placement,omitempty"`
+	// Mixer places the Mixer in the topology views with the same label keys
+	// as a Rack. Only the topology views read it.
+	Mixer *MixerMeta `json:"mixer,omitempty" yaml:"mixer,omitempty"`
+}
+
+// MixerMeta is what a scenario says about its Mixer.
+type MixerMeta struct {
+	Labels map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
 }
 
 // RackTarget defines where gears can run. Polymorphic (Name or Group).
@@ -49,6 +64,70 @@ type GearSpec struct {
 	Config map[string]any       `json:"config" yaml:"config" swaggertype:"object,string"`
 	Ports  map[string]uuid.UUID `json:"ports,omitempty" yaml:"ports,omitempty"` // Assigned by Mixer
 	Doc    string               `json:"doc,omitempty" yaml:"doc,omitempty" example:"Primary Ingress"`
+	// Labels are free metadata. The runtime ignores them and the topology
+	// views show them.
+	Labels map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
+	// Taps makes the Rack tap ports of the gear for as long as the scenario
+	// runs, and the Mixer store their records. The key is the port name. A
+	// port that is not in it is tapped only when a viewer asks.
+	Taps map[string]*GearTap `json:"taps,omitempty" yaml:"taps,omitempty"`
+}
+
+// GearTap is a tap that the scenario declares on a port. The Rack opens it
+// when it applies the scenario, with no time to live, and closes it when the
+// port leaves the scenario. A viewer that taps the same port joins it: it
+// cannot shorten the keep or close the tap.
+type GearTap struct {
+	// Keep is how long the Mixer stores each record. Required.
+	Keep string `json:"keep" yaml:"keep" example:"24h"`
+	// Clear stores the records with clear values. The Rack must allow clear
+	// taps (rack.tap.allow_clear) and the Mixer must store clear values
+	// (tap.store.keep_clear).
+	Clear bool `json:"clear,omitempty" yaml:"clear,omitempty" example:"false"`
+}
+
+// KeepDuration is Keep as a duration. It is valid after Validate.
+func (t *GearTap) KeepDuration() time.Duration {
+	d, _ := time.ParseDuration(t.Keep)
+	return d
+}
+
+// TapLimits are what the Mixer can store, from its tap.store settings.
+type TapLimits struct {
+	Enabled   bool
+	MaxKeep   time.Duration
+	KeepClear bool
+}
+
+// CheckTaps reports a tap of the scenario that the Mixer cannot store as the
+// scenario says. A keep longer than the limit is refused, not shortened: the
+// scenario would say one thing and the store do another.
+func (s *Scenario) CheckTaps(l TapLimits) error {
+	for _, g := range s.Gears {
+		for _, port := range sortedTapPorts(g.Taps) {
+			t := g.Taps[port]
+			switch {
+			case !l.Enabled:
+				return fmt.Errorf("gear %s taps port %s, and this Mixer does not store tap records: tap.store.enabled is off", g.Name, port)
+			case l.MaxKeep > 0 && t.KeepDuration() > l.MaxKeep:
+				return fmt.Errorf("gear %s: taps.%s.keep %s is longer than the Mixer's tap.store.max_keep %s", g.Name, port, t.Keep, l.MaxKeep)
+			case t.Clear && !l.KeepClear:
+				return fmt.Errorf("gear %s: taps.%s.clear needs tap.store.keep_clear on the Mixer", g.Name, port)
+			}
+		}
+	}
+	return nil
+}
+
+// sortedTapPorts returns the ports of taps in order, so that the same
+// scenario always reports the same problem first.
+func sortedTapPorts(taps map[string]*GearTap) []string {
+	ports := make([]string, 0, len(taps))
+	for port := range taps {
+		ports = append(ports, port)
+	}
+	sort.Strings(ports)
+	return ports
 }
 
 // The lanes a wire can use. A wire that names none uses the hot lane when both of
@@ -71,6 +150,9 @@ type WireSpec struct {
 	// Lane is "hot", "guaranteed" or empty. Empty means hot inside one Rack and
 	// guaranteed between Racks.
 	Lane string `json:"lane,omitempty" yaml:"lane,omitempty" example:"guaranteed"`
+	// Labels are free metadata. The runtime ignores them and the topology
+	// views show them.
+	Labels map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
 }
 
 // Validate ensures the Scenario is structurally sound.
@@ -133,8 +215,12 @@ func (s *Scenario) Validate() error {
 		if g.Type == "" {
 			return fmt.Errorf("gear %s requires type", g.Name)
 		}
-		if pd, ok := portsFromConfig(g.Config); ok {
+		pd, declared := portsFromConfig(g.Config)
+		if declared {
 			declaredPorts[g.Name] = pd
+		}
+		if err := validateTaps(g, pd, declared); err != nil {
+			return err
 		}
 
 		// Deploy Target Validation
@@ -215,6 +301,27 @@ func (s *Scenario) Validate() error {
 		}
 	}
 
+	return nil
+}
+
+// validateTaps checks the taps a gear declares. A gear that declares its ports
+// can be tapped only on those ports, or on in and out.
+func validateTaps(g GearSpec, pd portDecl, declared bool) error {
+	for _, port := range sortedTapPorts(g.Taps) {
+		t := g.Taps[port]
+		if !isValidName(port) {
+			return fmt.Errorf("gear %s: invalid tap port name %q", g.Name, port)
+		}
+		if t == nil {
+			return fmt.Errorf("gear %s: taps.%s needs a keep", g.Name, port)
+		}
+		if d, err := time.ParseDuration(t.Keep); err != nil || d <= 0 {
+			return fmt.Errorf("gear %s: taps.%s.keep must be a positive duration, got %q", g.Name, port, t.Keep)
+		}
+		if declared && port != "in" && port != "out" && !pd.inputs[port] && !pd.outputs[port] {
+			return fmt.Errorf("gear %s taps port %q, which it does not declare", g.Name, port)
+		}
+	}
 	return nil
 }
 

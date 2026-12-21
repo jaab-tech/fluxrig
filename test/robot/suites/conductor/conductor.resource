@@ -7,8 +7,10 @@ Library           ConductorLibrary
 Library           OperatingSystem
 
 *** Variables ***
-${MIXER_PORT}     8090
-${SWITCH_PORT}    8583
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${MIXER_PORT}     ${{ str(8090 + int($PORT_OFFSET)) }}
+${SWITCH_PORT}    ${{ str(8583 + int($PORT_OFFSET)) }}
 ${RACK_NAME}      rack-switch
 ${WORK_DIR}       ${EMPTY}
 

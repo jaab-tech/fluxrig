@@ -41,6 +41,8 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/router"
 	"github.com/jaab-tech/fluxrig/pkg/snake"
 	"github.com/jaab-tech/fluxrig/pkg/store/duckdb"
+	"github.com/jaab-tech/fluxrig/pkg/tap"
+	"github.com/jaab-tech/fluxrig/pkg/tapstore"
 	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 	"github.com/jaab-tech/fluxrig/pkg/version"
 	"github.com/jaab-tech/fluxrig/pkg/wasm/catalog"
@@ -60,6 +62,9 @@ type App struct {
 	// recordRemote is the object store copy of the trail, when record.sink is
 	// an object store. Verification reads its newest seal through it.
 	recordRemote ingest.Remote
+	// tapStore reads and purges the kept tap records. Nil with
+	// tap.store.enabled off, or when the store did not open.
+	tapStore *tapstore.Store
 	// ready is closed once Run has finished startup: store migrated, bus and
 	// controllers up, API server started.
 	ready     chan struct{}
@@ -123,6 +128,8 @@ func (a *App) setupLogging() {
 // Run initializes and starts the Mixer service.
 func (a *App) Run(ctx context.Context) error {
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	// A stop is expected: what fails while the process stops is a warning.
+	loggerPkg.HoldWhenDone(ctx)
 	defer stop()
 
 	// 1. Unified Logger Setup
@@ -233,6 +240,7 @@ func (a *App) Run(ctx context.Context) error {
 	// Validated at load; WithDefaults covers a config built in code, where an
 	// empty value means "take the server's own default".
 	formTimeout, _ := time.ParseDuration(a.cfg.Snake.FormTimeout)
+	startTimeout, _ := time.ParseDuration(a.cfg.Snake.StartTimeout)
 	// One stream provisioning attempt is one bus operation. Zero (unset)
 	// keeps the server's own bound.
 	provisionTimeout, _ := time.ParseDuration(a.cfg.Snake.OperationTimeout)
@@ -259,6 +267,7 @@ func (a *App) Run(ctx context.Context) error {
 		Replicas:         a.cfg.Snake.Replicas,
 		ProvisionTimeout: provisionTimeout,
 		FormTimeout:      formTimeout,
+		StartTimeout:     startTimeout,
 	}
 	snakeSrv, err := a.startSnake(ctx, snakeCfg)
 	if err != nil {
@@ -563,6 +572,7 @@ func (a *App) Run(ctx context.Context) error {
 		scenarioWait = 15 * time.Second
 	}
 	scenarioCtrl := controller.NewScenarioController(a.log, store, regDir, scenFace, idGen, mixerState.MachineID, scenarioWait)
+	scenarioCtrl.WithTapLimits(registry.TapLimits{Enabled: a.cfg.Tap.Store.Enabled, MaxKeep: a.cfg.Tap.Store.KeepLimit(), KeepClear: a.cfg.Tap.Store.KeepClear})
 	scenarioCtrl.SetBus(managedBus)
 	// The Racks create the consumers of their wires; the Mixer deletes those
 	// of wires the active scenario dropped.
@@ -623,7 +633,11 @@ func (a *App) Run(ctx context.Context) error {
 		// produces and shares its data directory.
 		retentionDays, checkInterval := a.retentionPolicy()
 		janitor := telemetry.NewJanitor(a.log, a.cfg.Store.Dir, retentionDays, checkInterval)
+		janitor.Skip(a.tapStoreDir())
 		janitor.Start(ctx)
+
+		stopTaps := a.startTapStore(ctx, telBusIngest, lease)
+		defer stopTaps()
 		a.log.Info("Telemetry retention janitor started",
 			"retention_days", retentionDays,
 			"check_interval", checkInterval)
@@ -640,6 +654,7 @@ func (a *App) Run(ctx context.Context) error {
 				EntityName:     mixerState.Name,
 				Component:      string(loggerPkg.TypeMixer),
 				Interval:       flushInterval,
+				MaxBatchSize:   a.cfg.Telemetry.MaxBatchSize,
 			})
 			if errMP != nil {
 				a.log.Error("Failed to start the Mixer metrics", "error", errMP)
@@ -662,7 +677,9 @@ func (a *App) Run(ctx context.Context) error {
 		if a.bufHandler != nil {
 			nw := telemetry.NewNatsWriter(telBusIngest, mixerEntityID, mixerState.Name, a.cfg.Telemetry.BaseSubject, idGen, 5*time.Second)
 			lLevel := loggerPkg.ParseLevel(a.cfg.Logging.Level)
-			h := slog.NewJSONHandler(nw, &slog.HandlerOptions{Level: lLevel, AddSource: true})
+			// No AddSource: the SourceHandler ahead of this one already names the
+			// source with the code.* attributes, and a second copy only doubles them.
+			h := slog.NewJSONHandler(nw, &slog.HandlerOptions{Level: lLevel})
 			// Inject Component Identity for Ingestion
 			hWithID := h.WithAttrs([]slog.Attr{
 				slog.String("entity_type", string(loggerPkg.TypeMixer)),
@@ -716,6 +733,10 @@ func (a *App) Run(ctx context.Context) error {
 	if errHbSnk := reg.HeartbeatEntity(ctx, uint8(idgen.EntitySnake), mixerState.MachineID, snakeStats, nil); errHbSnk != nil {
 		a.log.Warn("Failed to send initial heartbeat for Snake", "error", errHbSnk)
 	}
+	// The liveness bucket drops a presence after registry.liveness_ttl: the
+	// Mixer and its Snake renew theirs while they run, as a Rack's heartbeat
+	// does, so the registry does not list them offline.
+	go renewSelfPresence(ctx, reg, mixerState.MachineID, livenessTTL/3, time.Now(), a.log)
 
 	// 8b. Wasm Catalog Initialization: the catalog and the keyring live on the
 	// bus, shared by every Mixer.
@@ -741,6 +762,9 @@ func (a *App) Run(ctx context.Context) error {
 	if lease != nil {
 		apiSrv.WithLease(lease, leaseReadTimeout)
 	}
+	apiSrv.SetTapStore(a.tapStoreAPI())
+	apiSrv.SetRegistryListing(reg, reg, store)
+	a.shareSessions(ctx, natsBus.JetStream(), regCfg, apiSrv)
 	// The API is how the Mixer is managed and how artefacts reach its store.
 	// A Mixer without it looks healthy and cannot be operated, so a missing
 	// token or a port that cannot be bound stops the start, and an API that
@@ -922,6 +946,15 @@ func (a *App) provisionSideStreams(ctx context.Context, snakeSrv *snake.Server) 
 		a.log.Warn("Failed to provision the events stream", "error", errEvents)
 	}
 
+	// The records of the taps opened with a keep, until the Mixer writes them.
+	// The store is optional: without the stream a keep is refused, and the
+	// Mixer serves everything else.
+	if ts := a.cfg.Tap.Store; ts.Enabled {
+		if errTap := snakeSrv.ProvisionStreamWithLimits(ctx, ts.Stream, []string{tap.KeepSubjects}, ts.KeepLimit(), ts.MaxBytes); errTap != nil {
+			a.log.Warn("Failed to provision the stream of kept tap records", "stream", ts.Stream, "error", errTap)
+		}
+	}
+
 	// The audit trail: raw records, and the sealed chain beside them. Both
 	// must exist before a producer or the sealer can write.
 	if a.cfg.Record.Enabled {
@@ -971,6 +1004,26 @@ func logStartupActivateResult(log *slog.Logger, name string, err error) {
 // up when ctx ends. It acquires first: a Mixer that cannot take the lease
 // still serves reads, but every control write is refused with
 // ErrNotLeaseHolder until it can (the app-layer view is a 503).
+// shareSessions keeps the browser sessions in the bucket that every Mixer on
+// this bus reads, so a session started on one is accepted by the others and
+// outlives a restart. The bucket's max age is the lifetime of a session, and a
+// read or a write of it takes the bound of a call to another Mixer. Without the
+// bucket the sessions stay in this Mixer's memory, as on a Mixer of its own.
+func (a *App) shareSessions(ctx context.Context, js jetstream.JetStream, regCfg config.RegistryConfig, apiSrv *api.Server) {
+	bucket, err := kvstore.EnsureSessionBucket(ctx, js, kvstore.SessionBucketConfig{
+		Name:     regCfg.SessionBucket,
+		Replicas: regCfg.Replicas,
+		TTL:      api.SessionTTL(a.cfg),
+	})
+	if err != nil {
+		a.log.Error("The session bucket cannot be opened: the browser sessions live on this Mixer only",
+			"bucket", regCfg.SessionBucket, "error", err)
+		return
+	}
+	timeout, _ := time.ParseDuration(a.cfg.Mixer.ForwardTimeout)
+	apiSrv.WithSessionBucket(bucket, timeout)
+}
+
 func (a *App) holdLease(ctx context.Context, lease *kvstore.Lease) {
 	if acquired, err := lease.Acquire(ctx); err != nil {
 		a.log.Warn("write lease acquire failed", "error", err)
@@ -1033,6 +1086,51 @@ func followerInterval(raw string) time.Duration {
 	return 5 * time.Second
 }
 
+// tapStoreAPI is the store for the API: a nil interface, not a nil pointer,
+// when the store did not start, so the API answers 501.
+func (a *App) tapStoreAPI() api.TapStore {
+	if a.tapStore == nil {
+		return nil
+	}
+	return a.tapStore
+}
+
+// tapStoreDir is where the stored tap records live.
+func (a *App) tapStoreDir() string { return filepath.Join(a.cfg.Store.Dir, "taps") }
+
+// startTapStore starts the writer of the records of the taps opened with a
+// keep, when tap.store.enabled is on. With the lease, only the holder writes;
+// the files stay on its disk.
+func (a *App) startTapStore(ctx context.Context, b *bus.NatsBus, lease *kvstore.Lease) func() {
+	ts := a.cfg.Tap.Store
+	if !ts.Enabled {
+		return func() {}
+	}
+	files, err := tapstore.Open(a.tapStoreDir())
+	if err != nil {
+		a.log.Error("tap store: did not start; a keep is accepted and its records wait in the stream", "error", err)
+		return func() {}
+	}
+	leaseCheck, _ := time.ParseDuration(a.cfg.Registry.LeaseRenew)
+	w := &tapstore.Writer{
+		JS: b.JetStream(), Stream: ts.Stream, Files: files,
+		BatchInterval: ts.Batch(), SweepInterval: ts.Sweep(), LeaseCheck: max(leaseCheck, time.Second),
+		MaxRows: ts.MaxRows, Log: a.log,
+	}
+	fwdTimeout, _ := time.ParseDuration(a.cfg.Mixer.ForwardTimeout)
+	a.tapStore = &tapstore.Store{Files: files, NC: b.JetStream().Conn(), Timeout: max(fwdTimeout, time.Second)}
+	if lease != nil {
+		w.Held = lease.Held
+		a.tapStore.Held = lease.Held
+		a.log.Warn("stored tap records stay on the disk of the Mixer that holds the lease: a Mixer that takes over writes from there on, and does not see the files of the previous holder",
+			"setting", "tap.store.enabled")
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); w.Run(wctx) }()
+	return func() { cancel(); <-done; _ = files.Close() }
+}
+
 // startTelemetryStore starts what keeps the telemetry of the Racks. With the
 // local store it is the sink of this Mixer. With a shared one (s3, nats,
 // otlp), every Mixer keeps the live metrics of its cache, and the Mixer that
@@ -1083,6 +1181,27 @@ func (a *App) startTelemetryStore(ctx context.Context, b *bus.NatsBus, store *du
 	go writer.Run(wctx)
 	if remote != nil {
 		go a.sweepRemote(wctx, remote, lease)
+		if sc.Compact {
+			compactInterval, _ := time.ParseDuration(sc.CompactInterval) // validated at load
+			js, stream := b.JetStream(), a.cfg.Telemetry.StreamName
+			compactor := &ingest.RemoteCompactor{
+				Remote: remote, Store: store, Dir: store.TelemetryDir(), Held: lease.Held,
+				AckFloor: func(ctx context.Context) (uint64, error) {
+					cons, err := js.Consumer(ctx, stream, ingest.SharedDurable)
+					if err != nil {
+						return 0, err
+					}
+					info, err := cons.Info(ctx)
+					if err != nil {
+						return 0, err
+					}
+					return info.AckFloor.Stream, nil
+				},
+				Interval: compactInterval, Log: a.log,
+			}
+			go compactor.Run(wctx)
+			a.log.Info("telemetry store: the lease holder merges the files of settled hours", "interval", compactInterval)
+		}
 	}
 	a.log.Info("telemetry is kept in a store every Mixer shares", "type", sc.Type, "batch_interval", batchInterval)
 	return func() { cancel(); _ = live.Stop() }, nil
@@ -1178,7 +1297,13 @@ func (a *App) telemetryCommitter(ctx context.Context, b *bus.NatsBus, store *duc
 	} else if n > 0 {
 		a.log.Info("removed telemetry files this Mixer wrote and never stored", "files", n)
 	}
-	cache := &ingest.Cache{Dir: store.TelemetryDir(), Remote: remote, Log: a.log}
+	// The interval of the holder's merge pass, whether or not this Mixer
+	// merges: the cache lists an hour until it could have been merged.
+	compactDelay, _ := time.ParseDuration(sc.CompactInterval) // validated at load
+	cache := &ingest.Cache{
+		Dir: store.TelemetryDir(), Remote: remote, Log: a.log,
+		Lock: store.FilesLocker(), CompactDelay: compactDelay,
+	}
 	store.SetBeforeQuery(cache.Sync)
 	return &ingest.ObjectCommitter{Store: store, Remote: remote, Log: a.log}, remote, nil
 }
@@ -1310,5 +1435,34 @@ func (a *App) migrateSpecs(ctx context.Context, shared *kvstore.SpecStore, local
 				"copied", res.Copied, "skipped", len(res.Conflicts), "skipped_versions", res.Conflicts)
 		}
 		return
+	}
+}
+
+// presenceRecorder records the presence of an entity of the registry.
+type presenceRecorder interface {
+	HeartbeatEntity(ctx context.Context, typeID uint8, id uuid.UUID, stats, config map[string]any) error
+}
+
+// renewSelfPresence records the presence of this Mixer and of its Snake every
+// interval, until ctx ends. A failed renewal is tried at the next interval.
+func renewSelfPresence(ctx context.Context, reg presenceRecorder, id uuid.UUID, every time.Duration, started time.Time, log *slog.Logger) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		mixerStats := map[string]any{
+			"goroutines": runtime.NumGoroutine(),
+			"uptime":     time.Since(started).Round(time.Second).String(),
+		}
+		if err := reg.HeartbeatEntity(ctx, uint8(idgen.EntityMixer), id, mixerStats, nil); err != nil {
+			log.Debug("the presence of this Mixer was not renewed", "error", err)
+		}
+		if err := reg.HeartbeatEntity(ctx, uint8(idgen.EntitySnake), id, map[string]any{"in_msgs": 0, "out_msgs": 0}, nil); err != nil {
+			log.Debug("the presence of this Mixer's Snake was not renewed", "error", err)
+		}
 	}
 }

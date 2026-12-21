@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,7 @@ var (
 // queries and the local topology rows.
 type Telemetry interface {
 	QueryLogs(ctx context.Context, q registry.LogQuery) ([]registry.LogEntry, error)
+	LogStats(ctx context.Context, q registry.LogQuery) ([]registry.LogCount, error)
 	QueryMetrics(ctx context.Context, q registry.MetricQuery) ([]registry.MetricEntry, error)
 	ClearScenarioEntities(ctx context.Context) error
 }
@@ -388,7 +390,7 @@ func (s *Store) registerOnce(ctx context.Context, typeID uint8, machineID uuid.U
 				return nil, errIdentityMismatch
 			}
 			rec.IP, rec.Port, rec.Version = ip, port, version
-			rec.Config, rec.Attributes = config, attrs
+			rec.Config, rec.Attributes = config, registry.KeepKind(rec.Attributes, attrs)
 			rec.UpdatedAt = now
 			rec.UpdateCount++
 			if _, errUpd := s.reg.Update(ctx, entityKey(typeID, machineID), encode(rec), rev); errUpd != nil {
@@ -477,7 +479,7 @@ func (s *Store) adopt(ctx context.Context, holder *record, machineID uuid.UUID, 
 	moved := *holder
 	moved.MachineID = machineID
 	moved.IP, moved.Port, moved.Version = ip, port, version
-	moved.Config, moved.Attributes = config, attrs
+	moved.Config, moved.Attributes = config, registry.KeepKind(holder.Attributes, attrs)
 	moved.UpdatedAt = now
 	moved.UpdateCount++
 	newKey := entityKey(holder.TypeID, machineID)
@@ -707,7 +709,7 @@ func (s *Store) toRack(ctx context.Context, rec *record) *registry.Rack {
 		MachineID: rec.MachineID, Name: rec.Name, Status: rec.Status, Version: rec.Version,
 		IP: rec.IP, Port: rec.Port, SecretHash: rec.SecretHash,
 		FirstSeen: rec.FirstSeen, LastSeen: rec.UpdatedAt, UpdateCount: rec.UpdateCount,
-		Config: rec.Config,
+		Config: rec.Config, Kind: registry.KindOf(rec.Attributes),
 	}
 	if raw, _, err := s.live.Get(ctx, entityKey(rec.TypeID, rec.MachineID)); err == nil {
 		var p presence
@@ -738,6 +740,13 @@ func (s *Store) QueryLogs(ctx context.Context, q registry.LogQuery) ([]registry.
 		return nil, errNoTelemetry
 	}
 	return s.tel.QueryLogs(ctx, q)
+}
+
+func (s *Store) LogStats(ctx context.Context, q registry.LogQuery) ([]registry.LogCount, error) {
+	if s.tel == nil {
+		return nil, errNoTelemetry
+	}
+	return s.tel.LogStats(ctx, q)
 }
 
 func (s *Store) QueryMetrics(ctx context.Context, q registry.MetricQuery) ([]registry.MetricEntry, error) {
@@ -831,4 +840,42 @@ func (s *Store) GetActive(ctx context.Context) (registry.ActiveScenario, error) 
 		return p, errDec
 	}
 	return p, nil
+}
+
+// ListEntities returns every node record of the registry, of any type, with
+// its presence. A record removed between the listing and the read is left
+// out.
+func (s *Store) ListEntities(ctx context.Context) ([]registry.Entity, error) {
+	keys, err := s.reg.Keys(ctx, "entity.")
+	if err != nil {
+		return nil, err
+	}
+	out := []registry.Entity{}
+	for _, k := range keys {
+		parts := strings.SplitN(k, ".", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		t, errType := strconv.ParseUint(parts[1], 10, 8)
+		id, errID := uuid.Parse(parts[2])
+		if errType != nil || errID != nil {
+			continue
+		}
+		rec, _, errGet := s.getRecord(ctx, uint8(t), id)
+		if errGet != nil {
+			continue
+		}
+		r := s.toRack(ctx, rec)
+		var attrs map[string]any
+		if len(rec.Attributes) > 0 {
+			attrs = rec.Attributes
+		}
+		out = append(out, registry.Entity{
+			EntityID: rec.EntityID, Type: registry.TypeName(rec.TypeID), TypeID: rec.TypeID, Kind: r.Kind,
+			MachineID: rec.MachineID, MixerID: rec.MixerID, Name: rec.Name, Status: rec.Status,
+			Version: rec.Version, IP: rec.IP, Port: rec.Port, Online: r.Online,
+			FirstSeen: rec.FirstSeen, LastSeen: r.LastSeen, Attributes: attrs,
+		})
+	}
+	return out, nil
 }

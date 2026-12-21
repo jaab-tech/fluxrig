@@ -20,7 +20,7 @@ import (
 // NatsWriter to the telemetry stream: the path a Rack's metrics take to the
 // Mixer's sink.
 type MeterConfig struct {
-	// Writer publishes each exported point on the telemetry subject.
+	// Writer publishes the exported points on the telemetry subject.
 	Writer *NatsWriter
 	// ServiceName and ServiceVersion identify the process.
 	ServiceName    string
@@ -32,6 +32,9 @@ type MeterConfig struct {
 	Component  string
 	// Interval is how often the points are exported. It must be positive.
 	Interval time.Duration
+	// MaxBatchSize is the most points one message holds. Zero uses
+	// DefaultMaxBatchSize.
+	MaxBatchSize int
 }
 
 // InitMeterProvider starts a meter provider whose points go to cfg.Writer
@@ -62,7 +65,7 @@ func InitMeterProvider(cfg MeterConfig) (*sdkmetric.MeterProvider, error) {
 	}
 	mp := sdkmetric.NewMeterProvider(
 		sdkmetric.WithResource(res),
-		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(NewMetricExporter(cfg.Writer),
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(NewMetricExporter(cfg.Writer, cfg.MaxBatchSize),
 			sdkmetric.WithInterval(cfg.Interval))),
 	)
 	otel.SetMeterProvider(mp)

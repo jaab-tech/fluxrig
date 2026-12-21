@@ -157,3 +157,27 @@ func TestIDGenerator_NewEntityID_SharedHintStillDistinctIDs(t *testing.T) {
 	assert.Equal(t, idA[9:13], idB[9:13], "the two machine IDs share the low-32-bit hint by construction")
 	assert.NotEqual(t, idA, idB, "the full IDs must still differ")
 }
+
+func TestTypeOf_ReadsTheTypeOfAnEntityID(t *testing.T) {
+	gen, err := New(uuid.New())
+	require.NoError(t, err)
+	for etype, name := range entityTypeNames {
+		got, ok := TypeOf(gen.NewEntityID(etype))
+		require.True(t, ok, name)
+		assert.Equal(t, etype, got)
+		assert.Equal(t, name, got.String())
+	}
+}
+
+func TestTypeOf_RefusesAnIDThatIdgenDidNotMake(t *testing.T) {
+	_, ok := TypeOf(uuid.New()) // version 4
+	assert.False(t, ok)
+	_, ok = TypeOf(uuid.Nil)
+	assert.False(t, ok)
+	v7, err := uuid.NewV7()
+	require.NoError(t, err)
+	v7[13] = 0xEE // a type with no name
+	_, ok = TypeOf(v7)
+	assert.False(t, ok)
+	assert.Equal(t, "", EntityType(0xEE).String())
+}

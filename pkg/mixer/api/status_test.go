@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/nats-io/nats.go"
@@ -61,7 +62,36 @@ func TestSpecImport_UnavailableIs503(t *testing.T) {
 	// Lookup data passes validation with no protocol spec, so the error the
 	// store returns is the one that decides the status.
 	body := []byte("\"k\": {\"a\": \"b\"}\n")
-	if rec := postSpec(t, s, "/api/v1/specs?name=demo&tag=v1", body); rec.Code != http.StatusServiceUnavailable {
+	rec := postSpec(t, s, "/api/v1/specs?name=demo&tag=v1", body)
+	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("import during an election: %d, want 503", rec.Code)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "10" {
+		t.Errorf("Retry-After: %q, want one lease renew (10)", got)
+	}
+}
+
+// Only a 503 that was not applied carries Retry-After, and it waits one
+// renew of the lease, in whole seconds and at least one.
+func TestWriteErrorRetryAfter(t *testing.T) {
+	for name, tc := range map[string]struct {
+		renew  string
+		err    error
+		status int
+		want   string
+	}{
+		"retryable":                     {"10s", forward.ErrForbiddenNoHolder, http.StatusServiceUnavailable, "10"},
+		"retryable, short renew":        {"300ms", forward.ErrForbiddenNoHolder, http.StatusServiceUnavailable, "1"},
+		"retryable, fractional renew":   {"2500ms", forward.ErrForbiddenNoHolder, http.StatusServiceUnavailable, "3"},
+		"503 for another reason":        {"10s", errors.New("the bus is down"), http.StatusServiceUnavailable, ""},
+		"retryable error, other status": {"10s", forward.ErrForbiddenNoHolder, http.StatusConflict, ""},
+	} {
+		cfg := &config.MixerConfig{}
+		cfg.Registry.LeaseRenew = tc.renew
+		rec := httptest.NewRecorder()
+		(&Server{cfg: cfg}).writeError(rec, tc.err, "msg", tc.status)
+		if rec.Code != tc.status || rec.Header().Get("Retry-After") != tc.want {
+			t.Errorf("%s: %d Retry-After %q, want %d %q", name, rec.Code, rec.Header().Get("Retry-After"), tc.status, tc.want)
+		}
 	}
 }

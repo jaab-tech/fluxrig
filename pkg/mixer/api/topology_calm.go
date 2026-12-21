@@ -9,6 +9,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
+	"github.com/jaab-tech/fluxrig/pkg/manager"
 	"github.com/jaab-tech/fluxrig/pkg/sdk"
 	"github.com/jaab-tech/fluxrig/pkg/viz/calm"
 	"github.com/jaab-tech/fluxrig/pkg/viz/topology"
@@ -42,14 +44,57 @@ func (s *Server) handleTopologyCalm(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, fmt.Sprintf("cannot describe the active scenario: %v", err), http.StatusInternalServerError)
 		return
 	}
+	s.writeCalm(w, content, "the active scenario", http.StatusInternalServerError)
+}
+
+// handleScenarioCalm describes one stored version of a scenario as a CALM
+// architecture, active or not.
+//
+//	@Summary		A stored scenario as a CALM architecture
+//	@Description	The topology of one version of a scenario in the content store, as GET /topology/calm describes the active one: Racks, the gears deployed to them, wires, sockets and the Mixer, as a CALM 1.3 architecture document. The version does not need to be active, and nothing runs it: the document describes the scenario, not the state of a deployment. Irregularities of the topology are in metadata.fluxrig.problems.
+//	@Tags			scenario
+//	@Produce		json
+//	@Param			name	path		string	true	"Scenario name"
+//	@Param			tag		path		string	true	"Version tag, or 'latest'"
+//	@Success		200		{object}	calm.Architecture
+//	@Failure		404		{string}	string	"no scenario of that name and tag"
+//	@Failure		422		{string}	string	"the stored document is not a scenario the visualizers can read"
+//	@Failure		501		{string}	string	"this store holds no scenarios in the content store"
+//	@Failure		503		{string}	string	"the store does not answer: retry"
+//	@Router			/scenarios/{name}/{tag}/calm [get]
+func (s *Server) handleScenarioCalm(w http.ResponseWriter, r *http.Request) {
+	if s.specs == nil {
+		http.Error(w, "no content store is configured", http.StatusServiceUnavailable)
+		return
+	}
+	reader, ok := s.specs.(manager.ScenarioReader)
+	if !ok {
+		http.Error(w, "this store holds no scenarios in the content store", http.StatusNotImplemented)
+		return
+	}
+	name := fluxmsg.SubjectToken(r.PathValue("name"))
+	content, err := reader.LoadScenario(r.Context(), name, r.PathValue("tag"))
+	if err != nil {
+		s.writeError(w, err, err.Error(), scenarioReadStatus(err))
+		return
+	}
+	// A stored document was checked on upload, so a document the visualizers
+	// cannot read is a fault of the document, not of the server.
+	s.writeCalm(w, content, "the scenario "+name+":"+r.PathValue("tag"), http.StatusUnprocessableEntity)
+}
+
+// writeCalm writes a scenario document as a CALM architecture. what names the
+// scenario in an error, and failed is the status of a document that cannot be
+// described.
+func (s *Server) writeCalm(w http.ResponseWriter, content []byte, what string, failed int) {
 	sc, notes, err := topology.ParseScenario(content)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("cannot describe the active scenario: %v", err), http.StatusInternalServerError)
+		http.Error(w, fmt.Sprintf("cannot describe %s: %v", what, err), failed)
 		return
 	}
 	arch, problems, err := calm.Generate(sc, s.gearManifests())
 	if err != nil {
-		http.Error(w, fmt.Sprintf("cannot describe the active scenario: %v", err), http.StatusInternalServerError)
+		http.Error(w, fmt.Sprintf("cannot describe %s: %v", what, err), failed)
 		return
 	}
 	if all := append(notes, problems...); len(all) > 0 {

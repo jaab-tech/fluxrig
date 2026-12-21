@@ -13,11 +13,13 @@ Suite Setup       Setup CoatCheck Suite
 Suite Teardown    Teardown CoatCheck Suite
 
 *** Variables ***
-${MIXER_PORT}      8090
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${MIXER_PORT}      ${{ str(8090 + int($PORT_OFFSET)) }}
 ${WORK_DIR}        ${EMPTY}
 ${ISO_HOST}        localhost
-${ISO_PORT}        8583
-${ECHO_PORT}       54321
+${ISO_PORT}        ${{ str(8583 + int($PORT_OFFSET)) }}
+${ECHO_PORT}       ${{ str(54321 + int($PORT_OFFSET)) }}
 
 # Timelines (in seconds)
 ${T0_START}        0     # Worker 1 Start
