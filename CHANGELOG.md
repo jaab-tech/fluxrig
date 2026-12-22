@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Version | Date | Status | Summary |
 | :--- | :--- | :--- | :--- |
+| [v0.19.1](#v0191) | 2026-12-22 | Delivered |  |
 | [v0.19.0](#v0190) | 2026-12-21 | Delivered |  |
 | [v0.18.0](#v0180) | 2026-12-14 | Delivered |  |
 | [v0.17.1](#v0171) | 2026-12-08 | Delivered | A Mixer that lost its trail no longer writes over the copy in its sink, and nats-server 2.15.3 fixes a queue subscription weight amplification and two races |
@@ -36,6 +37,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | [v0.7.1](#v071) | 2026-08-10 | Delivered | ISO 8583 TLV length hardening |
 | [v0.7.0](#v070) | 2026-08-01 | Delivered | Payment switch: Conductor gear, gear manifests, ISO 8583 TLS |
 
+
+## [v0.19.1] - 2026-12-22 {#v0191}
+
+### Added
+
+### Fixed
+
+- **The refusals of `api.read_session_max_requests` are logged.** A read
+  session over the cap got 429 and the log said nothing. The Mixer logs the
+  first refusal at once, then at most one line a minute with the count since
+  the line before. The line names no session.
+- **A read session gets 404 for a path outside the API that the Mixer does
+  not serve.** It got 403, so the `/favicon.ico` that a browser asks for by
+  itself showed as a refusal. Under `/api/`, a reader still gets 403 for any
+  route it may not call.
+- **A tap request to a Rack that is not connected logs at debug.** After a
+  restart of the Mixer, Studio renews its taps before the Racks reconnect,
+  and each renewal logged a warning. A connected Rack that does not answer
+  in time still logs one.
+- **`fluxrig check` no longer names port 8090 in its Mixer API line.** The
+  line shows the address it checks.
 
 ## [v0.19.0] - 2026-12-21 {#v0190}
 
@@ -1394,7 +1416,8 @@ The payment-switch release: the **Conductor** transaction switch, a manifest sys
 - **Snake Protocol**: Secure tunneling implementation for Rack-to-Mixer connectivity.
 - **FluxMsg**: Canonical JSON schema for inter-gear communication.
 
-[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.19.1...HEAD
+[v0.19.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.19.1
 [v0.19.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.19.0
 [v0.18.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.18.0
 [v0.17.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.17.1

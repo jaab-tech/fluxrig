@@ -342,9 +342,13 @@ class ProcessKeywords:
             
         cmd = [bin_path, "check", "-c", config_file]
         logger.info(f"Running Check: {' '.join(cmd)}")
-        
+        # A Rack config names the bus and not the Mixer API, so check would
+        # probe the usual port. The suite's Mixer listens on the moved one.
+        env = os.environ.copy()
+        env.setdefault("FLUXRIG_API_URL", f"http://localhost:{shifted_port(8090)}")
+
         try:
-            output = subprocess.check_output(cmd, stderr=subprocess.STDOUT, cwd=work_dir).decode()
+            output = subprocess.check_output(cmd, stderr=subprocess.STDOUT, cwd=work_dir, env=env).decode()
             logger.info(output)
             if "FAIL" in output:
                  raise AssertionError(f"fluxrig Check Failed:\n{output}")

@@ -145,7 +145,7 @@ func checkNATS(timeout time.Duration) bool {
 }
 
 func checkAPI(timeout time.Duration) bool {
-	fmt.Printf("%-25s ", "Mixer API (8090)")
+	fmt.Printf("%-25s ", "Mixer API")
 	url := os.Getenv("FLUXRIG_API_URL")
 	if url == "" {
 		url = "http://localhost:8090"
