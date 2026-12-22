@@ -260,7 +260,15 @@ func (s *Server) tapRequest(ctx context.Context, w http.ResponseWriter, rack str
 	defer cancel()
 	msg, err := s.ctrlNC.RequestWithContext(reqCtx, tap.CtrlSubject(rack), data)
 	if err != nil {
-		if errors.Is(err, nats.ErrNoResponders) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, nats.ErrTimeout) {
+		if errors.Is(err, nats.ErrNoResponders) {
+			// The Rack is not connected: after a restart of the Mixer, the
+			// sessions of Studio renew their taps before the Racks are back.
+			// The registry shows a Rack that is away, so this is no warning.
+			slog.Debug("tap: the Rack is not connected", "rack", rack, "op", req.Op, "gear", req.Gear, "port", req.Port)
+			http.Error(w, fmt.Sprintf("Rack %q did not answer the tap request", rack), http.StatusGatewayTimeout)
+			return tap.Reply{}, false
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, nats.ErrTimeout) {
 			slog.Warn("tap: the Rack did not answer", "rack", rack, "op", req.Op, "gear", req.Gear, "port", req.Port, "error", err)
 			http.Error(w, fmt.Sprintf("Rack %q did not answer the tap request", rack), http.StatusGatewayTimeout)
 			return tap.Reply{}, false

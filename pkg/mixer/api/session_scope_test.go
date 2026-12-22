@@ -128,6 +128,13 @@ func TestReadSessionReachesOnlyTheReadRoutes(t *testing.T) {
 		require.Equal(t, http.StatusForbidden, rec.Code, "%s %s is closed to a reader", c.method, c.path)
 	}
 
+	// Outside the API, a path the Mixer does not serve answers 404, as it does
+	// to a token: a browser asks for /favicon.ico by itself.
+	for _, path := range []string{"/favicon.ico", "/robots.txt"} {
+		rec := sh.do(call{method: "GET", path: path, cookie: reader})
+		require.Equal(t, http.StatusNotFound, rec.Code, "GET %s is not a refusal", path)
+	}
+
 	require.Equal(t, "read", sh.do(call{method: "GET", path: "/ext-scope/open", cookie: reader}).Body.String(),
 		"an extension route that a reader may call learns the scope")
 	require.Equal(t, http.StatusForbidden, sh.do(call{method: "GET", path: "/ext-scope/closed", cookie: reader}).Code,
@@ -313,4 +320,21 @@ func TestReadSessionRequestsAreCapped(t *testing.T) {
 	close(held)
 	require.Equal(t, http.StatusOK, <-done)
 	require.Equal(t, http.StatusOK, sh.do(call{method: "GET", path: "/api/v1/racks", cookie: reader}).Code, "the place is given back")
+}
+
+// The refusals of the in-flight cap are logged at most once an interval:
+// the first at once, then the count since the line before.
+func TestRefusalCountLogsOnceAnInterval(t *testing.T) {
+	var c refusalCount
+	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	n, log := c.note(t0, time.Minute)
+	require.True(t, log, "the first refusal is logged")
+	require.Equal(t, 1, n)
+	for i := 1; i <= 3; i++ {
+		_, log = c.note(t0.Add(time.Duration(i)*time.Second), time.Minute)
+		require.False(t, log, "within the interval nothing is logged")
+	}
+	n, log = c.note(t0.Add(time.Minute), time.Minute)
+	require.True(t, log, "the interval has passed")
+	require.Equal(t, 4, n, "the line counts the refusals since the line before")
 }

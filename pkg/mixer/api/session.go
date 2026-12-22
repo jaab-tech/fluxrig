@@ -618,7 +618,13 @@ func (s *Server) hasValidBearer(r *http.Request) bool {
 // A refusal of a read session is not recorded in the audit trail: a reader
 // may be anyone who signed in, and a record for each refusal would let them
 // fill the trail.
-func (s *Server) sessionAuth(next http.Handler, readable func(*http.Request) bool) http.Handler {
+//
+// A read session that asks for a path outside the API that the Mixer does
+// not serve gets the answer a token gets, 404, not 403: a browser asks for
+// /favicon.ico on its own, and a 403 there reads as a refusal. unrouted
+// reports such a request and returns the handler of that answer; nil checks
+// nothing.
+func (s *Server) sessionAuth(next http.Handler, readable func(*http.Request) bool, unrouted func(*http.Request) (http.Handler, bool)) http.Handler {
 	bearer := s.authMiddleware(next)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if sess, ok := s.liveSession(r); ok && !s.hasValidBearer(r) {
@@ -627,12 +633,23 @@ func (s *Server) sessionAuth(next http.Handler, readable func(*http.Request) boo
 				return
 			}
 			if sess.Scope != ScopeWrite && (readable == nil || !readable(r)) {
+				if unrouted != nil {
+					if h, ok := unrouted(r); ok {
+						h.ServeHTTP(w, r)
+						return
+					}
+				}
 				http.Error(w, "this session can only read, and this route is not open to a reader", http.StatusForbidden)
 				return
 			}
 			if sess.Scope == ScopeRead {
-				release, ok := s.inflight.acquire(sessionCookieValue(r), s.readSessionMaxRequests())
+				limit := s.readSessionMaxRequests()
+				release, ok := s.inflight.acquire(sessionCookieValue(r), limit)
 				if !ok {
+					if n, log := s.inflightRefusals.note(time.Now(), inflightRefusalLogEvery); log {
+						slog.Warn("Read sessions were refused: each had as many requests open as api.read_session_max_requests allows",
+							"flux.limit", limit, "flux.refused", n)
+					}
 					w.Header().Set("Retry-After", "1")
 					http.Error(w, "this session has as many requests open as the Mixer allows", http.StatusTooManyRequests)
 					return
@@ -659,6 +676,34 @@ func (s *Server) readSessionMaxRequests() int {
 		return 0
 	}
 	return s.cfg.API.ReadSessionMaxRequests
+}
+
+// inflightRefusalLogEvery is how often the refusals of the in-flight cap
+// are logged at most. A reader can send many requests at once, and a line for
+// each would fill the log.
+const inflightRefusalLogEvery = time.Minute
+
+// refusalCount counts refusals for a log that names them at most once each
+// interval: the first refusal is logged at once, and a later line gives the
+// count since the line before it.
+type refusalCount struct {
+	mu     sync.Mutex
+	logged time.Time
+	count  int
+}
+
+// note counts one refusal at now. It returns the count to log, and false
+// while the last line is less than every old.
+func (c *refusalCount) note(now time.Time, every time.Duration) (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.count++
+	if !c.logged.IsZero() && now.Sub(c.logged) < every {
+		return 0, false
+	}
+	n := c.count
+	c.count, c.logged = 0, now
+	return n, true
 }
 
 // inflight counts the requests that each read session has open on this

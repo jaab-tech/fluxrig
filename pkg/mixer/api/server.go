@@ -93,6 +93,8 @@ type Server struct {
 	recordMetrics *record.Metrics
 	// inflight counts the open requests of each read session.
 	inflight inflight
+	// inflightRefusals counts the refusals of the in-flight cap for the log.
+	inflightRefusals refusalCount
 	// signin limits the sign-in attempts of POST /api/v1/session.
 	signin *signinLimit
 
@@ -221,7 +223,7 @@ func (s *Server) Handler() http.Handler {
 	// The whole API takes the bearer token or a browser session. A write made
 	// with a session must also send the console header, and a read session
 	// reaches only readRoutes.
-	outer.Handle("/", s.sessionAuth(mux, readableBy(readRoutes)))
+	outer.Handle("/", s.sessionAuth(mux, readableBy(readRoutes), unroutedBy(mux)))
 	return outer
 }
 
@@ -345,6 +347,19 @@ func readableBy(patterns []string) func(*http.Request) bool {
 	return func(r *http.Request) bool {
 		_, pattern := allow.Handler(r)
 		return pattern != ""
+	}
+}
+
+// unroutedBy reports a request outside /api/ that mux has no route for, with
+// the handler of mux's own answer to it. Under /api/ a reader keeps getting
+// 403 for any route it may not call, one that does not exist included.
+func unroutedBy(mux *http.ServeMux) func(*http.Request) (http.Handler, bool) {
+	return func(r *http.Request) (http.Handler, bool) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			return nil, false
+		}
+		h, pattern := mux.Handler(r)
+		return h, pattern == ""
 	}
 }
 

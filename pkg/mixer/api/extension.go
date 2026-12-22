@@ -124,7 +124,7 @@ func (s *Server) mountExtensions(mux *http.ServeMux, api http.Handler) {
 				h = rt.Handler
 			case AuthSession:
 				read := rt.Read
-				h = s.sessionAuth(rt.Handler, func(*http.Request) bool { return read })
+				h = s.sessionAuth(rt.Handler, func(*http.Request) bool { return read }, nil)
 			default:
 				h = s.authMiddleware(rt.Handler)
 			}
