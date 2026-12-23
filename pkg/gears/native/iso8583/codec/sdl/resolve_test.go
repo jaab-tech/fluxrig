@@ -135,6 +135,18 @@ func TestSpecWithADanglingReferenceIsRejected(t *testing.T) {
 			body: "    0: {name: MTI}\n  x-fluxrig-simulation:\n    \"0200\":\n      39: {choose: {from: response_code, weights: {\"99\": 5}}}\n",
 			want: `weights the value "99"`,
 		},
+		"a generator choice with a weight below zero": {
+			body: "    0: {name: MTI}\n  x-fluxrig-simulation:\n    \"0200\":\n      3: {choose: [{value: \"000000\", weight: -1}]}\n",
+			want: "has the weight -1, which is below zero",
+		},
+		"a generator choice with no value": {
+			body: "    0: {name: MTI}\n  x-fluxrig-simulation:\n    \"0200\":\n      3: {choose: [{weight: 2}]}\n",
+			want: "choice 1 has no value",
+		},
+		"a responder answering with a choice": {
+			body: "    39: {name: RC}\n  x-fluxrig-simulation:\n    responder:\n      default:\n        39: {choose: [{value: \"00\"}, {value: \"05\"}]}\n",
+			want: "a responder answers with one value",
+		},
 		"a traffic mix generating a message outside the catalog": {
 			body: "    0: {name: MTI}\n  x-fluxrig-simulation:\n    mix:\n    - {use: \"9999\", weight: 1}\n",
 			want: `generates "9999", which is not in the catalog`,

@@ -22,6 +22,14 @@ chains them, and a control plane orchestrates the chains across your sites over
 NATS JetStream. Payments come first, it is already useful for other protocols,
 and Robot Framework tests it. Apache 2.0, written in Go.
 
+**See it running.** [demo.fluxrig.org](https://demo.fluxrig.org) turns each new
+Bitcoin transaction into ISO 8583 messages that a switch and an issuer exchange.
+You read the topology, the traffic, every decoded message, the scenario and the
+specs in fluxrig Studio, which is part of
+[fluxrig-ent](https://github.com/jaab-tech/fluxrig-ent). The demo only reads, and
+you sign in with Google or a link by email. The
+[showcase tutorial](https://fluxrig.org/docs/tutorials/showcase) walks through it.
+
 ## A flow is a chain of blocks
 
 Each block does one job. Chain blocks in YAML to build a flow, and swap a block to

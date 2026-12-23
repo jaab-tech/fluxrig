@@ -301,20 +301,16 @@ func (g *Gear) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Flux
 const mtiClassLen = 2
 
 func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
-	if g.moovSpec == nil {
-		return "", nil, fmt.Errorf("moovSpec not initialized")
+	isoMsg, err := g.unpack(msg)
+	if err != nil {
+		return "", nil, err
 	}
-	isoMsg := iso8583.NewMessage(g.moovSpec)
-	if isoMsg == nil {
-		return "", nil, fmt.Errorf("failed to create isoMsg from moovSpec")
-	}
-	// Panic recovery for the rest of this function (Unpack has its own recovery
-	// below, closer to the panic). A named error return, set here, is required:
-	// with unnamed returns a recovered panic falls through to the zero values
-	// ("", nil, nil), which is exactly the "panic reads as a successful decode"
-	// bug 4c9d2b6 fixed for Unpack, reopened one function-scope out for any
-	// panic in the field-extraction loop below (a malformed spec, a nil bitmap
-	// edge case, a future moov-io change).
+	// Panic recovery for the field extraction. A named error return, set here,
+	// is required: with unnamed returns a recovered panic falls through to the
+	// zero values ("", nil, nil), which is exactly the "panic reads as a
+	// successful decode" bug 4c9d2b6 fixed for Unpack, reopened one
+	// function-scope out for any panic in the field-extraction loop (a
+	// malformed spec, a nil bitmap edge case, a future moov-io change).
 	defer func() {
 		if r := recover(); r != nil {
 			g.logger.Error("decode panic recovered",
@@ -324,23 +320,40 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 			err = fmt.Errorf("panic during decode: %v", r)
 		}
 	}()
-	// Panic recovery for Unpack. A panic must become the unpack error: leaving
-	// unpackErr at its zero value would let the caller treat a message that
-	// paniced mid-parse as successfully decoded.
-	var unpackErr error
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				g.logger.Error("unpack panic recovered", "panic", r, "raw_payload_len", len(msg.RawPayload), "stack", string(debug.Stack()))
-				unpackErr = fmt.Errorf("panic during unpack: %v", r)
-			}
-		}()
-		unpackErr = isoMsg.Unpack(msg.RawPayload)
-	}()
-	if unpackErr != nil {
-		return "", nil, fmt.Errorf("unpack failed: %w", unpackErr)
-	}
+	mti, present := g.fill(isoMsg, msg, nil)
+	return mti, present, nil
+}
 
+// unpack reads the raw payload of msg with the spec. On an error it still
+// returns the message, which holds the MTI, the bitmap and the fields read
+// before the one that failed: an inspection lays those out.
+func (g *Gear) unpack(msg *fluxmsg.FluxMsg) (isoMsg *iso8583.Message, err error) {
+	if g.moovSpec == nil {
+		return nil, fmt.Errorf("moovSpec not initialized")
+	}
+	isoMsg = iso8583.NewMessage(g.moovSpec)
+	if isoMsg == nil {
+		return nil, fmt.Errorf("failed to create isoMsg from moovSpec")
+	}
+	// Panic recovery for Unpack. A panic must become the unpack error: leaving
+	// it at its zero value would let the caller treat a message that paniced
+	// mid-parse as successfully decoded.
+	defer func() {
+		if r := recover(); r != nil {
+			g.logger.Error("unpack panic recovered", "panic", r, "raw_payload_len", len(msg.RawPayload), "stack", string(debug.Stack()))
+			err = fmt.Errorf("unpack failed: panic during unpack: %v", r)
+		}
+	}()
+	if unpackErr := isoMsg.Unpack(msg.RawPayload); unpackErr != nil {
+		return isoMsg, fmt.Errorf("unpack failed: %w", unpackErr)
+	}
+	return isoMsg, nil
+}
+
+// fill copies the fields of an unpacked message into msg, under their numbers
+// and aliases, with their parts. keep, when set, limits it to the fields it
+// accepts; the MTI is always copied. It returns the MTI and the fields copied.
+func (g *Gear) fill(isoMsg *iso8583.Message, msg *fluxmsg.FluxMsg, keep func(id int) bool) (string, []int) {
 	mti, _ := isoMsg.GetString(0)
 	mti = fixedWidth(isoMsg.GetField(0), mti)
 	if len(mti) > 0 {
@@ -353,12 +366,15 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 	bitmap := isoMsg.Bitmap()
 	if bitmap == nil {
 		g.logger.Warn("decode: bitmap is nil, cannot iterate fields")
-		return mti, presentFields, nil
+		return mti, presentFields
 	}
 
 	// Bitmap starts at field 1, but MTI is field 0
 	for i := 0; i <= 128; i++ {
 		if i > 0 && !bitmap.IsSet(i) {
+			continue
+		}
+		if keep != nil && i > 0 && !keep(i) {
 			continue
 		}
 
@@ -443,7 +459,7 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 
 	g.preserveUnknownTags(isoMsg, msg)
 
-	return mti, presentFields, nil
+	return mti, presentFields
 }
 
 // patchMoovSpecForDecode makes the compiled spec safe to pack and unpack.
@@ -778,7 +794,7 @@ func gearAttrsFor(name, dir string) []attribute.KeyValue {
 // -- an operator who chose to drop bad messages does not get a different answer
 // because this one was well formed and wrong rather than malformed.
 func (g *Gear) applyRules(ctx context.Context, msg *fluxmsg.FluxMsg, mti, dir string, gearAttrs []attribute.KeyValue) error {
-	violations := g.validator.Validate(subject{mti: mti, msg: msg})
+	violations := g.validator.Validate(subject{mti: mti, msg: msg, parts: g.positionalParts})
 	if len(violations) == 0 {
 		return nil
 	}

@@ -218,3 +218,58 @@ func TestTheManifestDeclaresWhatTheCodeActuallyDoes(t *testing.T) {
 		require.NoError(t, err, "the manifest offers validation %q and the gear refuses it", mode)
 	}
 }
+
+// A part's closed set is applied to decoded traffic. DE 3 is held as one value
+// with three positional parts, so this proves the part is cut from what the
+// codec decoded, not only from a value written by hand.
+func TestAPartOutsideItsClosedSetIsRejectedOnTheWire(t *testing.T) {
+	g := initGear(t, "validating.yaml", map[string]any{
+		"validation": ValidationEnforce,
+		"on_error":   "kill", // the error comes back, so its text can be read
+	})
+	request := func(proc string) []byte {
+		return packed(t, g, "0200", map[int]string{
+			2: "4111111111111111", 3: proc, 4: "000000010000", 11: "000001",
+		})
+	}
+
+	_, err := processed(t, g, request("012000"))
+	require.NoError(t, err, "a processing code whose parts are all listed was rejected")
+
+	_, err = processed(t, g, request("990000"))
+	require.Error(t, err, "a transaction type outside its closed set was accepted")
+	require.Contains(t, err.Error(), "DE 3.1")
+	require.Contains(t, err.Error(), "Transaction type")
+}
+
+// The reference spec accepts its own traffic. DE 22 is three digits on the
+// wire, the entry mode and then the PIN entry capability, and its rules read the
+// entry mode as the part field(22.1). Decoded, the element is "901", never
+// "90", so a rule or a value set on the whole element would judge every real
+// request wrong.
+func TestTheReferenceSpecReadsTheEntryModeOfDecodedTraffic(t *testing.T) {
+	g := initGear(t, "../../../../../../../examples/specs/iso8583-v87-ascii.yaml", map[string]any{
+		"validation": ValidationEnforce,
+		"on_error":   "kill", // the error comes back, so its text can be read
+	})
+	request := func(entry string) []byte {
+		return packed(t, g, "0200", map[int]string{
+			2: "4111111111111111", 3: "000000", 4: "000000010000", 7: "0906120000",
+			11: "000001", 22: entry, 35: "4111111111111111=2812101", 41: "TERM0001",
+			42: "MERCHANT0000001", 49: "858",
+		})
+	}
+
+	_, err := processed(t, g, request("901"))
+	require.NoError(t, err, "a magnetic stripe request the reference spec describes was rejected")
+
+	// A chip read makes DE 55 mandatory, and this request carries none.
+	_, err = processed(t, g, request("051"))
+	require.Error(t, err, "a chip read with no chip data was accepted")
+	require.Contains(t, err.Error(), "DE 55")
+	require.Contains(t, err.Error(), "field(22.1)")
+
+	_, err = processed(t, g, request("991"))
+	require.Error(t, err, "an entry mode outside its closed set was accepted")
+	require.Contains(t, err.Error(), "DE 22.1")
+}

@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Version | Date | Status | Summary |
 | :--- | :--- | :--- | :--- |
+| [v0.20.0](#v0200) | 2026-12-23 | Delivered |  |
 | [v0.19.1](#v0191) | 2026-12-22 | Delivered |  |
 | [v0.19.0](#v0190) | 2026-12-21 | Delivered |  |
 | [v0.18.0](#v0180) | 2026-12-14 | Delivered |  |
@@ -37,6 +38,135 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | [v0.7.1](#v071) | 2026-08-10 | Delivered | ISO 8583 TLV length hardening |
 | [v0.7.0](#v070) | 2026-08-01 | Delivered | Payment switch: Conductor gear, gear manifests, ISO 8583 TLS |
 
+
+## [v0.20.0] - 2026-12-23 {#v0200}
+
+### Added
+
+- **A spec's responder rules are loaded and checked.** The rules under
+  `x-fluxrig-simulation.responder.rules` were never read, so the reference
+  spec's two cases (over the limit, expired card) did nothing and nothing
+  checked them. The load now reads them in order and refuses a rule whose
+  condition does not parse or reads an undeclared field, that sets an
+  undeclared field or draws from a set, or whose delay is not a duration. The
+  protocol reference lists each rule beside the element it sets. A responder
+  uses them when its own configuration writes no rules.
+
+- **An ISO 8583 client can wait for its upstream at start.** A scenario starts
+  its gears together, so a client can be asked to send before the upstream it
+  dials is listening, and each of those sends failed with "client not
+  connected". `io_iso8583` gains `start_wait`: a send that arrives before the
+  client's first connection waits for it, up to that long after the gear
+  starts. After the window, and after the first connection, a send with no
+  connection fails at once as before, so an upstream that never comes up, or
+  one that drops later, does not hold the messages behind it. The default is
+  `0s`, which keeps the current behaviour. A server refuses the setting.
+- **An ISO 8583 frame can be read with a spec outside any scenario.**
+  `codec.Inspect` reads one frame with a spec as a decoding codec would and
+  returns what a tap shows for it, where the MTI, the bitmap and each field sit
+  in the frame, how many bytes the spec left unread, and the rules of the spec
+  that the message breaks. Sensitive values stay masked unless clear values are
+  asked for. A frame the spec cannot read whole is laid out up to the element
+  where reading stopped, which the inspection names with its offset and the
+  reason, and the rest of the frame is counted as unread. It is the base of a
+  decoder in which a person pastes a message. `codec.Compile` reads a spec
+  once for many frames: `Spec.Inspect` then reads a frame without parsing the
+  spec again, from any number of goroutines.
+  `codec.Pack` goes the other way: it builds the frame of a message written as
+  JSON, the document a decoded message gives back, and refuses a field name the
+  spec does not know.
+- **An extension can tell browser sessions apart.** `api.SessionRef` returns
+  the reference of the session behind a request, the short hash the audit trail
+  names, so an extension can limit how often each session calls a route.
+- **An extension can tell what protocol a spec is for.** `api.ArtefactKind`
+  returns the kind the spec list shows (`iso8583`, `iso20022`, `translation` or
+  `data`), so an extension applies the same rule as the store.
+
+### Fixed
+
+- **A read session cannot fill the audit trail.** A write sent with a read
+  session and no `X-Fluxrig-Console` header was refused, and each refusal
+  was recorded in the audit trail. Anyone who signed in for a read session
+  could fill the trail that way. The refusal of a read session is no longer
+  recorded; the refusal of a write session still is.
+- **A condition that YAML reads as a tag is refused at load.** An unquoted
+  `when: !present(55)` is a YAML tag followed by nothing. It decoded to an
+  empty condition without an error, and the rule then applied to every
+  message. The load now refuses a `when` or an `assert` that YAML does not
+  read as text, gives the line, and shows the quoted form.
+- **NOTICE no longer counts the modules of the lean build.** The count was
+  stale. The statement that every module of that build is permissive still
+  holds for the Rack and the Mixer.
+- **A part's closed value set is enforced.** With `validation` on, the codec
+  checked the closed value set of an element and never those of its parts, so
+  the reference spec's DE 3 accepted any transaction type and any account type.
+  A part's closed set is now checked wherever the element's own rule applies. A
+  TLV part is read by its tag. A positional part is read where the spec's wire
+  section places it, one group at a time for a layout that repeats. The
+  violation names the part, as in `DE 3.1`, and withholds the value as every
+  violation does. A part the message does not carry, or that a short value
+  does not reach, is not checked.
+- **The first rule whose condition holds decides an element.** The
+  documentation says the first matching entry of a field's `messages` wins,
+  and the validator applied every matching entry instead. An element with a
+  conditional rule and a default after it was judged by both: a spec that makes
+  DE 55 mandatory on a chip read and forbidden otherwise rejected a chip read
+  that carried it. The entries after the first match are now skipped.
+- **A field with positional parts keeps its own encoding.** A spec that splits a
+  field into positional parts without making it a Composite, as the reference
+  spec does with DE 3 (processing code) and DE 54 (additional amounts), compiled
+  that field with no encoding: Moov reads `enc` only from a field with no
+  subfields. The codec filled the gap with ASCII, so a BCD field with parts
+  read wrongly, and any other program that packed with the spec as compiled
+  failed on it. The field now compiles with the encoding the spec declares, and
+  Moov packs and reads it without help. The parts still mark where each value
+  sits, and a short processing code is still padded as before.
+- **A positional Composite packs each part with its own encoding.** Packing
+  assumed BCD, so an ASCII Composite went out as packed digits. A value that
+  does not fill the parts exactly is now refused with the reason.
+- **A repeating group cannot be declared a Composite.** Moov reads a
+  composite's parts once, so a field with `repeat` declared as `type: Composite`
+  could not read a second group. The spec is now refused at load, and a repeating
+  field keeps its own type.
+- **A TLV composite reads BER-TLV.** A part of a `layout: tlv` composite that
+  declares no prefix compiled with a fixed ASCII length and the encoding of
+  the field around it, so each value went out with no BER length, and EMV data
+  from a chip did not read. A TLV part is now bytes behind its BER length
+  unless it declares otherwise, and the field's encoding no longer reaches it.
+- **The reference spec is `iso8583-v87-ascii:v3.1.2`.** DE 55 declares its
+  three EMV tags as bytes behind their BER length: 9F02 (6 bytes), 5F2A
+  (2 bytes) and 9F36 (2 bytes). 9F02 and 5F2A are numeric in EMV and packed
+  two digits to a byte, so they read as hex: 5F2A `0840` is 840, USD. 5F2A no
+  longer names its value from ISO 4217, whose codes have three digits. The
+  examples, the tests and the API examples name v3.1.2. v3.1.1 still loads,
+  but it declares 9F02 and 5F2A as numbers, which BER-TLV does not carry, so
+  its DE 55 does not read chip data with this release or an earlier one: a
+  scenario that carries DE 55 should name v3.1.2.
+- **The reference spec reads DE 22 as three digits.** DE 22 is the PAN entry
+  mode in its first two digits and the PIN entry capability in the third, and
+  the codec keeps the width it reads: a request carries "051" or "901". The
+  spec gave the whole element two-digit codes, so with `validation` on it
+  flagged every real 0100 and 0200, and its rules on the entry mode, which make
+  DE 55 mandatory on a chip read and forbidden on a stripe read and DE 52
+  mandatory on a manual entry, never applied. v3.1.2 declares the two parts,
+  puts the closed entry-mode set on the first, and its rules read
+  `field(22.1)`. The telemetry dimension is `22.1`. Its generator writes one
+  example of chip data in DE 55, which a generator that applies the rules
+  writes on chip reads only.
+- **A rule can read a positional part of decoded traffic.** A field with
+  positional parts that is not a composite, such as DE 3 or DE 22, holds its
+  parts only in its whole value, so `field(22.1)` read nothing on decoded
+  traffic and a rule on it never applied. The codec now cuts the part from the
+  whole value where the spec places it, for `when` conditions and `checks`.
+- **A generator choice can list whole values.** `choose:` followed by entries
+  of `value`, `weight` and `note` draws one value, a literal or a macro, by
+  weight; an entry with no weight counts as 1. The reference spec wrote its
+  0100 card numbers this way, and the loader did not read the list, so no
+  generator could draw from it. The reference spec now also writes DE 3 and
+  DE 22 as whole values: a draw from a set that names only the first part
+  went out padded into the wrong part ("01", a cash withdrawal, as "000001").
+  A choice with a negative weight or no value is refused at load, and so is a
+  list on a responder, which answers with one value.
 
 ## [v0.19.1] - 2026-12-22 {#v0191}
 
@@ -1416,7 +1546,8 @@ The payment-switch release: the **Conductor** transaction switch, a manifest sys
 - **Snake Protocol**: Secure tunneling implementation for Rack-to-Mixer connectivity.
 - **FluxMsg**: Canonical JSON schema for inter-gear communication.
 
-[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.20.0...HEAD
+[v0.20.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.0
 [v0.19.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.19.1
 [v0.19.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.19.0
 [v0.18.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.18.0

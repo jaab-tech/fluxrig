@@ -35,8 +35,8 @@ func gearSpecServer(t *testing.T, spec []byte) http.Handler {
 	active := &registry.Scenario{
 		Meta: registry.ScenarioMeta{Name: "s", Version: "1.0.0"},
 		Gears: []registry.GearSpec{
-			{Name: "by-ref", Type: "codec_iso8583", Config: map[string]any{"spec_path": "iso8583-v87-ascii:v3.1.1"}},
-			{Name: "by-alias", Type: "codec_iso8583", Config: map[string]any{"spec": "iso8583-v87-ascii:v3.1.1"}},
+			{Name: "by-ref", Type: "codec_iso8583", Config: map[string]any{"spec_path": "iso8583-v87-ascii:v3.1.2"}},
+			{Name: "by-alias", Type: "codec_iso8583", Config: map[string]any{"spec": "iso8583-v87-ascii:v3.1.2"}},
 			{Name: "by-file", Type: "codec_iso8583", Config: map[string]any{"spec_path": "specs/iso.yaml"}},
 			{Name: "outside", Type: "codec_iso8583", Config: map[string]any{"spec_path": "../secret.yaml"}},
 			{Name: "absolute", Type: "codec_iso8583", Config: map[string]any{"spec_path": "/etc/passwd.yaml"}},

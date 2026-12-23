@@ -19,7 +19,7 @@ import (
 //
 // On the fluxMsg such a field's value is its digits, the parts read in order, so a
 // reader sees "010000" and not packed bytes. Encoding takes the digits back and
-// packs them with the BCD the parts declare.
+// packs each part with the encoding it declares.
 
 // isPositionalComposite reports whether a message or spec field is a positional
 // composite.
@@ -60,30 +60,53 @@ func positionalDigits(c *field.Composite) (string, error) {
 	return b.String(), nil
 }
 
-// packDigitsBCD packs a digit string two digits to a byte, left-padding an odd
-// count with a zero, as BCD does.
-func packDigitsBCD(digits string) ([]byte, error) {
-	for _, r := range digits {
-		if r < '0' || r > '9' {
-			return nil, fmt.Errorf("positional value %q is not digits", digits)
+// packPositional writes a positional composite's value as its parts' bytes, the
+// form Composite.SetBytes reads back: each part takes its own length of the value
+// and packs it with its own encoding, so a BCD part packs two digits to a byte and
+// an ASCII part carries them as they are.
+func packPositional(spec field.Field, value string) ([]byte, error) {
+	subs := spec.Spec().Subfields
+	keys := make([]int, 0, len(subs))
+	for k := range subs {
+		n, err := strconv.Atoi(k)
+		if err != nil {
+			return nil, fmt.Errorf("positional part %q is not numbered", k)
 		}
+		keys = append(keys, n)
 	}
-	if len(digits)%2 == 1 {
-		digits = "0" + digits
+	sort.Ints(keys)
+
+	var out []byte
+	offset := 0
+	for _, n := range keys {
+		part := subs[strconv.Itoa(n)]
+		width := part.Spec().Length
+		if offset+width > len(value) {
+			return nil, fmt.Errorf("positional value %q is shorter than its parts: part %d needs %d more characters", value, n, offset+width-len(value))
+		}
+		inst := field.NewInstanceOf(part)
+		if err := inst.SetBytes([]byte(value[offset : offset+width])); err != nil {
+			return nil, fmt.Errorf("positional part %d: %w", n, err)
+		}
+		packed, err := inst.Pack()
+		if err != nil {
+			return nil, fmt.Errorf("positional part %d: %w", n, err)
+		}
+		out = append(out, packed...)
+		offset += width
 	}
-	out := make([]byte, len(digits)/2)
-	for i := range out {
-		out[i] = (digits[2*i]-'0')<<4 | (digits[2*i+1] - '0')
+	if offset != len(value) {
+		return nil, fmt.Errorf("positional value %q is longer than its parts, which take %d characters", value, offset)
 	}
 	return out, nil
 }
 
 // setField writes a value into a message field. A positional composite takes its
-// digits packed; every other field takes the value as it is.
+// parts packed; every other field takes the value as it is.
 func setField(isoMsg *iso8583.Message, spec *iso8583.MessageSpec, id int, value string) error {
 	if spec != nil {
 		if sf, ok := spec.Fields[id]; ok && isPositionalComposite(sf) {
-			packed, err := packDigitsBCD(value)
+			packed, err := packPositional(sf, value)
 			if err != nil {
 				return err
 			}

@@ -109,6 +109,25 @@ func stripSemantic(in map[string]any) (map[string]any, error) {
 		return nil, fmt.Errorf("composite declares layout %q with no parts", layout)
 	}
 
+	// A positional layout on a field that is not a Composite, such as a
+	// processing code a base declares as Numeric, keeps the field's own type and
+	// encoding. The parts only say where each one sits in the value: Moov packs
+	// and reads the field whole, so a short processing code is still padded the
+	// way the base says. Moving the encoding down to the parts, as a composite
+	// needs, left such a field with no encoding of its own, and a BCD field then
+	// read as ASCII once something filled the gap.
+	declared, _ := out["type"].(string)
+	if layout == "positional" && declared != "Composite" {
+		if partEnc != "" {
+			out["enc"] = partEnc
+		}
+	}
+	// A repeating group is one group of parts written up to `max` times. Moov
+	// reads a composite's parts once, so a repeating field cannot be one.
+	if _, repeats := subs["repeat"]; repeats && declared == "Composite" {
+		return nil, fmt.Errorf("a repeating %s layout cannot be type Composite: Moov reads the parts once; leave the field its own type", layout)
+	}
+
 	moovSubs := make(map[string]any, len(parts))
 	tag := map[string]any{"sort": "StringsByInt"}
 
@@ -145,7 +164,7 @@ func stripSemantic(in map[string]any) (map[string]any, error) {
 			if key == "" {
 				return nil, fmt.Errorf("tlv composite part has no tag")
 			}
-			moovSubs[key] = wirePart(part, partEnc, 0)
+			moovSubs[key] = wirePart(part, tlvPartDefaults, 0)
 		}
 	case "positional":
 		// Ordered slices of a fixed-width field. The document expresses each part
@@ -161,7 +180,7 @@ func stripSemantic(in map[string]any) (map[string]any, error) {
 			if !okF || !okT || to < from {
 				return nil, fmt.Errorf("positional part %d has no usable from/to range", i+1)
 			}
-			moovSubs[fmt.Sprint(i+1)] = wirePart(part, partEnc, to-from+1)
+			moovSubs[fmt.Sprint(i+1)] = wirePart(part, positionalPartDefaults(partEnc), to-from+1)
 		}
 	default:
 		return nil, fmt.Errorf("unsupported composite layout %q", layout)
@@ -172,11 +191,32 @@ func stripSemantic(in map[string]any) (map[string]any, error) {
 	return out, nil
 }
 
-// wirePart renders one composite part in Moov's vocabulary. Length and encoding
-// fall back to the values derived from the parent, since the document lets a
-// part omit what the composite already establishes.
-func wirePart(part map[string]any, parentEnc string, derivedLen int) map[string]any {
-	w := map[string]any{"type": "String", "prefix": "ASCII.Fixed"}
+// tlvPartDefaults are what a part of a BER-TLV composite is unless it says
+// otherwise: bytes, with the BER length in front of the value. A BER-TLV value
+// is bytes whatever the field around it carries, so the parent's encoding does
+// not reach these parts. A fixed ASCII prefix, the default of a positional
+// part, wrote each value with no length at all, and no peer reads that as
+// BER-TLV.
+var tlvPartDefaults = map[string]any{"type": "Binary", "enc": "Binary", "prefix": "BerTLV"}
+
+// positionalPartDefaults are what a part of a positional composite is unless it
+// says otherwise: a fixed-length string, in the encoding the composite declares.
+func positionalPartDefaults(parentEnc string) map[string]any {
+	d := map[string]any{"type": "String", "prefix": "ASCII.Fixed"}
+	if parentEnc != "" {
+		d["enc"] = parentEnc
+	}
+	return d
+}
+
+// wirePart renders one composite part in Moov's vocabulary. What the part does
+// not declare comes from the defaults of its layout, and its length from its
+// range when it has one.
+func wirePart(part map[string]any, defaults map[string]any, derivedLen int) map[string]any {
+	w := make(map[string]any, len(defaults)+3)
+	for k, v := range defaults {
+		w[k] = v
+	}
 	for k, v := range part {
 		switch k {
 		case "type", "length", "enc", "prefix", "padding":
@@ -186,9 +226,6 @@ func wirePart(part map[string]any, parentEnc string, derivedLen int) map[string]
 				w["description"] = s
 			}
 		}
-	}
-	if _, ok := w["enc"]; !ok && parentEnc != "" {
-		w["enc"] = parentEnc
 	}
 	if _, ok := w["length"]; !ok && derivedLen > 0 {
 		w["length"] = derivedLen
@@ -321,6 +358,44 @@ func WireDocument(data []byte, baseDir string) ([]byte, error) {
 		name = baseName
 	}
 	return yaml.Marshal(map[string]any{"name": name, "fields": out})
+}
+
+// keepPartedEncodings gives back the encoding of each field that has
+// positional parts and is not a Composite, such as a processing code. Moov's
+// importer reads `enc` only from a field with no subfields, so such a field
+// compiled with no encoding at all: Moov's own packer then failed on it, and
+// a gear that filled the gap with ASCII read a BCD field wrongly. The wire
+// document still names the encoding, so it is set here from there.
+func keepPartedEncodings(wire []byte, moovSpec *iso8583.MessageSpec) error {
+	var doc struct {
+		Fields map[string]struct {
+			Type      string         `yaml:"type"`
+			Enc       string         `yaml:"enc"`
+			Subfields map[string]any `yaml:"subfields"`
+		} `yaml:"fields"`
+	}
+	if err := yaml.Unmarshal(wire, &doc); err != nil {
+		return fmt.Errorf("read wire layer: %w", err)
+	}
+	for key, f := range doc.Fields {
+		if len(f.Subfields) == 0 || f.Type == "Composite" || f.Enc == "" {
+			continue
+		}
+		id, err := strconv.Atoi(key)
+		if err != nil {
+			return fmt.Errorf("wire field key %q is not a number", key)
+		}
+		compiled, ok := moovSpec.Fields[id]
+		if !ok || compiled == nil || compiled.Spec() == nil || compiled.Spec().Enc != nil {
+			continue
+		}
+		enc, ok := specs.EncodingsExtToInt[f.Enc]
+		if !ok {
+			return fmt.Errorf("wire field %d: unknown encoding %q", id, f.Enc)
+		}
+		compiled.Spec().Enc = enc
+	}
+	return nil
 }
 
 // wireFieldKeys are the attributes a field entry may declare on the wire: the
@@ -536,6 +611,9 @@ func load(data []byte, baseDir, specHash string) (*iso8583.MessageSpec, *FieldMe
 	if err != nil {
 		return nil, nil, fmt.Errorf("wire layer rejected by moov: %w", err)
 	}
+	if err := keepPartedEncodings(wire, moovSpec); err != nil {
+		return nil, nil, err
+	}
 
 	var doc struct {
 		Spec struct {
@@ -569,6 +647,9 @@ func load(data []byte, baseDir, specHash string) (*iso8583.MessageSpec, *FieldMe
 	// make the two layers fuse silently, and the failure would surface much later
 	// as a field that parses differently than the wire document says it does.
 	if err := rejectWireKeysInSemanticLayer(data); err != nil {
+		return nil, nil, err
+	}
+	if err := rejectTaggedExpressions(data); err != nil {
 		return nil, nil, err
 	}
 
@@ -719,4 +800,38 @@ func rejectWireKeysInSemanticLayer(data []byte) error {
 		}
 	}
 	return nil
+}
+
+// expressionKeys are the keys whose value is a condition the codec evaluates.
+var expressionKeys = map[string]bool{"when": true, "assert": true}
+
+// rejectTaggedExpressions refuses a condition that YAML did not read as text.
+// An unquoted `when: !present(55)` is a YAML tag followed by nothing: it decodes
+// to the empty string without an error, and an empty condition is no condition,
+// so the rule then applies to every message. The author wrote the opposite.
+func rejectTaggedExpressions(data []byte) error {
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return fmt.Errorf("parse spec document: %w", err)
+	}
+	var walk func(n *yaml.Node) error
+	walk = func(n *yaml.Node) error {
+		if n.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(n.Content); i += 2 {
+				key, val := n.Content[i], n.Content[i+1]
+				if expressionKeys[key.Value] && val.Kind == yaml.ScalarNode && !strings.HasPrefix(val.Tag, "!!") {
+					return fmt.Errorf(
+						"line %d: %s starts with %q, which YAML reads as a tag and not as the expression; quote it: %s: \"%s\"",
+						val.Line, key.Value, val.Tag, key.Value, strings.TrimSpace(val.Tag+" "+val.Value))
+				}
+			}
+		}
+		for _, c := range n.Content {
+			if err := walk(c); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(&root)
 }

@@ -44,10 +44,10 @@ func issue(v SpecValidation, text string) (SpecIssue, bool) {
 func TestSpecValidateAcceptsAndStoresNothing(t *testing.T) {
 	h, mgr := uploadServer(t, 2*1024*1024)
 	got := validateSpec(t, h, "", example(t, "specs/iso8583-v87-ascii.yaml"))
-	if !got.Valid || got.Kind != ArtefactISO8583 || got.Name != "iso8583-v87-ascii" || got.Tag != "v3.1.1" || len(got.Issues) != 0 {
+	if !got.Valid || got.Kind != ArtefactISO8583 || got.Name != "iso8583-v87-ascii" || got.Tag != "v3.1.2" || len(got.Issues) != 0 {
 		t.Fatalf("got %+v", got)
 	}
-	if _, err := mgr.Load(context.Background(), "iso8583-v87-ascii:v3.1.1"); err == nil {
+	if _, err := mgr.Load(context.Background(), "iso8583-v87-ascii:v3.1.2"); err == nil {
 		t.Fatal("a validation stored the spec")
 	}
 }
@@ -85,7 +85,7 @@ func TestSpecValidateReportsWhatTheUploadRefuses(t *testing.T) {
 	}
 
 	// A version that is not semantic.
-	bad := strings.Replace(string(spec), `version: "3.1.1"`, `version: "three"`, 1)
+	bad := strings.Replace(string(spec), `version: "3.1.2"`, `version: "three"`, 1)
 	got = validateSpec(t, h, "", []byte(bad))
 	if i, ok := issue(got, "not a semantic version"); got.Valid || !ok || i.Line != 69 || len(got.Issues) != 1 {
 		t.Errorf("version three: %+v", got)
@@ -101,11 +101,11 @@ func TestSpecValidateReportsWhatTheUploadRefuses(t *testing.T) {
 	other := append(append([]byte(nil), spec...), "\n# another line\n"...)
 	got = validateSpec(t, h, "", other)
 	if i, ok := issue(got, "already names other content"); got.Valid || !ok || i.Line != 69 {
-		t.Errorf("other content under v3.1.1: %+v", got)
+		t.Errorf("other content under v3.1.2: %+v", got)
 	}
 
 	// No version: the loader asks for one, once.
-	unversioned := strings.Replace(string(spec), `  version: "3.1.1"`+"\n", "", 1)
+	unversioned := strings.Replace(string(spec), `  version: "3.1.2"`+"\n", "", 1)
 	got = validateSpec(t, h, "", []byte(unversioned))
 	if i, ok := issue(got, "spec.version is required"); got.Valid || !ok || i.Line != 66 || len(got.Issues) != 1 {
 		t.Errorf("no version: %+v", got)

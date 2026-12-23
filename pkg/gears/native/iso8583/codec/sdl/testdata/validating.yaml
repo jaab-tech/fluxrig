@@ -11,6 +11,14 @@ spec:
   wire:
     format: moov
     source: "moov:spec87ascii"
+    fields:
+      "3":
+        subfields:
+          layout: positional
+          parts:
+            - {from: 1, to: 2}
+            - {from: 3, to: 4}
+            - {from: 5, to: 6}
 
   messages:
     catalog:
@@ -38,6 +46,22 @@ spec:
       log_mask: true
       messages:
         - {mti: "0200", usage: mandatory}
+    3:
+      name: Processing Code
+      alias: proc_code
+      messages:
+        - {mti: "0200", usage: optional}
+      subfields:
+        layout: positional
+        parts:
+          - name: Transaction type
+            validValues:
+              closed: true
+              values:
+                "00": {name: Goods and services}
+                "01": {name: Cash withdrawal}
+          - name: Account type, from
+          - name: Account type, to
     4:
       name: Amount, Transaction
       alias: amount

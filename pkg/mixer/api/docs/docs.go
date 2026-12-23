@@ -3768,7 +3768,7 @@ const docTemplate = `{
                 "doc": {
                     "description": "Doc is where this version's protocol reference is served.",
                     "type": "string",
-                    "example": "/api/v1/specs/iso8583-v87-ascii/v3.1.1/doc"
+                    "example": "/api/v1/specs/iso8583-v87-ascii/v3.1.2/doc"
                 },
                 "hash": {
                     "type": "string",
@@ -3813,7 +3813,7 @@ const docTemplate = `{
                 },
                 "tag": {
                     "type": "string",
-                    "example": "v3.1.1"
+                    "example": "v3.1.2"
                 },
                 "title": {
                     "description": "Title is the human name the document declares, which is not the reference\nit is filed under.",
@@ -3822,7 +3822,7 @@ const docTemplate = `{
                 },
                 "urn": {
                     "type": "string",
-                    "example": "iso8583-v87-ascii:v3.1.1"
+                    "example": "iso8583-v87-ascii:v3.1.2"
                 }
             }
         },

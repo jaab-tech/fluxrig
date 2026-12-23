@@ -6,6 +6,7 @@ package sdl
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -66,6 +67,31 @@ type Validator struct {
 	closed map[string]*ValueSet
 	// paths remembers how each field is addressed, for the messages.
 	paths map[int]string
+	// parts holds the closed value sets of each field's parts, checked wherever
+	// the field's own value set is.
+	parts map[int]*fieldParts
+}
+
+// fieldParts is how to read the parts of one field that carry a closed set.
+type fieldParts struct {
+	// tlv parts are read by tag. Positional parts are read by position.
+	tlv bool
+	// group is the length of one group of a layout that repeats, or 0.
+	group int
+	parts []compiledPart
+}
+
+// compiledPart is one part whose value must belong to a closed set.
+type compiledPart struct {
+	// key is the tag of a TLV part, or the 1-based position of a positional
+	// one, which is also how a composite holds it.
+	key string
+	// label names the part in a reason.
+	label string
+	// from and to are where a positional part sits in its field, counted from
+	// 1 and inclusive. Both are 0 when the spec does not say.
+	from, to int
+	set      *ValueSet
 }
 
 type compiledRule struct {
@@ -113,6 +139,7 @@ func NewValidator(spec *Spec) (*Validator, error) {
 		checks: map[string][]compiledCheck{},
 		closed: map[string]*ValueSet{},
 		paths:  map[int]string{},
+		parts:  map[int]*fieldParts{},
 	}
 
 	des := make([]int, 0, len(spec.Fields))
@@ -130,6 +157,9 @@ func NewValidator(spec *Spec) (*Validator, error) {
 
 		if set := valueSetFor(spec, f.ValuesRef, f.ValidValues); set != nil && set.Closed {
 			v.closed[path] = set
+		}
+		if fp := closedParts(spec, f); fp != nil {
+			v.parts[de] = fp
 		}
 
 		for _, r := range f.Messages {
@@ -176,6 +206,43 @@ func NewValidator(spec *Spec) (*Validator, error) {
 	return v, nil
 }
 
+// closedParts collects the parts of a field that carry a closed value set, or
+// returns nil when none does.
+func closedParts(spec *Spec, f Field) *fieldParts {
+	fp := &fieldParts{tlv: f.Subfields.Layout == "tlv"}
+	if !fp.tlv {
+		fp.group = f.Wire.Subfields.Repeat.Length
+	}
+	ranges := f.Wire.Subfields.Parts
+	for i, p := range f.Subfields.Parts {
+		set := valueSetFor(spec, p.ValuesRef, p.ValidValues)
+		if set == nil || !set.Closed {
+			continue
+		}
+		cp := compiledPart{set: set}
+		if fp.tlv {
+			if p.Tag == "" {
+				continue
+			}
+			cp.key = p.Tag
+		} else {
+			cp.key = strconv.Itoa(i + 1)
+			if i < len(ranges) {
+				cp.from, cp.to = ranges[i].From, ranges[i].To
+			}
+		}
+		cp.label = "part " + cp.key
+		if p.Name != "" {
+			cp.label += " (" + p.Name + ")"
+		}
+		fp.parts = append(fp.parts, cp)
+	}
+	if len(fp.parts) == 0 {
+		return nil
+	}
+	return fp
+}
+
 // valueSetFor resolves whichever way a rule named its values: by reference to a
 // shared set, or by writing one inline.
 func valueSetFor(spec *Spec, ref string, inline *ValueSet) *ValueSet {
@@ -199,13 +266,21 @@ func (v *Validator) Validate(m Subject) []Violation {
 	}
 	mti := m.MTI()
 	var out []Violation
+	// The first rule of a field whose condition holds decides it; the rules after
+	// it are the cases that did not happen. A field with a conditional rule and a
+	// default after it would otherwise be judged by both.
+	decided := map[int]bool{}
 
 	for _, r := range v.byMTI[mti] {
+		if decided[r.de] {
+			continue
+		}
 		// A rule with a condition applies only where the condition holds, and a
 		// rule with none always applies.
 		if r.when != nil && !r.when.Eval(m) {
 			continue
 		}
+		decided[r.de] = true
 		value, present := m.Field(r.de, nil)
 
 		switch r.usage {
@@ -230,6 +305,7 @@ func (v *Validator) Validate(m Subject) []Violation {
 		if !present {
 			continue
 		}
+		out = append(out, v.partViolations(r, value, m)...)
 		// A closed set is a claim that those are all the values there are. An
 		// open one lists what is known and permits the rest, so it is not a rule.
 		set := r.values
@@ -261,6 +337,65 @@ func (v *Validator) Validate(m Subject) []Violation {
 		})
 	}
 	return out
+}
+
+// partViolations checks the parts of a present field against their closed sets.
+//
+// A TLV part, and a part of a field held as a composite, is read where the
+// codec put it. A positional field that is not a composite holds its parts only
+// in its whole value, so a part is cut from it at the place the spec's wire
+// section gives. A layout that repeats is cut group by group. A part that is
+// absent, or that a short value does not reach, has no value to check.
+func (v *Validator) partViolations(r compiledRule, whole string, m Subject) []Violation {
+	fp := v.parts[r.de]
+	if fp == nil {
+		return nil
+	}
+	var out []Violation
+	report := func(p compiledPart, value, where string) {
+		if _, ok := p.set.Values[value]; ok {
+			return
+		}
+		out = append(out, Violation{
+			Severity: SeverityReject, Kind: ViolationValue, DE: r.de, Path: r.path + "." + p.key,
+			Reason: fmt.Sprintf("%s%s carries %s, which its value set does not list (the set is closed, so %s)",
+				where, p.label, valueWithheld, known(p.set)),
+		})
+	}
+
+	if fp.group > 0 {
+		for g, at := 1, 0; at < len(whole); g, at = g+1, at+fp.group {
+			end := at + fp.group
+			if end > len(whole) {
+				end = len(whole)
+			}
+			for _, p := range fp.parts {
+				if value, ok := cut(whole[at:end], p); ok {
+					report(p, value, fmt.Sprintf("group %d, ", g))
+				}
+			}
+		}
+		return out
+	}
+
+	for _, p := range fp.parts {
+		value, ok := m.Field(r.de, []string{p.key})
+		if !ok && !fp.tlv {
+			value, ok = cut(whole, p)
+		}
+		if ok {
+			report(p, value, "")
+		}
+	}
+	return out
+}
+
+// cut reads a positional part out of the value that holds it.
+func cut(value string, p compiledPart) (string, bool) {
+	if p.from < 1 || p.to < p.from || p.to > len(value) {
+		return "", false
+	}
+	return value[p.from-1 : p.to], true
 }
 
 // becauseOf says what made a conditional rule apply. A message rejected for a

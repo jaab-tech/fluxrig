@@ -165,6 +165,29 @@ func TestWriteSessionAndTokenReachEverything(t *testing.T) {
 		"a session of the API token writes")
 }
 
+// A read session that writes without the console header is refused, and the
+// refusal is not recorded: a reader may be anyone who signed in, and a record
+// for each refusal would let them fill the trail.
+func TestAReadSessionRefusedForTheHeaderIsNotRecorded(t *testing.T) {
+	scopeExtension(t)
+	sh := newSessionHarness(t)
+	reader := sh.signInAs(visitor, ScopeRead)
+	before := sh.eventsNamed("session.write")
+	for _, c := range []call{
+		{method: "POST", path: "/api/v1/specs", cookie: reader},
+		{method: "DELETE", path: "/api/v1/session", cookie: reader},
+	} {
+		rec := sh.do(c)
+		require.Equal(t, http.StatusForbidden, rec.Code, c.method+" "+c.path)
+		require.Contains(t, rec.Body.String(), ConsoleHeader)
+	}
+	require.Equal(t, before, sh.eventsNamed("session.write"), "no refusal of a read session is recorded")
+
+	writer := sh.signInAs("operator@example.org", ScopeWrite)
+	require.Equal(t, http.StatusForbidden, sh.do(call{method: "DELETE", path: "/api/v1/session", cookie: writer}).Code)
+	require.Equal(t, before+1, sh.eventsNamed("session.write"), "the refusal of a write session is recorded")
+}
+
 // The trail names the subject of a session, and the session status never
 // carries it.
 func TestTheSubjectIsInTheTrailOnly(t *testing.T) {

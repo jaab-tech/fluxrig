@@ -521,7 +521,7 @@ func (s *Server) handleSessionCheck(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSessionEnd(w http.ResponseWriter, r *http.Request) {
 	sess, live := s.liveSession(r)
 	if live && !hasConsoleHeader(r) {
-		s.refuseWithoutHeader(w, r)
+		s.refuseWithoutHeader(w, r, sess)
 		return
 	}
 	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
@@ -578,6 +578,16 @@ func SessionScope(ctx context.Context) (Scope, bool) {
 	return sess.Scope, ok
 }
 
+// SessionRef returns the reference of the browser session that a request was
+// authenticated by, the one the audit trail names. It is a short hash, never
+// the session id, and it answers "" for the API token. An extension uses it
+// to tell sessions apart, for instance to limit how often each may call a
+// route.
+func SessionRef(ctx context.Context) string {
+	ref, _ := ctx.Value(sessionRefKey{}).(string)
+	return ref
+}
+
 // changesState reports whether a method may change something. GET, HEAD and
 // OPTIONS do not.
 func changesState(method string) bool {
@@ -592,9 +602,14 @@ func hasConsoleHeader(r *http.Request) bool {
 	return r.Header.Get(ConsoleHeader) == ConsoleHeaderValue
 }
 
-func (s *Server) refuseWithoutHeader(w http.ResponseWriter, r *http.Request) {
-	s.emit(r.Context(), record.Event{Type: "access", Action: "session.write", Object: r.Method + " " + r.URL.Path,
-		Outcome: "refused", Reason: "no " + ConsoleHeader + " header"})
+// refuseWithoutHeader refuses a write sent with a session cookie and no
+// console header. The refusal is recorded in the audit trail, except for a
+// read session, as sessionAuth says.
+func (s *Server) refuseWithoutHeader(w http.ResponseWriter, r *http.Request, sess session) {
+	if sess.Scope != ScopeRead {
+		s.emit(r.Context(), record.Event{Type: "access", Action: "session.write", Object: r.Method + " " + r.URL.Path,
+			Outcome: "refused", Reason: "no " + ConsoleHeader + " header"})
+	}
 	http.Error(w, "a write made with a browser session must send the "+ConsoleHeader+": "+ConsoleHeaderValue+" header", http.StatusForbidden)
 }
 
@@ -629,7 +644,7 @@ func (s *Server) sessionAuth(next http.Handler, readable func(*http.Request) boo
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if sess, ok := s.liveSession(r); ok && !s.hasValidBearer(r) {
 			if changesState(r.Method) && !hasConsoleHeader(r) {
-				s.refuseWithoutHeader(w, r)
+				s.refuseWithoutHeader(w, r, sess)
 				return
 			}
 			if sess.Scope != ScopeWrite && (readable == nil || !readable(r)) {

@@ -29,9 +29,9 @@ import (
 // those, so it would be a different fact wearing the right name.
 type SpecSummary struct {
 	Name string `json:"name" example:"iso8583-v87-ascii"`
-	Tag  string `json:"tag" example:"v3.1.1"`
+	Tag  string `json:"tag" example:"v3.1.2"`
 	Hash string `json:"hash" example:"1c8831d23bdd8458feafe6a506c5d3730605b78fd22b5d5c7f1c147043ef71af"`
-	URN  string `json:"urn" example:"iso8583-v87-ascii:v3.1.1"`
+	URN  string `json:"urn" example:"iso8583-v87-ascii:v3.1.2"`
 
 	// ImportedAt is absent for anything filed before the store kept dates.
 	ImportedAt *time.Time `json:"imported_at,omitempty" example:"2026-09-06T18:47:26Z"`
@@ -50,7 +50,7 @@ type SpecSummary struct {
 	// Latest reports whether a reference without a tag resolves here.
 	Latest bool `json:"latest" example:"true"`
 	// Doc is where this version's protocol reference is served.
-	Doc string `json:"doc" example:"/api/v1/specs/iso8583-v87-ascii/v3.1.1/doc"`
+	Doc string `json:"doc" example:"/api/v1/specs/iso8583-v87-ascii/v3.1.2/doc"`
 	// Retired is set on a version an operator withdrew from new work.
 	Retired *manager.Retirement `json:"retired,omitempty"`
 }
@@ -81,7 +81,7 @@ func (s *Server) specKind(ctx context.Context, hash, ref string) string {
 	if err != nil {
 		return ""
 	}
-	kind, err := artefactKind(content)
+	kind, err := ArtefactKind(content)
 	if err != nil {
 		return ""
 	}
@@ -274,7 +274,7 @@ func writeSpecDoc(w http.ResponseWriter, content []byte, scope protodoc.Scope, f
 	// spec has a reference of its own. The other kinds of stored spec have
 	// none, and saying which kind it is beats the loader's complaint that it
 	// is not a dialect.
-	kind, errK := artefactKind(content)
+	kind, errK := ArtefactKind(content)
 	if errK != nil {
 		http.Error(w, errK.Error(), http.StatusUnprocessableEntity)
 		return

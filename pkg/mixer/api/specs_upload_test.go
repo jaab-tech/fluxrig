@@ -58,7 +58,7 @@ func example(t *testing.T, path string) []byte {
 func TestUploadTheBridgeArtefacts(t *testing.T) {
 	h, mgr := uploadServer(t, 2*1024*1024)
 	for _, c := range []struct{ path, query, urn, kind string }{
-		{"specs/iso8583-v87-ascii.yaml", "", "iso8583-v87-ascii:v3.1.1", ArtefactISO8583},
+		{"specs/iso8583-v87-ascii.yaml", "", "iso8583-v87-ascii:v3.1.2", ArtefactISO8583},
 		{"specs/iso20022-rtp.yaml", "", "iso20022-rtp:v1.0.0", ArtefactISO20022},
 		{"lookups/billers.yaml", "?name=billers&tag=v1", "billers:v1", ArtefactData},
 		{"specs/billpay-rtp.translation.yaml", "", "billpay-rtp:v1.0.0", ArtefactTranslation},
@@ -105,7 +105,7 @@ func TestSpecReferenceByKind(t *testing.T) {
 		code int
 		says string
 	}{
-		{"iso8583-v87-ascii/v3.1.1", http.StatusOK, "<!doctype html>"},
+		{"iso8583-v87-ascii/v3.1.2", http.StatusOK, "<!doctype html>"},
 		{"iso20022-rtp/v1.0.0", http.StatusOK, "Protocol reference · ISO 20022"},
 		{"billers/v1", http.StatusOK, "Lookup data"},
 		{"billpay-rtp/v1.0.0", http.StatusOK, "Translation reference"},
@@ -150,7 +150,7 @@ func TestTranslationReference(t *testing.T) {
 		t.Fatalf("html: %d %s %.200q", code, ctype, body)
 	}
 	for _, want := range []string{
-		`href="/api/v1/specs/iso8583-v87-ascii/v3.1.1/doc"`,
+		`href="/api/v1/specs/iso8583-v87-ascii/v3.1.2/doc"`,
 		`href="/api/v1/specs/iso20022-rtp/v1.0.0/doc"`,
 		`id="t-payment_request"`, `id="t-payment_status"`,
 		// A source field of ISO 8583 with its data element.
@@ -276,7 +276,7 @@ func TestUploadRefuses(t *testing.T) {
 		t.Errorf("translation before its specs: %d %s", rec.Code, rec.Body.String())
 	}
 	// A translation that names files.
-	files := strings.Replace(string(billpay), `"iso8583-v87-ascii:v3.1.1"`, `"specs/iso8583-v87-ascii.yaml"`, 1)
+	files := strings.Replace(string(billpay), `"iso8583-v87-ascii:v3.1.2"`, `"specs/iso8583-v87-ascii.yaml"`, 1)
 	if rec := upload(t, h, "", []byte(files)); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "not files") {
 		t.Errorf("translation naming files: %d %s", rec.Code, rec.Body.String())
 	}
