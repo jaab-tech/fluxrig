@@ -21,6 +21,7 @@ const simulationSpec = `spec:
   fields:
     2: {name: Primary account number, alias: pan}
     4: {name: Amount}
+    11: {name: Systems trace audit number}
   x-fluxrig-simulation:
     mix:
       - use: "0200"
@@ -35,6 +36,10 @@ const simulationSpec = `spec:
       4:
         choose:
           - value: "000000000100"
+            weight: 3
+          - value: "000000002500"
+      11:
+        choose: 42
 `
 
 func renderComplete(t *testing.T, doc string) string {
@@ -66,6 +71,15 @@ func TestSimulationSectionShowsMixDefaultsAndTemplates(t *testing.T) {
 }
 
 // A value in a shape the loader does not read is said so, not left blank.
+// A choice written as a list shows each value with its weight. An entry with
+// no weight counts as 1.
+func TestSimulationSectionShowsAChoiceWrittenAsAList(t *testing.T) {
+	page := renderComplete(t, simulationSpec)
+	if !strings.Contains(page, "one of 000000000100 weight 3, 000000002500 weight 1") {
+		t.Fatal("a choice written as a list does not show its values and weights")
+	}
+}
+
 func TestSimulationSectionSaysWhenAShapeIsNotRead(t *testing.T) {
 	page := renderComplete(t, simulationSpec)
 	if !strings.Contains(page, "a shape this loader does not read") {

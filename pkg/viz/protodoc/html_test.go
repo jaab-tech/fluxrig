@@ -422,7 +422,7 @@ func TestTheDocumentIsCrossLinked(t *testing.T) {
 		t.Error("a message's pair is not linked")
 	}
 	// A condition names the element it reads, inside the expression.
-	if !strings.Contains(out, `<a class="xref" href="#de-22"><code>22</code></a>`) {
+	if !strings.Contains(out, `<a class="xref" href="#de-22"><code>22.1</code></a>`) {
 		t.Error("a condition does not link the element it reads")
 	}
 	// An amount names the element carrying its currency.
@@ -1021,11 +1021,11 @@ func TestEveryValueSetIsDocumentedOnceAndLinkedTo(t *testing.T) {
 		}
 	}
 
-	// DE 55 reaches currency_iso4217 only through a part, and that mention has
-	// to lead to the set like any other.
-	de55 := out[strings.Index(out, `id="de-55"`):]
-	de55 = de55[:strings.Index(de55, `id="de-56"`)]
-	if !strings.Contains(de55, `href="#values-currency_iso4217"`) {
+	// DE 3 reaches processing_txn_type only through a part, and that mention
+	// has to lead to the set like any other.
+	de3 := out[strings.Index(out, `id="de-3"`):]
+	de3 = de3[:strings.Index(de3, `id="de-4"`)]
+	if !strings.Contains(de3, `href="#values-processing_txn_type"`) {
 		t.Error("a set named in a composite's part does not lead to its meaning")
 	}
 

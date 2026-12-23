@@ -915,6 +915,12 @@ func (b *builder) defaultFacts(v *FieldView, de int, f sdl.Field) {
 	if sv, ok := sim.ResponderDefaults[de]; ok {
 		v.Facts = append(v.Facts, [2]string{"Responder default", b.valueWithName(f, sv.Text())})
 	}
+	for _, rule := range sim.ResponderRules {
+		if sv, ok := rule.Set[de]; ok {
+			v.Facts = append(v.Facts, [2]string{"Responder, " + rule.Name,
+				b.valueWithName(f, sv.Text()) + " when " + rule.When})
+		}
+	}
 	if sv, ok := sim.Defaults[de]; ok {
 		v.Facts = append(v.Facts, [2]string{"Generator default", b.valueWithName(f, sv.Text())})
 	}

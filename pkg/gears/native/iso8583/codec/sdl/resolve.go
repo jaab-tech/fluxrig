@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -77,7 +78,7 @@ func (s *Spec) adoptWireParts() {
 		if !ok || len(f.Wire.Subfields.Parts) > 0 || len(wf.Subfields.Parts) == 0 {
 			continue
 		}
-		f.Wire.Subfields.Parts = wf.Subfields.Parts
+		f.Wire.Subfields = wf.Subfields
 		s.Fields[de] = f
 	}
 }
@@ -200,6 +201,18 @@ func (f Field) IsPublic() bool { return f.Scope != "private" }
 
 // WirePart is one part of a composite as the wire lays it out: where its digits
 // or bytes sit in the field, 1-based and inclusive, and how they are encoded.
+// WireSubfields is what the semantic layer reads of a composite's wire layout:
+// where each part sits and, for a layout that repeats, how long one group is.
+type WireSubfields struct {
+	Parts []WirePart `yaml:"parts"`
+	// Repeat is set when the parts describe one group of a field that carries
+	// several: the parts repeat every Length characters, up to Max groups.
+	Repeat struct {
+		Length int `yaml:"length"`
+		Max    int `yaml:"max"`
+	} `yaml:"repeat"`
+}
+
 type WirePart struct {
 	From int    `yaml:"from"`
 	To   int    `yaml:"to"`
@@ -214,10 +227,8 @@ type Field struct {
 	// here, so a reader can see where each part sits; the wire builder owns the
 	// rest of the wire layer.
 	Wire struct {
-		Length    int `yaml:"length"`
-		Subfields struct {
-			Parts []WirePart `yaml:"parts"`
-		} `yaml:"subfields"`
+		Length    int           `yaml:"length"`
+		Subfields WireSubfields `yaml:"subfields"`
 	} `yaml:"wire"`
 	// Note is what a reader has to know that is not the definition: a caveat, a
 	// consequence, a mistake that gets made. Meaning says what the element is;
@@ -293,9 +304,7 @@ type Spec struct {
 		// Its keys stay strings so a key that is not a field number does not stop
 		// the parse.
 		Fields map[string]struct {
-			Subfields struct {
-				Parts []WirePart `yaml:"parts"`
-			} `yaml:"subfields"`
+			Subfields WireSubfields `yaml:"subfields"`
 		} `yaml:"fields"`
 	} `yaml:"wire"`
 	// References are the documents this spec was written from. A protocol
@@ -337,6 +346,30 @@ type simulation struct {
 	// gear configuration does not set them. They live in the spec so the answer a
 	// scheme gives is a property of the protocol, not of each scenario that runs it.
 	ResponderDefaults map[int]simValue
+	// ResponderRules are the cases a scheme answers differently, in order: the
+	// first whose condition holds on the request sets its fields over the
+	// defaults. A responder whose gear configuration writes rules uses those
+	// instead, as a whole.
+	ResponderRules []ResponderRule
+}
+
+// ResponderRule is one case of a scheme's answer: a condition on the request,
+// the fields it sets in the response, and optionally its own delay.
+type ResponderRule struct {
+	Name  string           `yaml:"name"`
+	When  string           `yaml:"when"`
+	Set   map[int]simValue `yaml:"set"`
+	Delay string           `yaml:"delay"`
+}
+
+// SetText is the rule's response fields as text, keyed by field number: a
+// literal or a macro, as the responder takes them.
+func (r ResponderRule) SetText() map[string]string {
+	out := make(map[string]string, len(r.Set))
+	for de, v := range r.Set {
+		out[strconv.Itoa(de)] = v.Raw
+	}
+	return out
 }
 
 func (s *simulation) UnmarshalYAML(node *yaml.Node) error {
@@ -354,9 +387,11 @@ func (s *simulation) UnmarshalYAML(node *yaml.Node) error {
 		case key == "responder":
 			var r struct {
 				Default map[int]simValue `yaml:"default"`
+				Rules   []ResponderRule  `yaml:"rules"`
 			}
 			if err := val.Decode(&r); err == nil {
 				s.ResponderDefaults = r.Default
+				s.ResponderRules = r.Rules
 			}
 		case len(key) == 4 && isAllDigits(key):
 			tmpl := map[int]simValue{}
@@ -375,6 +410,12 @@ func (v simValue) Text() string {
 	switch {
 	case v.Raw != "":
 		return v.Raw
+	case len(v.Options) > 0:
+		parts := make([]string, 0, len(v.Options))
+		for _, o := range v.Options {
+			parts = append(parts, fmt.Sprintf("%s weight %d", o.Value, o.weight()))
+		}
+		return "one of " + strings.Join(parts, ", ")
 	case v.Choose.From != "":
 		text := "drawn from " + v.Choose.From
 		if len(v.Choose.Weights) > 0 {
@@ -403,6 +444,11 @@ type simValue struct {
 		From    string         `yaml:"from"`
 		Weights map[string]int `yaml:"weights"`
 	} `yaml:"choose"`
+	// Options is a choice written as a list: `choose:` followed by entries of
+	// value, weight and note. Each value is a literal or a macro. It is how a
+	// generator writes whole values of a field whose value set names only a
+	// part of it, such as a processing code or an entry mode.
+	Options []SimOption `yaml:"-"`
 	// Raw carries a scalar literal or macro verbatim ("000000", "$SEQ(1)").
 	// Without it the loader silently drops every non-choice value and the
 	// generator emits sparse traffic missing STANs, dates and literals.
@@ -419,6 +465,16 @@ func (v *simValue) UnmarshalYAML(node *yaml.Node) error {
 		}
 		return nil
 	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == "choose" && node.Content[i+1].Kind == yaml.SequenceNode {
+			var opts []SimOption
+			if err := node.Content[i+1].Decode(&opts); err != nil {
+				return nil // a shape this checker does not read is not a failure to load
+			}
+			v.Options = opts
+			return nil
+		}
+	}
 	type raw simValue
 	var out raw
 	if err := node.Decode(&out); err != nil {
@@ -426,6 +482,24 @@ func (v *simValue) UnmarshalYAML(node *yaml.Node) error {
 	}
 	*v = simValue(out)
 	return nil
+}
+
+// SimOption is one entry of a choice written as a list.
+type SimOption struct {
+	// Value is a literal or a macro, as a scalar simulation value is.
+	Value string `yaml:"value"`
+	// Weight is how often the entry is drawn against the others. An entry with
+	// no weight counts as 1.
+	Weight int `yaml:"weight"`
+	// Note says what the entry stands for, for a reader.
+	Note string `yaml:"note"`
+}
+
+func (o SimOption) weight() int {
+	if o.Weight == 0 {
+		return 1
+	}
+	return o.Weight
 }
 
 // currencyEnum is the value set a `format.currency_field` must point into. A
@@ -680,6 +754,14 @@ func resolveReferences(doc *specDoc) error {
 	// to nothing generates nothing — which shows up as a suite that passes over
 	// traffic it never produced.
 	checkDraw := func(where string, v simValue) {
+		for i, o := range v.Options {
+			if o.Value == "" {
+				errs = append(errs, fmt.Sprintf("%s: choice %d has no value", where, i+1))
+			}
+			if o.Weight < 0 {
+				errs = append(errs, fmt.Sprintf("%s: choice %d has the weight %d, which is below zero", where, i+1, o.Weight))
+			}
+		}
 		if v.Choose.From == "" {
 			return
 		}
@@ -706,8 +788,29 @@ func resolveReferences(doc *specDoc) error {
 			errs = append(errs, fmt.Sprintf("responder default names field %d, which this spec does not declare", de))
 			continue
 		}
-		if s.Simulation.ResponderDefaults[de].Choose.From != "" {
+		if r := s.Simulation.ResponderDefaults[de]; r.Choose.From != "" || len(r.Options) > 0 {
 			errs = append(errs, fmt.Sprintf("responder default for field %d draws from a set; a responder answers with one value", de))
+		}
+	}
+	for i, rule := range s.Simulation.ResponderRules {
+		where := fmt.Sprintf("responder rule %d (%q)", i+1, rule.Name)
+		if strings.TrimSpace(rule.Name) == "" || strings.TrimSpace(rule.When) == "" || len(rule.Set) == 0 {
+			errs = append(errs, fmt.Sprintf("%s needs a name, a when and a set", where))
+		}
+		checkWhen(&errs, where, rule.When, fieldExists, subExists)
+		for _, de := range sortedInts(keysOfSim(rule.Set)) {
+			if !fieldExists(de) {
+				errs = append(errs, fmt.Sprintf("%s sets field %d, which this spec does not declare", where, de))
+				continue
+			}
+			if v := rule.Set[de]; v.Choose.From != "" || len(v.Options) > 0 {
+				errs = append(errs, fmt.Sprintf("%s draws field %d from a set; a responder answers with one value", where, de))
+			}
+		}
+		if rule.Delay != "" {
+			if d, err := time.ParseDuration(rule.Delay); err != nil || d < 0 {
+				errs = append(errs, fmt.Sprintf("%s has the delay %q, which is not a duration such as 50ms", where, rule.Delay))
+			}
 		}
 	}
 	for _, mti := range sortedKeysOfTemplates(s.Simulation.Templates) {

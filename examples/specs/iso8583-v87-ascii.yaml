@@ -66,7 +66,7 @@
 spec:
   id: "iso8583-v87-ascii"
   name: "ISO 8583:1987 (ASCII)"
-  version: "3.1.1"
+  version: "3.1.2"
   encoding: "ascii"
   overview: |-
     An ISO 8583 message is a message type indicator, a bitmap, and the data
@@ -141,7 +141,17 @@ spec:
       19: {padding: {type: Left, pad: "0"}}
       20: {padding: {type: Left, pad: "0"}}
       21: {padding: {type: Left, pad: "0"}}
-      22: {padding: {type: Left, pad: "0"}}
+        # DE 22 is three digits: the PAN entry mode in the first two and the PIN
+        # entry capability in the third.
+      22:
+        padding: {type: Left, pad: "0"}
+        subfields:
+          layout: positional
+          parts:
+            - from: 1
+              to: 2
+            - from: 3
+              to: 3
       23: {padding: {type: Left, pad: "0"}}
       24: {padding: {type: Left, pad: "0"}}
       25: {padding: {type: Left, pad: "0"}}
@@ -191,13 +201,16 @@ spec:
         subfields:
           layout: tlv
           unknown_tags: preserve
+          # A TLV part is bytes behind its BER length unless it says otherwise.
+          # 9F02 and 5F2A are numeric in EMV (n12, n3), packed two digits to a
+          # byte, so they read as hex: 5F2A 0840 is 840, USD.
           parts:
             - tag: 9F02
-              type: Numeric
+              type: Binary
               length: 6
             - tag: 5F2A
-              type: Numeric
-              length: 3
+              type: Binary
+              length: 2
             - tag: 9F36
               type: Binary
               length: 2
@@ -499,8 +512,22 @@ spec:
           usage: mandatory
       alias: "pos_entry_mode"
       scope: public
-      meaning: "How the PAN and PIN were captured at the point of service."
-      values_ref: "pos_entry_mode"
+      meaning: "How the PAN was read at the point of service, and whether the terminal can take a PIN. Three digits: the entry mode, then the PIN entry capability."
+      subfields:
+        layout: positional
+        parts:
+          - name: PAN entry mode
+            meaning: How the terminal read the card number.
+            values_ref: pos_entry_mode
+          - name: PIN entry capability
+            meaning: Whether the terminal can take a PIN.
+            validValues:
+              closed: false
+              values:
+                "0": {name: "Unspecified"}
+                "1": {name: "Can accept a PIN"}
+                "2": {name: "Cannot accept a PIN"}
+      note: "A rule on the entry mode reads the part: field(22.1) == '05'. The whole element is three digits, so field(22) == '05' never holds."
     23:
       name: "Application PAN Sequence Number"
     26:
@@ -628,7 +655,7 @@ spec:
       messages:
         - mti: ["0100", "0200"]
           usage: mandatory
-          when: "field(22) == '01'"
+          when: "field(22.1) == '01'"
           note: "PIN block expected for manually entered transactions requiring cardholder verification."
       scope: private
       meaning: "Encrypted PIN block. Excluded from public documentation."
@@ -663,11 +690,11 @@ spec:
       messages:
         - mti: ["0100", "0200"]
           usage: mandatory
-          when: "field(22) == '05' || field(22) == '07'"
+          when: "field(22.1) == '05' || field(22.1) == '07'"
           note: "Chip read; the cryptogram travels here."
         - mti: ["0100", "0200"]
           usage: forbidden
-          when: "field(22) == '02' || field(22) == '90'"
+          when: "field(22.1) == '02' || field(22.1) == '90'"
           note: "Magnetic stripe read; there is no chip data to carry."
         - mti: ["0100", "0200"]
           usage: optional
@@ -682,7 +709,7 @@ spec:
             name: Amount, Authorized
           - tag: 5F2A
             name: Transaction Currency Code
-            values_ref: currency_iso4217
+            meaning: "The currency of the amount, as its ISO 4217 number packed two digits to a byte: 0840 is 840, USD."
           - tag: 9F36
             name: Application Transaction Counter
       note: "The tags named here are the three this dialect declares, not the ones a chip sends: real chip data carries far more. Their numbers and names come from EMV Book 3, Annex A — see References. Anything undeclared is preserved on the way through, which is what a switch forwarding to a scheme depends on."
@@ -792,28 +819,46 @@ spec:
           - {value: "$PAN(4111, 16)", weight: 70, note: "Visa test range"}
           - {value: "$PAN(5500, 16)", weight: 25, note: "Mastercard test range"}
           - {value: "$PAN(340000, 15)", weight: 5, note: "Amex: fifteen digits, and the length is the point"}
+      # DE 3 and DE 22 are whole values: their value sets name only the first
+      # part, so a draw from the set would be padded into the wrong part.
       3:
         choose:
-          from: processing_txn_type
+          - {value: "000000", note: "Goods and services, default accounts"}
+          - {value: "010000", note: "Cash withdrawal"}
+          - {value: "090000", note: "Goods and services with cash back"}
+          - {value: "200000", note: "Refund"}
+          - {value: "300000", note: "Balance inquiry"}
       4: "$RAND(100, 5000)"
       22:
         choose:
-          from: pos_entry_mode
-          weights: {"05": 60, "07": 25, "90": 15}
+          - {value: "051", weight: 60, note: "Chip, the terminal takes a PIN"}
+          - {value: "071", weight: 25, note: "Contactless chip, the terminal takes a PIN"}
+          - {value: "901", weight: 15, note: "Magnetic stripe, full track, the terminal takes a PIN"}
       41: "TERM0001"
       42: "MERCHANT0000001"
       49:
         choose:
           from: currency_iso4217
+      # A chip read carries chip data (DE 55 is mandatory on one), and a stripe
+      # read carries none (it is forbidden there): the generator writes DE 55
+      # only where its rule applies. One fixed example in BER-TLV, in tag order
+      # as the codec packs it: 5F2A currency 840, 9F02 amount 10.00, 9F36
+      # counter 1.
+      55: "$HEX(5F2A020840 9F0206000000001000 9F36020001)"
     "0200":
       0: "0200"
       2: "$PAN(4111, 16)"
       3: "000000"
       4: "$RAND(100, 20000)"
-      22: "$ENUM"
+      22:
+        choose:
+          - {value: "051", note: "Chip, the terminal takes a PIN"}
+          - {value: "071", note: "Contactless chip, the terminal takes a PIN"}
+          - {value: "901", note: "Magnetic stripe, full track, the terminal takes a PIN"}
       41: "TERM0001"
       42: "MERCHANT0000001"
       49: "858"
+      55: "$HEX(5F2A020840 9F0206000000001000 9F36020001)"
     "0800":
       0: "0800"
       70:
@@ -848,7 +893,7 @@ spec:
       - "mti"            # catalog-bounded (DE 0)
       - "resp_code"      # DE 39, response_code enum
       - "3.1"            # processing code, transaction-type part
-      - "pos_entry_mode" # DE 22
+      - "22.1"           # PAN entry mode, the first part of DE 22
     histograms:
       - field: "txn_amount"
         by: "txn_currency"

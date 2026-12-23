@@ -46,6 +46,12 @@ type Client struct {
 	// loopDone is closed when the dial loop has returned.
 	loopDone chan struct{}
 	stopOnce sync.Once
+	// firstUp is closed when the first connection is up, and startedAt is when
+	// the gear started: a send before the first connection waits for it until
+	// start_wait after startedAt.
+	firstUp     chan struct{}
+	firstUpOnce sync.Once
+	startedAt   time.Time
 
 	// Metrics
 	meter       metric.Meter
@@ -79,6 +85,7 @@ func NewClient(cfg *Config, log *slog.Logger, emit func(*fluxmsg.FluxMsg), idGen
 		idGen:       idGen,
 		done:        make(chan struct{}),
 		loopDone:    make(chan struct{}),
+		firstUp:     make(chan struct{}),
 		meter:       meter,
 		msgsIn:      msgsIn,
 		msgsOut:     msgsOut,
@@ -114,6 +121,7 @@ func (c *Client) Start(_ context.Context) error {
 		c.tlsConf = conf
 	}
 	c.log.Info("starting client", "target", c.config.Connect, "tls", c.config.TLS.Enabled)
+	c.startedAt = time.Now()
 	go c.runLoop()
 	return nil
 }
@@ -165,6 +173,7 @@ func (c *Client) handleConn(conn net.Conn) {
 	connection := &Connection{id: connID, conn: conn}
 
 	c.connPtr.Store(connection)
+	c.firstUpOnce.Do(func() { close(c.firstUp) })
 	loggerPkg.Release(c.settleKey())
 
 	ctx := context.Background()
@@ -341,6 +350,9 @@ func (c *Client) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Fl
 	start := time.Now()
 	conn := c.connPtr.Load()
 	if conn == nil {
+		conn = c.awaitFirstConnection(ctx)
+	}
+	if conn == nil {
 		return nil, fmt.Errorf("client not connected")
 	}
 
@@ -430,6 +442,30 @@ func (c *Client) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Fl
 	))
 
 	return nil, nil
+}
+
+// awaitFirstConnection waits for the first connection while the start window
+// is open, and returns it, or nil when the window closes, the client stops or
+// ctx ends first. Once the first connection has been up, it returns at once: a
+// connection that dropped later is an outage, and a send that waited through
+// one would hold every message behind it.
+func (c *Client) awaitFirstConnection(ctx context.Context) *Connection {
+	if c.config.StartWait <= 0 || c.startedAt.IsZero() {
+		return nil
+	}
+	left := time.Until(c.startedAt.Add(time.Duration(c.config.StartWait)))
+	if left <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(left)
+	defer timer.Stop()
+	select {
+	case <-c.firstUp:
+	case <-timer.C:
+	case <-c.done:
+	case <-ctx.Done():
+	}
+	return c.connPtr.Load()
 }
 
 func (c *Client) buildFrame(payload []byte) ([]byte, error) {

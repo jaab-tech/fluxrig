@@ -61,6 +61,12 @@ type Config struct {
 	Connect string `json:"connect" mapstructure:"connect"`
 	// ReconnectWait: Delay between reconnection attempts. Default: 5s.
 	ReconnectWait Duration `json:"reconnect_wait" mapstructure:"reconnect_wait"`
+	// StartWait: how long after the gear starts a send waits for the first
+	// connection instead of failing at once. A scenario starts its gears
+	// together, so a client can be asked to send before its upstream listens.
+	// After the window, and after the first connection, a send with no
+	// connection fails at once. Default: 0 (off).
+	StartWait Duration `json:"start_wait" mapstructure:"start_wait"`
 
 	// Framing Settings (ISO8583 Length-Prefix)
 	// FrameLengthSize: Number of bytes for length prefix (2 or 4). Default: 2.
@@ -284,6 +290,13 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid mode: %s", c.Mode)
 	}
 
+	if c.StartWait < 0 {
+		return fmt.Errorf("start_wait must not be negative")
+	}
+	if c.StartWait > 0 && c.Mode != ModeClient {
+		return fmt.Errorf("start_wait applies to client mode only")
+	}
+
 	if c.FrameLengthSize != 2 && c.FrameLengthSize != 4 {
 		return fmt.Errorf("frame_length_size must be 2 or 4, got %d", c.FrameLengthSize)
 	}
@@ -317,6 +330,7 @@ func SchemaJSON() string {
     "bind": { "type": "string", "description": "server mode: address to listen on, e.g. ':8583'." },
     "connect": { "type": "string", "description": "client mode: upstream address to dial, host:port." },
     "reconnect_wait": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "5s", "description": "client mode: delay before redialing a dropped connection, e.g. '5s'." },
+    "start_wait": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "0s", "description": "client mode: how long after the gear starts a send waits for the first connection instead of failing at once, e.g. '15s'. After it, a send with no connection fails at once. 0 turns it off." },
     "frame_length_size": { "type": "integer", "enum": [2, 4], "default": 2, "description": "bytes in the length prefix that frames each message (2 or 4)." },
     "frame_includes_header": { "type": "boolean", "default": false, "description": "whether the length prefix counts its own bytes." },
     "frame_length_endian": { "type": "string", "enum": ["big", "little"], "default": "big", "description": "byte order of the length prefix." },

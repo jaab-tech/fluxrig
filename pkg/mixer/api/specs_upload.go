@@ -118,7 +118,7 @@ func (s *Server) handleSpecUpload(w http.ResponseWriter, r *http.Request) {
 // with the loader of that kind, so that a Rack never receives one it cannot
 // load.
 func (s *Server) validateArtefact(r *http.Request, content []byte, name, tag string) (string, error) {
-	kind, err := artefactKind(content)
+	kind, err := ArtefactKind(content)
 	if err != nil {
 		return "", err
 	}
@@ -172,11 +172,11 @@ func (s *Server) storeResolver(ctx context.Context) translation.Resolver {
 	}
 }
 
-// artefactKind tells the kind of an artefact from its header alone, without
+// ArtefactKind tells the kind of an artefact from its header alone, without
 // loading it: lookup data has no spec header, a translation spec says so in
 // spec.kind, and an ISO 20022 spec names its wire source. Anything else is an
 // ISO 8583 spec.
-func artefactKind(content []byte) (string, error) {
+func ArtefactKind(content []byte) (string, error) {
 	var head struct {
 		Spec *struct {
 			Kind string `yaml:"kind"`

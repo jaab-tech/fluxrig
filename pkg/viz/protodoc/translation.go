@@ -30,7 +30,7 @@ type TranslationDoc struct {
 // ProtocolRef is one protocol spec that the translation names.
 type ProtocolRef struct {
 	Name    string // the local name the translation uses, like "card"
-	Ref     string // the reference in specs, like "iso8583-v87-ascii:v3.1.1"
+	Ref     string // the reference in specs, like "iso8583-v87-ascii:v3.1.2"
 	Kind    string // iso8583 or iso20022
 	ID      string
 	Version string

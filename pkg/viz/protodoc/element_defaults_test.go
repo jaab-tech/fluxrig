@@ -44,6 +44,11 @@ const elementDefaultsSpec = `spec:
       default:
         39: "00"
         38: "$AUTH"
+      rules:
+        - name: "Do not honour"
+          when: "present(2)"
+          set:
+            39: "05"
 `
 
 // An element says what the generator and the responder put in it, in every format.
@@ -61,6 +66,8 @@ func TestAnElementShowsItsDefaults(t *testing.T) {
 		"Generated for 0200 Financial Request",
 		"$PAN(4111, 16)",
 		"$AUTH",
+		"Responder, Do not honour",
+		"05 when present(2)",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("markdown is missing %q", want)
