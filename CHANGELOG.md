@@ -18,12 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Version | Date | Status | Summary |
 | :--- | :--- | :--- | :--- |
-| [v0.20.0](#v0200) | 2026-12-23 | Delivered |  |
-| [v0.19.1](#v0191) | 2026-12-22 | Delivered |  |
-| [v0.19.0](#v0190) | 2026-12-21 | Delivered |  |
-| [v0.18.0](#v0180) | 2026-12-14 | Delivered |  |
+| [v0.20.1](#v0201) | 2026-12-23 | Delivered | The changelog gives every release its summary, and fluxrig-ent v0.4.1 ships with it |
+| [v0.20.0](#v0200) | 2026-12-23 | Delivered | An ISO 8583 frame can be read with a spec outside any scenario, a part's value set and the first rule that holds are enforced, EMV data in DE 55 reads as BER-TLV with the reference spec v3.1.2, and a read session cannot fill the audit trail |
+| [v0.19.1](#v0191) | 2026-12-22 | Delivered | The refusals of a read session's request limit are logged, a read session gets 404 outside the API, and a tap to a Rack that is not connected logs at debug |
+| [v0.19.0](#v0190) | 2026-12-21 | Delivered | The API behind fluxrig Studio: taps on the ports of a Rack with stored records, gear pause, resume, restart and message injection, retired versions, and a reference for every stored spec |
+| [v0.18.0](#v0180) | 2026-12-14 | Delivered | Scenario versions in the content store, browser sessions on the API, wires that keep their place across a reload, Go 1.27.5 and Bento v1.23.0, and a static Rack again |
 | [v0.17.1](#v0171) | 2026-12-08 | Delivered | A Mixer that lost its trail no longer writes over the copy in its sink, and nats-server 2.15.3 fixes a queue subscription weight amplification and two races |
-| [v0.17.0](#v0170) | 2026-12-07 | Delivered |  |
+| [v0.17.0](#v0170) | 2026-12-07 | Delivered | A sealed audit trail, the observer gear and run reports (experimental), Conductor metrics, and binary fields in a fluxMsg as bytes (breaking) |
 | [v0.16.0](#v0160) | 2026-11-23 | Delivered | A Coat Check daemon no longer loses a timeout to the bucket's expiry and takes up what was parked before it started, `delete_on_restore` can make a parked entry single use, the moov modules move, and Go 1.26.11 fixes GO-2026-6859 |
 | [v0.15.1](#v0151) | 2026-11-21 | Delivered | A Rack that enrolls again gets the active scenario from the Mixer, which v0.15.0 dropped, and `enrollment.push_timeout` bounds that push |
 | [v0.15.0](#v0150) | 2026-11-21 | Delivered | Several Mixers share one control plane on an operator-run NATS cluster, with a write lease, shared telemetry and per-Rack permissions. Faster failover detection, batched event and log shipping, and a hardened API and Wasm surface |
@@ -38,6 +39,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | [v0.7.1](#v071) | 2026-08-10 | Delivered | ISO 8583 TLV length hardening |
 | [v0.7.0](#v070) | 2026-08-01 | Delivered | Payment switch: Conductor gear, gear manifests, ISO 8583 TLS |
 
+
+## [v0.20.1] - 2026-12-23 {#v0201}
+
+### Changed
+
+- **Every release in the changelog has its summary.** The table at the top
+  of the changelog gave no summary for v0.17.0 to v0.20.0; each row now says
+  what its release brought. Nothing in the code changed.
+- **Released with fluxrig-ent v0.4.1.** That release adds the names of the
+  screens as tooltips on the collapsed rail of fluxrig Studio; see the
+  [enterprise changelog](https://fluxrig.org/docs/enterprise/changelog#v041).
 
 ## [v0.20.0] - 2026-12-23 {#v0200}
 
@@ -1546,7 +1558,8 @@ The payment-switch release: the **Conductor** transaction switch, a manifest sys
 - **Snake Protocol**: Secure tunneling implementation for Rack-to-Mixer connectivity.
 - **FluxMsg**: Canonical JSON schema for inter-gear communication.
 
-[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.20.1...HEAD
+[v0.20.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.1
 [v0.20.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.0
 [v0.19.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.19.1
 [v0.19.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.19.0
