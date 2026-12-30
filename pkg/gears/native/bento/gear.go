@@ -5,6 +5,7 @@ package bento
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -27,14 +28,16 @@ type Gear struct {
 	params map[string]any
 
 	// Runtime
-	stream  *service.Stream
-	env     *service.Environment
-	inChan  chan *fluxmsg.FluxMsg
-	emitFn  func(*fluxmsg.FluxMsg)
-	emitter sdk.PortEmitter // named-port output
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	stream   *service.Stream
+	env      *service.Environment
+	inChan   chan inbound
+	stopped  chan struct{} // closed by Stop
+	stopOnce sync.Once
+	emitFn   func(*fluxmsg.FluxMsg)
+	emitter  sdk.PortEmitter // named-port output
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 
 	// Config
 	config Config
@@ -42,12 +45,30 @@ type Gear struct {
 	// Config - Dynamic Plugin Names
 	inputType  string
 	outputType string
+
+	// Durable events this gear reads (ports.events), with the context they need.
+	eventType    string
+	eventSources []eventSource
+	gearCtx      sdk.GearContext
 }
+
+// inbound is a message on its way into the stream. settle, when set, is the
+// bus acknowledgement that Process deferred: the input's ack calls it once
+// the stream has finished the message.
+type inbound struct {
+	msg    *fluxmsg.FluxMsg
+	settle func(error)
+}
+
+// errStopped is returned by Process after Stop. The bus delivers the message
+// again, to the gear of the next scenario.
+var errStopped = errors.New("bento gear stopped")
 
 // New creates a new instance of the Bento gear.
 func New() *Gear {
 	return &Gear{
-		inChan: make(chan *fluxmsg.FluxMsg, 100),
+		inChan:  make(chan inbound, 100),
+		stopped: make(chan struct{}),
 	}
 }
 
@@ -56,6 +77,7 @@ func (g *Gear) Init(ctx sdk.GearContext) error {
 	g.logger = ctx.Logger().With("type", "bento")
 	g.params = ctx.Config()
 	g.emitter = ctx.Emitter()
+	g.gearCtx = ctx
 
 	// Use the Gear Name to uniquify the plugins in the Global Scope
 	// Use the Gear Name to uniquify the plugins in the Global Scope
@@ -63,6 +85,7 @@ func (g *Gear) Init(ctx sdk.GearContext) error {
 	safeName = strings.ToLower(safeName) // Ensure lowercase
 	g.inputType = fmt.Sprintf("flux_in_%s", safeName)
 	g.outputType = fmt.Sprintf("flux_out_%s", safeName)
+	g.eventType = fmt.Sprintf("flux_evt_%s", safeName)
 
 	// 1. Parse Config
 	var cfg Config
@@ -87,6 +110,13 @@ func (g *Gear) Init(ctx sdk.GearContext) error {
 			for _, o := range outs {
 				outputs = append(outputs, o.(string))
 			}
+		}
+		if evs, ok := p["events"].([]any); ok {
+			sources, errEvents := parseEventSources(ctx, evs)
+			if errEvents != nil {
+				return fmt.Errorf("bento gear %q: ports.events: %w", ctx.GearName(), errEvents)
+			}
+			g.eventSources = sources
 		}
 	}
 	g.config = cfg
@@ -126,8 +156,19 @@ func (g *Gear) Init(ctx sdk.GearContext) error {
 		return err
 	}
 
+	if len(g.eventSources) > 0 {
+		if errEvents := g.registerEventInput(); errEvents != nil {
+			return errEvents
+		}
+	}
+
 	// 4. Auto-Wiring Injection with DYNAMIC names
-	if len(inputs) > 0 {
+	if len(g.eventSources) > 0 {
+		if _, hasInput := cfg.Bento["input"]; hasInput {
+			return fmt.Errorf("bento gear %q has ports.events and its own 'input': the gear injects the input of ports.events, so remove one of them", ctx.GearName())
+		}
+		cfg.Bento["input"] = g.eventInputConfig(inputs)
+	} else if len(inputs) > 0 {
 		if _, hasInput := cfg.Bento["input"]; !hasInput {
 			cfg.Bento["input"] = map[string]any{
 				g.inputType: map[string]any{"name": inputs[0]},
@@ -160,17 +201,21 @@ func (g *Gear) Init(ctx sdk.GearContext) error {
 
 	// A buffer decouples the input from the output: the input is acknowledged
 	// as soon as the message is buffered, before the pipeline has produced
-	// anything. For a gear fed by the bus that is harmless, and it is what the
-	// gear has always injected.
+	// anything. So no buffer is injected when the config has an input, the
+	// flux input injected above included:
 	//
-	// It is not harmless for a config that brings its own input. A synchronous
-	// responder answers the moment the message is acknowledged, so a buffer
-	// makes it answer before there is a body: the caller gets 200 with an empty
-	// response, and nothing reports an error. So the injection is skipped when
-	// the config declares an input, where delivery semantics belong to whoever
-	// wrote it. Bento's own default is no buffer.
-	_, bringsOwnInput := cfg.Bento["input"]
-	if _, hasBuffer := cfg.Bento["buffer"]; !hasBuffer && !bringsOwnInput {
+	//   - The flux input acknowledges a message from the bus when the output
+	//     writes it (Process defers the bus acknowledgement). A buffer would
+	//     acknowledge it on entry, and a stop would lose what it holds.
+	//   - A synchronous responder answers the moment the message is
+	//     acknowledged, so a buffer makes it answer before there is a body:
+	//     the caller gets 200 with an empty response, and nothing reports an
+	//     error.
+	//
+	// Bento's own default is no buffer. A buffer in the config is kept: its
+	// delivery semantics belong to whoever wrote it.
+	_, hasInput := cfg.Bento["input"]
+	if _, hasBuffer := cfg.Bento["buffer"]; !hasBuffer && !hasInput {
 		cfg.Bento["buffer"] = map[string]any{
 			"memory": map[string]any{},
 		}
@@ -224,38 +269,40 @@ func (g *Gear) Start(ctx context.Context, emit func(*fluxmsg.FluxMsg)) error {
 	return nil
 }
 
-// Process handles incoming messages from fluxrig (for Filter Mode).
+// Process hands msg to the stream, whose output emits the results later:
+// Process itself returns nothing. On a wire with acknowledgement Process
+// defers it (sdk.DeferAck), so the bus acknowledges msg when the stream has
+// finished it: written by the output, or dropped by the pipeline. A stop or a
+// crash before that leaves msg unacknowledged, and the bus delivers it again.
+// On a wire in memory there is nothing to defer, and msg is accepted when it
+// enters the queue.
 func (g *Gear) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.FluxMsg, error) {
-	// Determine if we should push to Bento.
-	// If Bento is in "Processor Mode", it uses 'flux_in' which reads from inChan.
-	// We assume if Process is called, it's wired to this gear.
-
-	// We Must PUSH to inChan.
-	// BUT 'Process' in SDK expects a return immediately?
-	// The SDK interface supports "Filter" pattern where Process returns the result.
-	// However, Bento is async pipeline.
-	// We cannot map Process(msg) -> Bento -> return result reliably in one synchronous call
-	// unless we use a request/response channel pair per message, which is slow.
-
-	// Strategy for Bento Gear:
-	// It ALWAYS acts as a "Source" that happens to read from "inChan".
-	// When used as a Filter in Scenario, the SDK might call Process.
-	// If we return nil, the SDK considers it "consumed".
-	// The Bento Output ('flux_out') will call Emit later.
-	// So we return nil, nil.
+	in := inbound{msg: msg}
+	if settle, ok := sdk.DeferAck(ctx); ok {
+		in.settle = settle
+	}
 	select {
-	case g.inChan <- msg:
-		return nil, nil // Consumed, result will come via Emit
+	case <-g.stopped:
+		return nil, errStopped
+	default:
+	}
+	select {
+	case g.inChan <- in:
+		return nil, nil
+	case <-g.stopped:
+		return nil, errStopped
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
+// Stop ends the stream. A message still queued or inside the stream is not
+// acknowledged, so the bus delivers it again.
 func (g *Gear) Stop() error {
+	g.stopOnce.Do(func() { close(g.stopped) })
 	if g.cancel != nil {
 		g.cancel()
 	}
-	close(g.inChan)
 	if g.stream != nil {
 		_ = g.stream.Stop(g.ctx)
 	}
@@ -288,10 +335,8 @@ type fluxInput struct {
 func (i *fluxInput) Connect(ctx context.Context) error { return nil }
 func (i *fluxInput) Read(ctx context.Context) (*service.Message, service.AckFunc, error) {
 	select {
-	case msg, ok := <-i.g.inChan:
-		if !ok {
-			return nil, nil, service.ErrEndOfInput
-		}
+	case in := <-i.g.inChan:
+		msg := in.msg
 		bMsg := ToBentoMessage(msg)
 		// The payload is logged only at TRACE, with card numbers masked.
 		if i.g.logger.Enabled(ctx, logger.LevelTrace) {
@@ -299,7 +344,14 @@ func (i *fluxInput) Read(ctx context.Context) (*service.Message, service.AckFunc
 		} else {
 			i.g.logger.Debug("Bento Input Read", "id", msg.FluxID, "size", len(msg.RawPayload))
 		}
-		return bMsg, func(ctx context.Context, err error) error { return nil }, nil
+		return bMsg, func(_ context.Context, err error) error {
+			if in.settle != nil {
+				in.settle(err)
+			}
+			return nil
+		}, nil
+	case <-i.g.stopped:
+		return nil, nil, service.ErrEndOfInput
 	case <-ctx.Done():
 		return nil, nil, service.ErrEndOfInput
 	}
@@ -324,9 +376,11 @@ func (o *fluxOutput) Write(ctx context.Context, msg *service.Message) error {
 	}
 	// The default "out" port uses the Start emit callback, which in the runtime
 	// is exactly Emit("out"), so single-output gears behave identically. Named
-	// ports require the PortEmitter.
+	// ports require the PortEmitter. A gear that reads events takes it for "out"
+	// too: the callback reports no error, and a failed emission must not ack an
+	// event.
 	switch {
-	case port == "out" && o.g.emitFn != nil:
+	case port == "out" && o.g.emitFn != nil && (len(o.g.eventSources) == 0 || o.g.emitter == nil):
 		o.g.emitFn(fm)
 	case o.g.emitter != nil:
 		if e := o.g.emitter.Emit(port, fm); e != nil {
@@ -335,7 +389,7 @@ func (o *fluxOutput) Write(ctx context.Context, msg *service.Message) error {
 	case o.g.emitFn != nil:
 		o.g.emitFn(fm)
 	}
-	o.g.logger.Info("Bento Output Emitted", "id", fm.FluxID, "port", port)
+	o.g.logger.Debug("Bento Output Emitted", "id", fm.FluxID, "port", port)
 	return nil
 }
 func (o *fluxOutput) Close(ctx context.Context) error { return nil }

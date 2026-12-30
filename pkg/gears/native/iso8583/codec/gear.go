@@ -278,8 +278,8 @@ func (g *Gear) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Flux
 		}
 	}
 
-	g.logger.Info("Codec message processed",
-		"flux_id", fmt.Sprintf("0x%x", msg.FluxID),
+	g.logger.Debug("Codec message processed",
+		"flux_id", msg.FluxID.String(),
 		"direction", dir,
 		"mti", mti,
 		"fields", fields,
@@ -301,20 +301,16 @@ func (g *Gear) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Flux
 const mtiClassLen = 2
 
 func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
-	if g.moovSpec == nil {
-		return "", nil, fmt.Errorf("moovSpec not initialized")
+	isoMsg, err := g.unpack(msg)
+	if err != nil {
+		return "", nil, err
 	}
-	isoMsg := iso8583.NewMessage(g.moovSpec)
-	if isoMsg == nil {
-		return "", nil, fmt.Errorf("failed to create isoMsg from moovSpec")
-	}
-	// Panic recovery for the rest of this function (Unpack has its own recovery
-	// below, closer to the panic). A named error return, set here, is required:
-	// with unnamed returns a recovered panic falls through to the zero values
-	// ("", nil, nil), which is exactly the "panic reads as a successful decode"
-	// bug 4c9d2b6 fixed for Unpack, reopened one function-scope out for any
-	// panic in the field-extraction loop below (a malformed spec, a nil bitmap
-	// edge case, a future moov-io change).
+	// Panic recovery for the field extraction. A named error return, set here,
+	// is required: with unnamed returns a recovered panic falls through to the
+	// zero values ("", nil, nil), which is exactly the "panic reads as a
+	// successful decode" bug 4c9d2b6 fixed for Unpack, reopened one
+	// function-scope out for any panic in the field-extraction loop (a
+	// malformed spec, a nil bitmap edge case, a future moov-io change).
 	defer func() {
 		if r := recover(); r != nil {
 			g.logger.Error("decode panic recovered",
@@ -324,23 +320,40 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 			err = fmt.Errorf("panic during decode: %v", r)
 		}
 	}()
-	// Panic recovery for Unpack. A panic must become the unpack error: leaving
-	// unpackErr at its zero value would let the caller treat a message that
-	// paniced mid-parse as successfully decoded.
-	var unpackErr error
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				g.logger.Error("unpack panic recovered", "panic", r, "raw_payload_len", len(msg.RawPayload), "stack", string(debug.Stack()))
-				unpackErr = fmt.Errorf("panic during unpack: %v", r)
-			}
-		}()
-		unpackErr = isoMsg.Unpack(msg.RawPayload)
-	}()
-	if unpackErr != nil {
-		return "", nil, fmt.Errorf("unpack failed: %w", unpackErr)
-	}
+	mti, present := g.fill(isoMsg, msg, nil)
+	return mti, present, nil
+}
 
+// unpack reads the raw payload of msg with the spec. On an error it still
+// returns the message, which holds the MTI, the bitmap and the fields read
+// before the one that failed: an inspection lays those out.
+func (g *Gear) unpack(msg *fluxmsg.FluxMsg) (isoMsg *iso8583.Message, err error) {
+	if g.moovSpec == nil {
+		return nil, fmt.Errorf("moovSpec not initialized")
+	}
+	isoMsg = iso8583.NewMessage(g.moovSpec)
+	if isoMsg == nil {
+		return nil, fmt.Errorf("failed to create isoMsg from moovSpec")
+	}
+	// Panic recovery for Unpack. A panic must become the unpack error: leaving
+	// it at its zero value would let the caller treat a message that paniced
+	// mid-parse as successfully decoded.
+	defer func() {
+		if r := recover(); r != nil {
+			g.logger.Error("unpack panic recovered", "panic", r, "raw_payload_len", len(msg.RawPayload), "stack", string(debug.Stack()))
+			err = fmt.Errorf("unpack failed: panic during unpack: %v", r)
+		}
+	}()
+	if unpackErr := isoMsg.Unpack(msg.RawPayload); unpackErr != nil {
+		return isoMsg, fmt.Errorf("unpack failed: %w", unpackErr)
+	}
+	return isoMsg, nil
+}
+
+// fill copies the fields of an unpacked message into msg, under their numbers
+// and aliases, with their parts. keep, when set, limits it to the fields it
+// accepts; the MTI is always copied. It returns the MTI and the fields copied.
+func (g *Gear) fill(isoMsg *iso8583.Message, msg *fluxmsg.FluxMsg, keep func(id int) bool) (string, []int) {
 	mti, _ := isoMsg.GetString(0)
 	mti = fixedWidth(isoMsg.GetField(0), mti)
 	if len(mti) > 0 {
@@ -353,12 +366,15 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 	bitmap := isoMsg.Bitmap()
 	if bitmap == nil {
 		g.logger.Warn("decode: bitmap is nil, cannot iterate fields")
-		return mti, presentFields, nil
+		return mti, presentFields
 	}
 
 	// Bitmap starts at field 1, but MTI is field 0
 	for i := 0; i <= 128; i++ {
 		if i > 0 && !bitmap.IsSet(i) {
+			continue
+		}
+		if keep != nil && i > 0 && !keep(i) {
 			continue
 		}
 
@@ -368,9 +384,15 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 			continue
 		}
 		val = fixedWidth(isoMsg.GetField(i), val)
+		// A positional composite is presented by its digits, not its packed bytes.
+		if comp, ok := isoMsg.GetField(i).(*field.Composite); ok && isPositionalComposite(comp) {
+			if digits, err := positionalDigits(comp); err == nil {
+				val = digits
+			}
+		}
 
 		raw, rawErr := isoMsg.GetBytes(i)
-		stored := storable(val, raw, rawErr)
+		stored := storable(val, raw, rawErr, isBinaryField(isoMsg.GetField(i)))
 
 		alias, ok := g.meta.Aliases[i]
 		if ok {
@@ -379,6 +401,7 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 		// Always store in Data with field prefix for transparency/trace.
 		key := fmt.Sprintf("iso8583.field.%d", i)
 		_ = msg.Set(key, stored)
+		g.setPositionalPartAliases(msg, i, stored)
 
 		// presentFields reports what actually landed in Data — not what the
 		// bitmap promised. A failed GetString above skips the field, and
@@ -418,7 +441,7 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 					if subRawErr != nil {
 						return
 					}
-					subStored := storable(subVal, subRaw, subRawErr)
+					subStored := storable(subVal, subRaw, subRawErr, isBinaryField(subField))
 
 					// 1. Raw Subfield ID
 					_ = msg.Set(fmt.Sprintf("iso8583.field.%d.%s", i, subKey), subStored)
@@ -436,7 +459,7 @@ func (g *Gear) decode(msg *fluxmsg.FluxMsg) (_ string, _ []int, err error) {
 
 	g.preserveUnknownTags(isoMsg, msg)
 
-	return mti, presentFields, nil
+	return mti, presentFields
 }
 
 // patchMoovSpecForDecode makes the compiled spec safe to pack and unpack.
@@ -462,11 +485,26 @@ func fixedWidth(f field.Field, val string) string {
 //
 // Every place a decoded value enters Data must go through here. A single path
 // that skips it, an alias for instance, is enough to lose the message.
-func storable(val string, raw []byte, rawErr error) any {
-	if rawErr == nil && !utf8.ValidString(val) {
+//
+// binary says the wire field is a binary type (Binary or Hex). Its text form is
+// hex, which is always valid UTF-8, so the validity check alone would keep the
+// hex text. The encoder then packs that text as bytes and the field comes back
+// with every byte doubled. A binary field is stored as its bytes.
+func storable(val string, raw []byte, rawErr error, binary bool) any {
+	if rawErr == nil && (binary || !utf8.ValidString(val)) {
 		return raw
 	}
 	return val
+}
+
+// isBinaryField reports whether a wire field carries raw bytes rather than text.
+func isBinaryField(f field.Field) bool {
+	switch f.(type) {
+	case *field.Binary, *field.Hex:
+		return true
+	default:
+		return false
+	}
 }
 
 // unknownTagsKey holds TLV tags present on the wire but absent from the spec.
@@ -564,7 +602,7 @@ func (g *Gear) encode(msg *fluxmsg.FluxMsg) (string, []int, error) {
 			continue
 		}
 		strVal := fmt.Sprintf("%v", val)
-		if err := isoMsg.Field(id, strVal); err != nil {
+		if err := setField(isoMsg, g.moovSpec, id, strVal); err != nil {
 			return mti, presentFields, fmt.Errorf("failed to set field %d (%s): %w", id, alias, err)
 		}
 		presentFields = append(presentFields, id)
@@ -592,7 +630,7 @@ func (g *Gear) encode(msg *fluxmsg.FluxMsg) (string, []int, error) {
 			continue
 		}
 		strVal := fmt.Sprintf("%v", val)
-		if err := isoMsg.Field(i, strVal); err != nil {
+		if err := setField(isoMsg, g.moovSpec, i, strVal); err != nil {
 			return mti, presentFields, fmt.Errorf("failed to set raw field %d: %w", i, err)
 		}
 		presentFields = append(presentFields, i)
@@ -756,7 +794,7 @@ func gearAttrsFor(name, dir string) []attribute.KeyValue {
 // -- an operator who chose to drop bad messages does not get a different answer
 // because this one was well formed and wrong rather than malformed.
 func (g *Gear) applyRules(ctx context.Context, msg *fluxmsg.FluxMsg, mti, dir string, gearAttrs []attribute.KeyValue) error {
-	violations := g.validator.Validate(subject{mti: mti, msg: msg})
+	violations := g.validator.Validate(subject{mti: mti, msg: msg, parts: g.positionalParts})
 	if len(violations) == 0 {
 		return nil
 	}
@@ -775,7 +813,7 @@ func (g *Gear) applyRules(ctx context.Context, msg *fluxmsg.FluxMsg, mti, dir st
 			attribute.String("mti", mti),
 		)...))
 		g.logger.Warn("Message breaks a spec rule",
-			"flux_id", fmt.Sprintf("0x%x", msg.FluxID),
+			"flux_id", msg.FluxID.String(),
 			"direction", dir,
 			"mti", mti,
 			"severity", severity,
@@ -820,4 +858,31 @@ func firstRejection(vs []sdl.Violation) string {
 		}
 	}
 	return vs[0].String()
+}
+
+// setPositionalPartAliases stores each part of a positional field under the
+// alias the spec gives it, so a mapping or a responder rule reads the part as
+// it reads a part of a composite. A positional field that is not a Moov
+// composite holds its parts only in its whole value, and the part's own key
+// (iso8583.field.<id>.<part>) cannot sit under a key that already holds that
+// value. A sensitive field keeps its parts inside the whole value only, so no
+// new key carries a part of it.
+func (g *Gear) setPositionalPartAliases(msg *fluxmsg.FluxMsg, id int, stored any) {
+	aliases := g.meta.SubAliases[id]
+	if len(aliases) == 0 || g.meta.SecureIDs[id] {
+		return
+	}
+	whole, ok := stored.(string)
+	if !ok {
+		return
+	}
+	keys, parts, ok := g.positionalParts(id, whole)
+	if !ok {
+		return
+	}
+	for _, k := range keys {
+		if alias, ok := aliases[k]; ok && alias != "" {
+			_ = msg.Set(alias, parts[k])
+		}
+	}
 }

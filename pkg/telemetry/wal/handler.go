@@ -5,7 +5,9 @@ package wal
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -54,12 +56,12 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 
 	// Add pre-formatted attributes
 	for _, a := range h.preAttrs {
-		attrs[string(a.Key)] = a.Value.Any()
+		addAttr(attrs, "", a)
 	}
 
-	// Add record level attributes
+	// Add record level attributes, under the group of the handler
 	r.Attrs(func(a slog.Attr) bool {
-		attrs[string(a.Key)] = a.Value.Any()
+		addAttr(attrs, h.groupPrefix, a)
 		return true
 	})
 
@@ -109,6 +111,50 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 	// Note: Writer handles concurrency lock, but Handler.Handle might be called concurrently.
 	// Writer is thread-safe.
 	return h.writer.Write(msg)
+}
+
+// addAttr adds one attribute under prefix, as a value that encodes: an error
+// as its text, a group as its attributes with dotted keys, and a LogValuer as
+// the value it resolves to. An error stored as itself encodes as an empty map,
+// and the line loses its cause.
+func addAttr(attrs map[string]any, prefix string, a slog.Attr) {
+	v := a.Value.Resolve()
+	if v.Kind() == slog.KindGroup {
+		group := v.Group()
+		if a.Key != "" {
+			prefix += a.Key + "."
+		}
+		for _, g := range group {
+			addAttr(attrs, prefix, g)
+		}
+		return
+	}
+	if a.Key == "" {
+		return
+	}
+	attrs[prefix+a.Key] = attrValue(v)
+}
+
+// attrValue is the value of a resolved attribute that is not a group.
+func attrValue(v slog.Value) any {
+	switch v.Kind() {
+	case slog.KindAny:
+		switch x := v.Any().(type) {
+		case nil:
+			return nil
+		case error:
+			return x.Error()
+		case fmt.Stringer:
+			return x.String()
+		}
+		return v.Any()
+	case slog.KindDuration:
+		return v.Duration().String()
+	case slog.KindTime:
+		return v.Time().UTC().Format(time.RFC3339Nano)
+	default:
+		return v.Any()
+	}
 }
 
 func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {

@@ -4,6 +4,7 @@
 from toxiproxy import Toxiproxy
 from robot.api import logger
 from robot.api.deco import keyword, library
+from ports import port as shifted_port
 
 @library(scope="GLOBAL")
 class ToxiProxyLibrary:
@@ -18,11 +19,11 @@ class ToxiProxyLibrary:
         self.proxies = {}
 
     @keyword
-    def connect_to_toxiproxy(self, host: str = "localhost:8474"):
+    def connect_to_toxiproxy(self, host: str = f"localhost:{shifted_port(8474)}"):
         """Connects to the Toxiproxy server API (host is "host:port")."""
         self.server = Toxiproxy()
         h, _, p = host.partition(":")
-        self.server.update_api_consumer(h or "127.0.0.1", int(p or 8474))
+        self.server.update_api_consumer(h or "127.0.0.1", int(p or shifted_port(8474)))
         if not self.server.running():
             raise RuntimeError(f"Toxiproxy server not reachable at {host}")
         logger.info(f"Connected to Toxiproxy at {host}")

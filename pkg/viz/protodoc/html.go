@@ -72,6 +72,9 @@ func HTMLDoc(doc *Document) string {
 			w(" %d private elements are omitted from this variant.", doc.Withheld)
 		}
 	}
+	if doc.Private > 0 {
+		w(" %s, each marked %s.", privateCount(doc.Private), privateChip)
+	}
 	lit("</p>\n")
 	// A reference outlives the deployment it described, and paper carries no
 	// URL. Without the version on it, a reader cannot tell which protocol they
@@ -205,8 +208,8 @@ func HTMLDoc(doc *Document) string {
 				// Both the number and the name lead to the element: the number is
 				// what a reader scans, the name is what they reach for.
 				w("<tr><td class=\"n\"><a class=\"xref\" href=\"#de-%d\">%d</a></td>"+
-					"<td><a class=\"xref\" href=\"#de-%d\">%s</a></td><td>%s</td>",
-					row.DE, row.DE, row.DE, esc(row.Name), chip("u", row.Usage))
+					"<td><a class=\"xref\" href=\"#de-%d\">%s</a>%s</td><td>%s</td>",
+					row.DE, row.DE, row.DE, esc(row.Name), privateMark(row.Private), chip("u", row.Usage))
 				if m.ShowResponse {
 					w("<td>%s</td>", chip("r", row.ResponseValue))
 				}
@@ -229,7 +232,7 @@ func HTMLDoc(doc *Document) string {
 	lit("<h2>Data elements</h2>\n")
 	for _, f := range doc.FieldViews {
 		lit(`<div class="head">`)
-		w("<h3 id=\"de-%d\">DE %d — %s</h3>", f.DE, f.DE, esc(f.Name))
+		w("<h3 id=\"de-%d\">DE %d — %s%s</h3>", f.DE, f.DE, esc(f.Name), privateMark(f.Private))
 		// The source belongs beside the title it explains, not at the foot of a
 		// section the reader has already scrolled past.
 		if f.Wire != "" || f.Source != "" {
@@ -318,10 +321,18 @@ func HTMLDoc(doc *Document) string {
 			if p.TLV {
 				head = "Tag"
 			}
-			w("<div class=\"tw\"><table><thead><tr><th class=\"n\">%s</th><th>Name</th><th>Values</th></tr></thead><tbody>\n", head)
-			for _, row := range p.Rows {
-				w("<tr><td class=\"n\">%s</td><td>%s</td><td>%s</td></tr>\n",
-					esc(row.Key), esc(row.Name), link.valueSetRef(row.Values))
+			if p.TLV {
+				w("<div class=\"tw\"><table><thead><tr><th class=\"n\">%s</th><th>Name</th><th>Values</th></tr></thead><tbody>\n", head)
+				for _, row := range p.Rows {
+					w("<tr><td class=\"n\">%s</td><td>%s</td><td>%s</td></tr>\n",
+						esc(row.Key), esc(row.Name), link.valueSetRef(row.Values))
+				}
+			} else {
+				w("<div class=\"tw\"><table><thead><tr><th class=\"n\">%s</th><th>Digits</th><th>Name</th><th>Values</th></tr></thead><tbody>\n", head)
+				for _, row := range p.Rows {
+					w("<tr><td class=\"n\">%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n",
+						esc(row.Key), esc(partDigits(row)), esc(row.Name), link.valueSetRef(row.Values))
+				}
 			}
 			lit("</tbody></table></div>\n")
 		}
@@ -386,6 +397,33 @@ func HTMLDoc(doc *Document) string {
 		lit("</dl>\n")
 	}
 	lit("</div>\n")
+
+	if sim := doc.Simulation; sim != nil {
+		lit(`<div class="sect" data-sec="simulation">`)
+		lit("<h2 id=\"simulation\">Simulation</h2>\n")
+		lit("<p>How the generator draws traffic from this spec, and what each message starts from. ")
+		lit("These are the values a generator puts in a message, not what a message must carry: ")
+		lit("the rules above say that.</p>\n")
+
+		lit("<h3 id=\"simulation-mix\">Traffic mix</h3>\n")
+		lit(`<div class="tw"><table><thead><tr><th>Message</th><th>Weight</th><th>Share</th></tr></thead><tbody>`)
+		for _, m := range sim.Mix {
+			w("<tr><td class=\"mono\">%s</td><td>%d</td><td>%.1f%%</td></tr>", esc(messageLabel(m.MTI, m.Name)), m.Weight, m.Share)
+		}
+		lit("</tbody></table></div>\n")
+
+		if len(sim.Defaults) > 0 {
+			lit("<h3 id=\"simulation-defaults\">Defaults</h3>\n")
+			lit("<p>Every template starts from these values. A message's own template sets its fields on top.</p>\n")
+			simRowsHTML(w, lit, sim.Defaults)
+		}
+
+		for _, t := range sim.Templates {
+			w("<h3 id=\"simulation-%s\">Template %s</h3>\n", esc(t.MTI), esc(messageLabel(t.MTI, t.Name)))
+			simRowsHTML(w, lit, t.Rows)
+		}
+		lit("</div>\n")
+	}
 
 	if len(doc.ValueSets) > 0 {
 		lit(`<div class="sect" data-sec="values">`)
@@ -504,11 +542,51 @@ func HTMLDoc(doc *Document) string {
 		}
 	}
 	w(`<div id="srcstore" hidden>%s</div>`+"\n", store.String())
-	w("<script>%s</script>\n</body>\n</html>\n", pageJS)
+	w("<script>%s%s</script>\n</body>\n</html>\n", themeJS, pageJS)
 	return b.String()
 }
 
 func esc(s string) string { return html.EscapeString(s) }
+
+// privateChip marks an element the spec declares scope: private. The complete
+// scope shows every element, so the mark is what tells a reader which ones the
+// public variant leaves out.
+const privateChip = `<span class="chip p-private" title="The spec marks this element scope: private. The public variant leaves it out.">private</span>`
+
+// privateMark is the chip after a name, or nothing for a public element.
+func privateMark(private bool) string {
+	if !private {
+		return ""
+	}
+	return " " + privateChip
+}
+
+// privateCount says how many shown elements are private.
+func privateCount(n int) string {
+	if n == 1 {
+		return "1 element is private"
+	}
+	return strconv.Itoa(n) + " elements are private"
+}
+
+// messageLabel reads a message as its code and, when the catalog names it, its
+// name: "0200 Financial Request".
+func messageLabel(mti, name string) string {
+	if name == "" {
+		return mti
+	}
+	return mti + " " + name
+}
+
+// simRowsHTML writes one generated-value table: the data element, its name, and
+// the value the generator puts there.
+func simRowsHTML(w func(string, ...any), lit func(...string), rows []SimRow) {
+	lit(`<div class="tw"><table><thead><tr><th class="n">Element</th><th>Name</th><th>Value</th></tr></thead><tbody>`)
+	for _, r := range rows {
+		w("<tr><td class=\"n\">%d</td><td>%s</td><td class=\"mono\">%s</td></tr>", r.DE, esc(r.Name), esc(r.Value))
+	}
+	lit("</tbody></table></div>\n")
+}
 
 // paragraphsHTML renders authored prose. Blank lines separate paragraphs and
 // nothing else is interpreted: a spec is written by someone else, and prose that
@@ -771,10 +849,17 @@ func valueTableHTML(t ValueTable, withHeading bool) string {
 	if t.Closed {
 		claim = "this list is complete; anything else is invalid."
 	}
+	// A value list is long and read as a reference, so it starts folded: the summary
+	// says what the list is and how many values it holds, and the reader opens it.
+	count := fmt.Sprintf("%d values", len(t.Rows))
+	if len(t.Rows) == 1 {
+		count = "1 value"
+	}
+	b.WriteString(`<details class="vals">`)
 	if withHeading {
-		fmt.Fprintf(&b, "<p class=\"lbl\"><strong>%s</strong> — %s</p>\n", esc(t.Heading), claim)
+		fmt.Fprintf(&b, "<summary><strong>%s</strong> — %s · %s</summary>\n", esc(t.Heading), claim, count)
 	} else {
-		fmt.Fprintf(&b, "<p class=\"pair\">%s</p>\n", strings.ToUpper(claim[:1])+claim[1:])
+		fmt.Fprintf(&b, "<summary>%s · %s</summary>\n", strings.ToUpper(claim[:1])+claim[1:], count)
 	}
 	b.WriteString(`<div class="tw"><table><thead><tr><th>Value</th><th>Name</th>`)
 	if t.HasCat {
@@ -794,6 +879,18 @@ func valueTableHTML(t ValueTable, withHeading bool) string {
 		}
 		b.WriteString("</tr>\n")
 	}
-	b.WriteString("</tbody></table></div>\n")
+	b.WriteString("</tbody></table></div>\n</details>\n")
 	return b.String()
+}
+
+// partDigits is a positional part's position and encoding on one line: "1–2 (BCD)".
+func partDigits(row PartRow) string {
+	switch {
+	case row.Digits != "" && row.Enc != "":
+		return row.Digits + " (" + row.Enc + ")"
+	case row.Digits != "":
+		return row.Digits
+	default:
+		return ""
+	}
 }

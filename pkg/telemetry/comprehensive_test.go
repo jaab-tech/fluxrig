@@ -167,7 +167,7 @@ func TestExporterConstructors(t *testing.T) {
 	}
 
 	// 4. MetricExporter
-	me := telemetry.NewMetricExporter(w)
+	me := telemetry.NewMetricExporter(w, 0)
 	if me == nil {
 		t.Error("NewMetricExporter returned nil")
 	}

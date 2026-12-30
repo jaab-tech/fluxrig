@@ -67,7 +67,7 @@ cleanup() {
 trap cleanup EXIT
 
 # 0. Prep
-lsof -ti :9165 -ti :4285 -ti :10101 -ti :10102 2>/dev/null | xargs kill -9 2>/dev/null || true
+require_free_ports 9165 4285 10101 10102
 
 # 1. Mixer, two Racks, one scenario. Only the log level is set, and only to make the
 # run at another level possible: the default is "info".
@@ -130,8 +130,11 @@ until [ "$(stream_bytes)" -gt $((MESSAGES * 100)) ]; do
 done
 log_success "The traffic crossed the Mixer's message stream ($(stream_bytes) bytes)."
 
+# The count of the decode gear says that the ISO path ran, at any log level: the codec
+# logs each message only at debug.
 decoded() {
-    grep -ac "Codec message processed" "$WORK_DIR/rack-a/rack.stdout" 2>/dev/null
+    curl -s --max-time 2 "${API_URL}/telemetry/metrics?name=flux.gear.messages_out&entity=decode-request&since=10m&limit=100" \
+        | grep -c '"value":[1-9]'
 }
 deadline=$((SECONDS + STREAM_TIMEOUT))
 until [ "$(decoded)" -gt 0 ]; do
@@ -190,6 +193,11 @@ fi
 DB="$WORK_DIR/mixer/data/flux.duckdb"
 [ -f "$DB" ] || fail "The Mixer left no DuckDB database."
 ROWS=0
+# A database file is readable only by a DuckDB as new as the one that created it. A
+# command line tool older than the DuckDB the Mixer links fails here, not in the search.
+if ! duckdb -readonly "$DB" -c "SELECT 1" > /dev/null 2> "$WORK_DIR/duckdb_open.err"; then
+    fail "The duckdb command line tool ($(duckdb --version 2>/dev/null)) cannot open the Mixer's database: $(head -1 "$WORK_DIR/duckdb_open.err" | sed 's/\.$//'). Install the DuckDB release that go.mod names through duckdb-go."
+fi
 TABLES=$(duckdb -readonly "$DB" -noheader -list -c "SELECT table_name FROM information_schema.tables WHERE table_schema='main'" 2>/dev/null)
 [ -n "$TABLES" ] || fail "The DuckDB database has no tables to read."
 for t in $TABLES; do
@@ -225,8 +233,13 @@ done < <(parquet_files)
 log_success "Searched $PARQUET_ROWS Parquet rows."
 
 # What was searched has to include the events of these messages, or a clean result says
-# nothing about them: the decode log of the codec, and the spans of the messages on the bus.
-[ "$DECODE_EVENTS" -gt 0 ] || fail "No decode event of the codec is in the Parquet logs: the messages left no trace to search."
+# nothing about them: the spans of the messages on the bus and, at debug, the decode log
+# of the codec. At info the codec writes no line per message.
+if [ "$LOG_LEVEL" = "debug" ] || [ "$LOG_LEVEL" = "trace" ]; then
+    [ "$DECODE_EVENTS" -gt 0 ] || fail "No decode event of the codec is in the Parquet logs: the messages left no trace to search."
+elif [ "$LOG_LEVEL" = "info" ]; then
+    [ "$DECODE_EVENTS" -eq 0 ] || fail "The codec logged $DECODE_EVENTS messages at info: a line per message belongs at debug."
+fi
 [ "$SPAN_EVENTS" -gt 0 ] || fail "No span of a message on the bus is in the Parquet files."
 log_success "The search covered $DECODE_EVENTS decode events and $SPAN_EVENTS message spans."
 

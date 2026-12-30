@@ -10,7 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/moov-io/iso8583"
 	"github.com/moov-io/iso8583/specs"
+	"gopkg.in/yaml.v3"
 )
 
 const refSpec = "../../../../../../examples/specs/iso8583-v87-ascii.yaml"
@@ -137,28 +139,188 @@ func TestWireBaseIsConsumedNotCopied(t *testing.T) {
 }
 
 // Layer ownership is enforced, not just documented. A wire key on a semantic
-// entry must fail at load rather than quietly winning over the wire document.
-func TestSemanticLayerMayNotCarryWireKeys(t *testing.T) {
+// A field declares its wire attributes next to its name and meaning, when the
+// spec carries its own wire layer: one definition per field, not two places.
+func TestWireAttributesMayBeDeclaredOnTheField(t *testing.T) {
 	doc := []byte(`
 spec:
   id: t
+  version: 1.0.0
+  wire:
+    format: moov
+  messages:
+    catalog:
+      "0200": {name: Request, flow: request, pairs_with: "0210"}
+      "0210": {name: Response, flow: response, pairs_with: "0200"}
+  fields:
+    0:
+      name: MTI
+      wire:
+        type: String
+        length: 4
+        enc: ASCII
+        prefix: ASCII.Fixed
+    2:
+      name: PAN
+      alias: card.pan
+      wire:
+        type: String
+        length: 19
+        enc: ASCII
+        prefix: ASCII.LL
+`)
+	tmp := t.TempDir() + "/spec.yaml"
+	if err := os.WriteFile(tmp, doc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadSpec(tmp); err != nil {
+		t.Fatalf("a field declaring its wire attributes was refused: %v", err)
+	}
+}
+
+// A field's own attribute overrides the same attribute in spec.wire.fields: the
+// field entry is the most specific statement, so it wins for that field.
+func TestAFieldAttributeOverridesWireFields(t *testing.T) {
+	doc := []byte(`
+spec:
+  id: t
+  version: 1.0.0
+  wire:
+    format: moov
+    fields:
+      2:
+        type: String
+        length: 19
+        enc: ASCII
+        prefix: ASCII.LL
+  fields:
+    2:
+      name: PAN
+      wire:
+        length: 16
+`)
+	out, err := WireDocument(doc, "")
+	if err != nil {
+		t.Fatalf("wire document: %v", err)
+	}
+	var wire struct {
+		Fields map[string]map[string]any `yaml:"fields"`
+	}
+	if err := yaml.Unmarshal(out, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := toInt(wire.Fields["2"]["length"]); n != 16 {
+		t.Fatalf("field 2 length = %v, want 16: the field entry should override spec.wire.fields", wire.Fields["2"]["length"])
+	}
+	if wire.Fields["2"]["prefix"] != "ASCII.LL" {
+		t.Fatalf("attributes the field does not declare should still come from spec.wire.fields, got prefix %v", wire.Fields["2"]["prefix"])
+	}
+}
+
+// The wire section may be omitted when the fields carry every attribute. A spec
+// with no wire key at all still loads and decodes a message.
+func TestSpecWithoutAWireSectionLoadsWhenFieldsAreComplete(t *testing.T) {
+	doc := []byte(`
+spec:
+  id: t
+  version: 1.0.0
+  messages:
+    catalog:
+      "0200": {name: Request, flow: request, pairs_with: "0210"}
+      "0210": {name: Response, flow: response, pairs_with: "0200"}
+  fields:
+    0:
+      name: MTI
+      wire:
+        type: String
+        length: 4
+        enc: ASCII
+        prefix: ASCII.Fixed
+    1:
+      name: Bitmap
+      wire:
+        type: Bitmap
+        length: 8
+        enc: Binary
+        prefix: Binary.Fixed
+    2:
+      name: PAN
+      alias: card.pan
+      wire:
+        type: String
+        length: 19
+        enc: ASCII
+        prefix: ASCII.LL
+`)
+	spec, _, err := LoadSpecContent(doc, "")
+	if err != nil {
+		t.Fatalf("a spec with no wire section was refused: %v", err)
+	}
+	msg := []byte("0200" + "\x40\x00\x00\x00\x00\x00\x00\x00" + "16" + "4111111111111111")
+	isoMsg := iso8583.NewMessage(spec)
+	if err := isoMsg.Unpack(msg); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	if pan, _ := isoMsg.GetString(2); pan != "4111111111111111" {
+		t.Fatalf("field 2 = %q, want the PAN", pan)
+	}
+}
+
+// A field's own attributes override the included base: the definition under
+// spec.fields wins over the file it includes, key by key.
+func TestFieldAttributesOverrideTheIncludedBase(t *testing.T) {
+	doc := []byte(`
+spec:
+  id: t
+  version: 1.0.0
+  wire:
+    source: "moov:spec87ascii"
+  fields:
+    3:
+      name: Processing code
+      wire:
+        length: 4
+`)
+	out, err := WireDocument(doc, "")
+	if err != nil {
+		t.Fatalf("wire document: %v", err)
+	}
+	var wire struct {
+		Fields map[string]map[string]any `yaml:"fields"`
+	}
+	if err := yaml.Unmarshal(out, &wire); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := wire.Fields["3"]["length"]
+	if !ok {
+		t.Fatal("field 3 has no length in the wire document")
+	}
+	if n, _ := toInt(got); n != 4 {
+		t.Fatalf("field 3 length = %v, want 4: the field entry should override the base", got)
+	}
+}
+
+// Tags belong to a composite's parts, and a description is Moov's label; neither
+// is a field attribute, so both are still refused under spec.fields.
+func TestSemanticLayerStillRefusesTagAndDescription(t *testing.T) {
+	doc := []byte(`
+spec:
+  id: t
+  version: 1.0.0
   wire:
     source: "moov:spec87ascii"
   fields:
     2:
-      alias: card.pan
-      length: 19
+      name: PAN
+      description: Primary account number
 `)
 	tmp := t.TempDir() + "/spec.yaml"
 	if err := os.WriteFile(tmp, doc, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	_, _, err := LoadSpec(tmp)
-	if err == nil {
-		t.Fatal("a wire key under spec.fields was accepted")
-	}
-	if !strings.Contains(err.Error(), "length") || !strings.Contains(err.Error(), "spec.wire.fields") {
-		t.Errorf("error should name the key and where it belongs: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "description") {
+		t.Fatalf("description under spec.fields was not refused as expected: %v", err)
 	}
 }
 
@@ -251,4 +413,52 @@ func TestFileWireSourceStaysInsideSpecDirectory(t *testing.T) {
 			t.Fatal("a symlinked directory inside the spec's directory was followed outside it")
 		}
 	})
+}
+
+// Wire attributes live in the field's wire: subsection. A flat one directly under
+// the field is refused, and the error says where it goes, so there is one form.
+func TestAFlatWireAttributeUnderAFieldIsRefused(t *testing.T) {
+	doc := []byte(`
+spec:
+  id: t
+  version: 1.0.0
+  wire:
+    source: "moov:spec87ascii"
+  fields:
+    2:
+      name: PAN
+      length: 19
+`)
+	tmp := t.TempDir() + "/spec.yaml"
+	if err := os.WriteFile(tmp, doc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := LoadSpec(tmp)
+	if err == nil || !strings.Contains(err.Error(), "wire: subsection") {
+		t.Fatalf("a flat wire attribute under a field was not refused with its place: %v", err)
+	}
+}
+
+// A misspelt key under wire: is refused rather than dropped: a silently ignored
+// attribute would give a field the wrong wire layout without any error.
+func TestAMisspeltWireKeyIsRefused(t *testing.T) {
+	doc := []byte(`
+spec:
+  id: t
+  version: 1.0.0
+  wire:
+    source: "moov:spec87ascii"
+  fields:
+    2:
+      name: PAN
+      wire:
+        bytes_len: 19
+`)
+	out, err := WireDocument(doc, "")
+	if err == nil {
+		t.Fatalf("a misspelt wire key was accepted: %s", out)
+	}
+	if !strings.Contains(err.Error(), "bytes_len") {
+		t.Errorf("error should name the misspelt key: %v", err)
+	}
 }

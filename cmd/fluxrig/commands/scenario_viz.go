@@ -16,6 +16,7 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/sdk"
 	"github.com/jaab-tech/fluxrig/pkg/utils/path"
 	"github.com/jaab-tech/fluxrig/pkg/viz/likec4"
+	"github.com/jaab-tech/fluxrig/pkg/viz/topology"
 )
 
 var scenarioVizCmd = &cobra.Command{
@@ -34,42 +35,15 @@ appear as red placeholder elements, and every irregularity is reported.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		outDir, _ := cmd.Flags().GetString("out")
 
-		safePath, err := path.Sanitize(args[0])
-		if err != nil {
-			return fmt.Errorf("invalid file path: %w", err)
-		}
-		content, err := os.ReadFile(safePath)
-		if err != nil {
-			return fmt.Errorf("failed to read file: %w", err)
-		}
-
-		// The visualizer parses leniently so scenarios written for any
-		// fluxrig version (or broken ones) can still be reviewed.
-		sc, parseNotes, err := likec4.ParseScenario(content)
+		safePath, content, sc, parseNotes, err := loadScenarioForViz(cmd, args[0])
 		if err != nil {
 			return err
-		}
-
-		// The strict runtime schema check is advisory here: visualizing a
-		// broken scenario is precisely how you find what is broken.
-		var strict registry.Scenario
-		if errParse := yaml.Unmarshal(content, &strict); errParse != nil {
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: strict schema parse: %v\n", errParse)
-		} else if errVal := strict.Validate(); errVal != nil {
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: scenario validation: %v\n", errVal)
-		}
-
-		// Classify and link gears from their manifests; unknown types fall
-		// back to name heuristics inside the generator.
-		factory := gears.NewFactory()
-		manifestFor := func(gearType string) (sdk.Manifest, bool) {
-			return factory.Manifest(gearType)
 		}
 
 		out, problems, err := likec4.Generate(sc, &likec4.Source{
 			Name: filepath.Base(safePath),
 			YAML: content,
-		}, manifestFor)
+		}, gearManifests())
 		if err != nil {
 			return err
 		}
@@ -89,6 +63,41 @@ appear as red placeholder elements, and every irregularity is reported.`,
 		}
 		return nil
 	},
+}
+
+// loadScenarioForViz reads a scenario file and parses it leniently, so
+// scenarios written for any fluxrig version (or broken ones) can still be
+// reviewed, and warns on stderr when the strict check of the runtime would
+// refuse it: visualizing a broken scenario is how you find what is broken.
+func loadScenarioForViz(cmd *cobra.Command, arg string) (string, []byte, *topology.Scenario, []string, error) {
+	safePath, err := path.Sanitize(arg)
+	if err != nil {
+		return "", nil, nil, nil, fmt.Errorf("invalid file path: %w", err)
+	}
+	content, err := os.ReadFile(safePath)
+	if err != nil {
+		return "", nil, nil, nil, fmt.Errorf("failed to read file: %w", err)
+	}
+	sc, notes, err := topology.ParseScenario(content)
+	if err != nil {
+		return "", nil, nil, nil, err
+	}
+	var strict registry.Scenario
+	if errParse := yaml.Unmarshal(content, &strict); errParse != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: strict schema parse: %v\n", errParse)
+	} else if errVal := strict.Validate(); errVal != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: scenario validation: %v\n", errVal)
+	}
+	return safePath, content, sc, notes, nil
+}
+
+// gearManifests classifies and links gears from their manifests; a type this
+// build does not know falls back to name heuristics in the generators.
+func gearManifests() topology.ManifestLookup {
+	factory := gears.NewFactory()
+	return func(gearType string) (sdk.Manifest, bool) {
+		return factory.Manifest(gearType)
+	}
 }
 
 func init() {

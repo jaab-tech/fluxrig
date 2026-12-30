@@ -265,7 +265,10 @@ func decodeMTI(payload []byte, offset int, encoding string) (string, int) {
 }
 
 // ExtractHeader parses the header based on variant and extracts metadata.
-// Returns a map of metadata keys to values (e.g. "iso8583.src_id", "iso8583.visa.format_id").
+// Returns a map of metadata keys to values (e.g. "iso8583.src_id",
+// "iso8583.visa.header_format"). It also gives the header the gear removes, in
+// hex: the TPDU (iso8583.tpdu, and for a 5 byte TPDU its id, destination and
+// source), or else the protocol header (iso8583.protocol_header).
 func ExtractHeader(payload []byte, cfg *Config) map[string]string {
 	meta := make(map[string]string)
 
@@ -320,6 +323,20 @@ func ExtractHeader(payload []byte, cfg *Config) map[string]string {
 				meta["iso8583.visa.reject_code"] = fmt.Sprintf("%02X%02X", payload[24], payload[25])
 			}
 		}
+	}
+
+	// The header the gear removes before the message, as GetHeaderOffset finds
+	// it, so a reader of the message sees what came before it on the link.
+	if cfg.TPDUEnabled && len(payload) > cfg.TPDULength {
+		meta["iso8583.tpdu"] = fmt.Sprintf("%X", payload[:cfg.TPDULength])
+		if cfg.TPDULength == 5 {
+			// A 5 byte TPDU: an ID, then the destination and source addresses.
+			meta["iso8583.tpdu.id"] = fmt.Sprintf("%02X", payload[0])
+			meta["iso8583.tpdu.destination"] = fmt.Sprintf("%02X%02X", payload[1], payload[2])
+			meta["iso8583.tpdu.source"] = fmt.Sprintf("%02X%02X", payload[3], payload[4])
+		}
+	} else if cfg.ProtocolHeaderSize > 0 && len(payload) > cfg.ProtocolHeaderSize {
+		meta["iso8583.protocol_header"] = fmt.Sprintf("%X", payload[:cfg.ProtocolHeaderSize])
 	}
 
 	return meta

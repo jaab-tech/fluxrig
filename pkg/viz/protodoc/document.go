@@ -33,6 +33,7 @@ type Document struct {
 	Elements  int // rendered, after the scope filter
 	Messages  int
 	Withheld  int  // omitted by the scope filter, and said out loud
+	Private   int  // shown in the complete scope, each one marked private
 	UsesValue bool // any rendered rule carries a response_value
 
 	MessageViews []MessageView
@@ -42,6 +43,9 @@ type Document struct {
 	// word the reader is left to match against a table rendered under some other
 	// element, if it was rendered at all.
 	ValueSets []ValueTable
+
+	// Simulation is the generator's section, nil when the spec has none.
+	Simulation *SimulationView
 
 	// Overview is the protocol's own primer, as the spec wrote it. A reference
 	// explains the vocabulary it uses; it cannot explain the protocol, and a
@@ -93,6 +97,7 @@ type MessageRow struct {
 	ResponseValue string
 	Rules         []RuleLine // empty when a single unconditional rule applies
 	When          string     // set instead when exactly one condition applies
+	Private       bool       // the spec marks the element scope: private
 }
 
 // RuleLine is one folded rule: "mandatory when field(22) == '05'".
@@ -117,6 +122,7 @@ type FieldView struct {
 	ValueTables []ValueTable
 	Source      string
 	SourceLine  int
+	Private     bool // the spec marks it scope: private
 	// Wire is the element's wire layer as it ends up: the named base and the
 	// spec's overrides, resolved. What the spec wrote is often only the delta,
 	// which says almost nothing about how the bytes are read.
@@ -150,6 +156,11 @@ type PartRow struct {
 	Key    string // the tag, or the ordinal
 	Name   string
 	Values string
+	// Digits is where the part sits in the field, as a reader writes it: "1–2" or
+	// "5". Empty for a TLV part, which is found by its tag instead.
+	Digits string
+	// Enc is the part's wire encoding, such as BCD. Empty when none is declared.
+	Enc string
 }
 
 // ValueTable is one value domain, and the claim it makes about values outside
@@ -222,6 +233,9 @@ func Build(spec *sdl.Spec, opts Options) *Document {
 		counted[de] = true
 		if b.visible(de) {
 			doc.Elements++
+			if !b.spec.Fields[de].IsPublic() {
+				doc.Private++
+			}
 		} else {
 			doc.Withheld++
 		}
@@ -267,7 +281,100 @@ func Build(spec *sdl.Spec, opts Options) *Document {
 	doc.ValueSets = b.valueSets()
 	doc.MessageViews = b.messages()
 	doc.FieldViews = b.fields()
+	doc.Simulation = buildSimulation(spec)
 	return doc
+}
+
+// SimulationView is the generator's section: the traffic mix, the values every
+// generated message starts from, and each message's own template. These are what
+// a generator puts in a message. They are not what the message must carry, which
+// is what the rules say.
+type SimulationView struct {
+	Mix       []SimMix
+	Defaults  []SimRow
+	Templates []SimTemplate
+}
+
+// SimMix is one message's share of the generated traffic.
+type SimMix struct {
+	MTI    string
+	Name   string
+	Weight int
+	Share  float64 // percent of the total weight
+}
+
+// SimRow is one data element's generated value.
+type SimRow struct {
+	DE    int
+	Name  string
+	Value string
+}
+
+// SimTemplate is one message's template, laid over the defaults.
+type SimTemplate struct {
+	MTI  string
+	Name string
+	Rows []SimRow
+}
+
+// buildSimulation returns nil when the spec has no generator section, so a spec
+// that does not simulate gets no empty heading.
+func buildSimulation(spec *sdl.Spec) *SimulationView {
+	sim := spec.Simulation
+	if len(sim.Mix) == 0 && len(sim.Defaults) == 0 && len(sim.Templates) == 0 {
+		return nil
+	}
+	v := &SimulationView{}
+
+	total := 0
+	for _, m := range sim.Mix {
+		total += m.Weight
+	}
+	for _, m := range sim.Mix {
+		share := 0.0
+		if total > 0 {
+			share = float64(m.Weight) * 100 / float64(total)
+		}
+		v.Mix = append(v.Mix, SimMix{MTI: m.Use, Name: messageName(spec, m.Use), Weight: m.Weight, Share: share})
+	}
+
+	// The values come from the loader's own types, read through their exported
+	// methods; the maps are walked without naming the unexported element type.
+	des := make([]int, 0, len(sim.Defaults))
+	for de := range sim.Defaults {
+		des = append(des, de)
+	}
+	sort.Ints(des)
+	for _, de := range des {
+		v.Defaults = append(v.Defaults, SimRow{DE: de, Name: fieldName(spec, de), Value: sim.Defaults[de].Text()})
+	}
+
+	mtis := make([]string, 0, len(sim.Templates))
+	for mti := range sim.Templates {
+		mtis = append(mtis, mti)
+	}
+	sort.Strings(mtis)
+	for _, mti := range mtis {
+		t := SimTemplate{MTI: mti, Name: messageName(spec, mti)}
+		tdes := make([]int, 0, len(sim.Templates[mti]))
+		for de := range sim.Templates[mti] {
+			tdes = append(tdes, de)
+		}
+		sort.Ints(tdes)
+		for _, de := range tdes {
+			t.Rows = append(t.Rows, SimRow{DE: de, Name: fieldName(spec, de), Value: sim.Templates[mti][de].Text()})
+		}
+		v.Templates = append(v.Templates, t)
+	}
+	return v
+}
+
+func messageName(spec *sdl.Spec, mti string) string {
+	return spec.Messages.Catalog[mti].Name
+}
+
+func fieldName(spec *sdl.Spec, de int) string {
+	return spec.Fields[de].Name
 }
 
 type builder struct {
@@ -426,6 +533,7 @@ func (b *builder) messages() []MessageView {
 				Name:          b.label(de, b.spec.Fields[de]),
 				Usage:         usageOf(rules),
 				ResponseValue: responseValueOf(rules),
+				Private:       !b.spec.Fields[de].IsPublic(),
 			}
 			if len(rules) == 1 {
 				row.When = rules[0].When
@@ -475,7 +583,7 @@ func (b *builder) fields() []FieldView {
 		f := b.spec.Fields[de]
 		text, line := b.fieldSource(de)
 		v := FieldView{DE: de, Name: b.label(de, f), Description: f.Meaning, Note: f.Note,
-			Source: text, SourceLine: line, Wire: b.wire[de]}
+			Source: text, SourceLine: line, Wire: b.wire[de], Private: !f.IsPublic()}
 
 		if f.Alias != "" {
 			v.Facts = append(v.Facts, [2]string{"Alias", f.Alias})
@@ -493,6 +601,10 @@ func (b *builder) fields() []FieldView {
 		if b.scope == ScopeComplete && !f.IsPublic() {
 			v.Facts = append(v.Facts, [2]string{"Scope", "private — excluded from published documentation"})
 		}
+
+		// The values a generator or a responder puts in this element, where the spec
+		// says so: a reader of DE 39 should not have to search the simulation section.
+		b.defaultFacts(&v, de, f)
 
 		for _, rule := range f.Messages {
 			v.ShowResp = v.ShowResp || rule.ResponseValue != ""
@@ -518,12 +630,21 @@ func (b *builder) fields() []FieldView {
 				if p.TLV {
 					key = part.Tag
 				}
-				p.Rows = append(p.Rows, PartRow{Key: key, Name: part.Name, Values: b.valuesLabel(part.ValuesRef, part.ValidValues)})
+				row := PartRow{Key: key, Name: part.Name, Values: b.valuesLabel(part.ValuesRef, part.ValidValues)}
+				if !p.TLV && i < len(f.Wire.Subfields.Parts) {
+					wp := f.Wire.Subfields.Parts[i]
+					if wp.From > 0 && wp.To >= wp.From {
+						row.Digits = partRange(wp.From, wp.To)
+					}
+					row.Enc = wp.Enc
+				}
+				p.Rows = append(p.Rows, row)
 			}
 			v.Parts = p
 		}
 
 		v.WireSummary = wireSummary(v.Wire)
+		v.WireSummary = compositeLength(v.WireSummary, f)
 		v.ValueTables = b.valueTables(f)
 		out = append(out, v)
 	}
@@ -746,4 +867,90 @@ func (b *builder) usersOf(name string) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// partRange writes a part's position as a reader does: "1–2", or "5" for one.
+func partRange(from, to int) string {
+	if from == to {
+		return fmt.Sprint(from)
+	}
+	return fmt.Sprintf("%d–%d", from, to)
+}
+
+// compositeLength says what a composite's wire length measures. The length is in
+// bytes and the parts are positions: for BCD, 3 bytes hold digits 1–6. Without this
+// a reader sees "Length 3" beside parts that run to 6 and cannot reconcile them.
+func compositeLength(summary [][2]string, f sdl.Field) [][2]string {
+	parts := f.Wire.Subfields.Parts
+	if len(parts) == 0 || f.Wire.Length == 0 {
+		return summary
+	}
+	last, bcd := 0, true
+	for _, p := range parts {
+		if p.To > last {
+			last = p.To
+		}
+		if p.Enc != "BCD" {
+			bcd = false
+		}
+	}
+	for i := range summary {
+		if summary[i][0] != "Length" {
+			continue
+		}
+		if bcd {
+			summary[i][1] = fmt.Sprintf("%d bytes, digits 1–%d", f.Wire.Length, last)
+		} else {
+			summary[i][1] = fmt.Sprintf("%d, positions 1–%d", f.Wire.Length, last)
+		}
+	}
+	return summary
+}
+
+// defaultFacts adds the element's defaults as facts: the responder's answer, the
+// generator's default, and any message template that sets it. A value that names
+// a code in the element's value set carries the code's name.
+func (b *builder) defaultFacts(v *FieldView, de int, f sdl.Field) {
+	sim := b.spec.Simulation
+	if sv, ok := sim.ResponderDefaults[de]; ok {
+		v.Facts = append(v.Facts, [2]string{"Responder default", b.valueWithName(f, sv.Text())})
+	}
+	for _, rule := range sim.ResponderRules {
+		if sv, ok := rule.Set[de]; ok {
+			v.Facts = append(v.Facts, [2]string{"Responder, " + rule.Name,
+				b.valueWithName(f, sv.Text()) + " when " + rule.When})
+		}
+	}
+	if sv, ok := sim.Defaults[de]; ok {
+		v.Facts = append(v.Facts, [2]string{"Generator default", b.valueWithName(f, sv.Text())})
+	}
+	mtis := make([]string, 0, len(sim.Templates))
+	for mti := range sim.Templates {
+		mtis = append(mtis, mti)
+	}
+	sort.Strings(mtis)
+	for _, mti := range mtis {
+		if sv, ok := sim.Templates[mti][de]; ok {
+			label := "Generated for " + messageLabel(mti, b.spec.Messages.Catalog[mti].Name)
+			v.Facts = append(v.Facts, [2]string{label, b.valueWithName(f, sv.Text())})
+		}
+	}
+}
+
+// valueWithName writes a value and, when it is a code of the element's value set,
+// the code's name: "00 (Approved)".
+func (b *builder) valueWithName(f sdl.Field, value string) string {
+	name := ""
+	if f.ValidValues != nil {
+		name = f.ValidValues.Values[value].Name
+	}
+	if name == "" && f.ValuesRef != "" {
+		if set, ok := b.spec.Enums[f.ValuesRef]; ok && set != nil {
+			name = set.Values[value].Name
+		}
+	}
+	if name == "" {
+		return value
+	}
+	return value + " (" + name + ")"
 }

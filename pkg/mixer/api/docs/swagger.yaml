@@ -11,11 +11,66 @@ definitions:
         example: activated
         type: string
     type: object
+  api.ActivePointer:
+    properties:
+      activated_at:
+        description: |-
+          ActivatedAt is when the scenario was activated, in Unix nanoseconds.
+          Zero for a pointer written before the field existed.
+        type: integer
+      name:
+        type: string
+      version:
+        type: string
+    type: object
   api.ApproveRequest:
     properties:
       name:
         description: Name to assign to the rack (optional, defaults to current).
         example: rack-prod-01
+        type: string
+    type: object
+  api.EntityLogCount:
+    properties:
+      by_severity:
+        additionalProperties:
+          format: int64
+          type: integer
+        type: object
+      entity_name:
+        example: sim-node-01
+        type: string
+      total:
+        example: 64
+        type: integer
+    type: object
+  api.GearActionRequest:
+    properties:
+      reason:
+        example: the issuer asked for a quiet hour
+        type: string
+    type: object
+  api.GearRefusal:
+    properties:
+      code:
+        example: unknown_gear
+        type: string
+      error:
+        type: string
+      flux_id:
+        description: FluxID names an injected message that the gear refused.
+        type: string
+      gear:
+        $ref: '#/definitions/gearctl.Gear'
+    type: object
+  api.GearsResponse:
+    properties:
+      gears:
+        items:
+          $ref: '#/definitions/gearctl.Gear'
+        type: array
+      rack:
+        example: rack-switch
         type: string
     type: object
   api.HealthResponse:
@@ -24,6 +79,12 @@ definitions:
         description: EntityID is the unique fluxEntityID of this Mixer.
         example: 019de49b-0000-7000-8000-000000000000
         type: string
+      lease:
+        allOf:
+        - $ref: '#/definitions/api.LeaseStatus'
+        description: |-
+          Lease reports the write lease of a Mixer cluster. Absent when the lease
+          is off (a single Mixer).
       machine_id:
         description: MachineID is the persistent machine ID.
         example: 019de49b-0000-7000-8000-000000000000
@@ -35,6 +96,90 @@ definitions:
       version:
         description: Version of the service.
         example: 0.1.0
+        type: string
+    type: object
+  api.InjectRequest:
+    properties:
+      data:
+        additionalProperties: {}
+        type: object
+      metadata:
+        additionalProperties:
+          type: string
+        type: object
+      payload:
+        format: base64
+        type: string
+      payload_hex:
+        example: "0800822000000000000004000000000000001220103000000001"
+        type: string
+      payload_text:
+        type: string
+    type: object
+  api.InjectResponse:
+    properties:
+      flux_id:
+        example: 019b3c2a-7d10-7c4e-9a51-2f0c8e6d1b77
+        type: string
+      gear:
+        example: encode-request
+        type: string
+      port:
+        example: in
+        type: string
+      rack:
+        example: rack-switch
+        type: string
+    type: object
+  api.LeaseStatus:
+    properties:
+      error:
+        description: |-
+          Error is "unavailable" when the lease could not be read. The raw cause
+          is not returned because /health does not require authentication.
+        type: string
+      held:
+        description: Held is true when this Mixer holds the lease and may write.
+        example: false
+        type: boolean
+      holder:
+        description: |-
+          Holder is the machine_id of the Mixer that holds the lease. Absent when
+          no Mixer holds it: control writes answer 503 until one does.
+        example: 019de49b-0000-7000-8000-000000000000
+        type: string
+      holder_since:
+        description: HolderSince is when the holder took the lease.
+        type: string
+      renewed:
+        description: Renewed is the holder's last successful renew.
+        type: string
+    type: object
+  api.LogStats:
+    properties:
+      by_severity:
+        additionalProperties:
+          format: int64
+          type: integer
+        description: BySeverity counts the logs at each severity, in upper case.
+        type: object
+      entities:
+        description: Entities counts the logs of each entity, the most first.
+        items:
+          $ref: '#/definitions/api.EntityLogCount'
+        type: array
+      since:
+        description: |-
+          Since and Until are the window counted. Until is absent when the window
+          runs to now.
+        example: "2026-12-15T09:00:00Z"
+        type: string
+      total:
+        description: Total is the number of logs in the window.
+        example: 130
+        type: integer
+      until:
+        example: "2026-12-15T10:00:00Z"
         type: string
     type: object
   api.RackResponse:
@@ -55,6 +200,13 @@ definitions:
         description: IP address of the Rack.
         example: 192.168.1.50
         type: string
+      kind:
+        description: |-
+          Kind is absent for a Rack. robot-runner is a node that runs the Robot
+          suites: it enrolls and is approved like a Rack, and is never sent a
+          scenario.
+        example: robot-runner
+        type: string
       last_seen:
         description: LastSeen timestamp.
         example: "2023-10-27T10:00:00Z"
@@ -67,6 +219,13 @@ definitions:
         description: Name of the rack.
         example: rack-01
         type: string
+      online:
+        description: |-
+          Online reports whether a heartbeat arrived within registry.liveness_ttl.
+          It is presence, separate from Status: a suspended Rack can be online and
+          an active one offline.
+        example: true
+        type: boolean
       port:
         description: Port the Rack listens on.
         example: 4222
@@ -78,6 +237,10 @@ definitions:
       status:
         description: Status of the rack (active, inactive, pending).
         example: active
+        type: string
+      version:
+        description: Version of the Rack's binary.
+        example: v0.17.1
         type: string
     type: object
   api.RackStats:
@@ -99,6 +262,142 @@ definitions:
         example: 3600
         type: integer
     type: object
+  api.RecordEntry:
+    properties:
+      record:
+        items:
+          type: integer
+        type: array
+      record_raw:
+        type: string
+      seq:
+        type: integer
+      subject:
+        type: string
+      time:
+        type: string
+    type: object
+  api.RecordWriteResponse:
+    properties:
+      bytes:
+        type: integer
+      subject:
+        type: string
+    type: object
+  api.RecordsResponse:
+    properties:
+      entries:
+        description: Entries are the matching records, oldest first.
+        items:
+          $ref: '#/definitions/api.RecordEntry'
+        type: array
+      missing_ranges:
+        description: |-
+          MissingRanges and MissingSequences report records retention removed
+          before the sealer could read them. The response never hides these gaps.
+        type: integer
+      missing_sequences:
+        type: integer
+      seals:
+        description: |-
+          Seals is how many seals the answer was built from, so a caller can tell
+          an empty range from an empty chain.
+        type: integer
+      truncated:
+        description: |-
+          Truncated reports that the request hit its limit and matching entries
+          were left out: the later ones, or the earlier ones with latest=true.
+        type: boolean
+    type: object
+  api.RecordsVerifyResponse:
+    properties:
+      entries:
+        type: integer
+      first_seq:
+        type: integer
+      last_seq:
+        type: integer
+      missing_ranges:
+        type: integer
+      missing_sequences:
+        type: integer
+      seals:
+        type: integer
+      signers:
+        items:
+          type: string
+        type: array
+      sink_head_index:
+        description: |-
+          SinkHeadIndex is the newest seal the sink holds, when the sink was read
+          and matches the trail. Zero means no sink was read.
+        type: integer
+    type: object
+  api.RegistryListing:
+    properties:
+      active:
+        allOf:
+        - $ref: '#/definitions/api.ActivePointer'
+        description: Active is the active-scenario pointer, or null when no scenario
+          is active.
+      nodes:
+        description: Nodes are the Mixers, Racks, Snakes and other nodes that enrolled.
+        items:
+          $ref: '#/definitions/registry.Entity'
+        type: array
+      problems:
+        description: |-
+          Problems names each part that could not be read. The other parts are
+          still listed.
+        items:
+          type: string
+        type: array
+      scenario:
+        description: |-
+          Scenario are the entities of the scenarios this Mixer registered:
+          the scenario, its gears, their ports and the wires.
+        items:
+          $ref: '#/definitions/registry.Entity'
+        type: array
+    type: object
+  api.RetireRequest:
+    properties:
+      reason:
+        example: sends DE 39 as 05 on approvals
+        type: string
+    type: object
+  api.RetireResponse:
+    properties:
+      kind:
+        example: scenario
+        type: string
+      name:
+        example: payment-switch
+        type: string
+      retired:
+        $ref: '#/definitions/manager.Retirement'
+      tag:
+        example: v1.2.0
+        type: string
+      urn:
+        example: payment-switch:v1.2.0
+        type: string
+    type: object
+  api.ScenarioActivated:
+    properties:
+      hash:
+        example: 5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb
+        type: string
+      name:
+        example: payment-switch
+        type: string
+      status:
+        example: active
+        type: string
+      urn:
+        example: payment-switch:v1.0.0
+        type: string
+    type: object
   api.ScenarioImportResponse:
     properties:
       name:
@@ -110,6 +409,112 @@ definitions:
         example: imported_and_activated
         type: string
     type: object
+  api.ScenarioIssue:
+    properties:
+      line:
+        description: Line of the document the issue is about, from 1; 0 when it is
+          about the whole.
+        example: 12
+        type: integer
+      message:
+        example: 'wire "a.out": target gear "b" is not defined'
+        type: string
+      severity:
+        enum:
+        - error
+        - warning
+        example: error
+        type: string
+    type: object
+  api.ScenarioSummary:
+    properties:
+      active:
+        description: Active is set on the version that the Mixer runs as its active
+          scenario.
+        example: true
+        type: boolean
+      hash:
+        example: 5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb
+        type: string
+      imported_at:
+        example: "2026-12-08T12:00:00Z"
+        type: string
+      latest:
+        example: true
+        type: boolean
+      name:
+        example: payment-switch
+        type: string
+      retired:
+        allOf:
+        - $ref: '#/definitions/manager.Retirement'
+        description: |-
+          Retired is set on a version an operator withdrew: it is not activated
+          until it is restored.
+      size:
+        example: 2048
+        type: integer
+      tag:
+        example: v1.0.0
+        type: string
+      urn:
+        example: payment-switch:v1.0.0
+        type: string
+    type: object
+  api.ScenarioUploaded:
+    properties:
+      hash:
+        example: 5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb
+        type: string
+      name:
+        example: payment-switch
+        type: string
+      tag:
+        example: v1.0.0
+        type: string
+      urn:
+        example: payment-switch:v1.0.0
+        type: string
+    type: object
+  api.ScenarioValidation:
+    properties:
+      issues:
+        items:
+          $ref: '#/definitions/api.ScenarioIssue'
+        type: array
+      name:
+        description: Name and Tag are what an upload would file the document under.
+        example: payment-switch
+        type: string
+      tag:
+        example: v1.0.1
+        type: string
+      valid:
+        description: 'Valid reports that no issue is an error: the upload would accept
+          it.'
+        example: true
+        type: boolean
+    type: object
+  api.Scope:
+    enum:
+    - write
+    - read
+    type: string
+    x-enum-varnames:
+    - ScopeWrite
+    - ScopeRead
+  api.SessionStatus:
+    properties:
+      active:
+        type: boolean
+      scope:
+        allOf:
+        - $ref: '#/definitions/api.Scope'
+        description: Scope is "read" or "write", and is absent when there is no session.
+        enum:
+        - read
+        - write
+    type: object
   api.SimControlArgs:
     properties:
       from:
@@ -118,20 +523,50 @@ definitions:
         type: string
       over:
         type: string
+      run_id:
+        description: |-
+          RunID names the run that a start opens, for a gear that controls runs
+          (sim_load): it is used instead of the run id the gear is configured with,
+          so every start is a run of its own. Letters, digits, "-" and "_", at most 64.
+        example: smoke-20261209-1
+        type: string
       seed:
         type: integer
       shape:
+        type: string
+      test_case:
+        description: |-
+          TestCase names the test case a start runs, instead of the active one of
+          the gear's configuration.
+        example: smoke
         type: string
       to:
         type: number
       tps:
         type: number
     type: object
+  api.SpecIssue:
+    properties:
+      line:
+        description: Line of the document the issue is about, from 1; 0 when it is
+          about the whole.
+        example: 12
+        type: integer
+      message:
+        example: 'field 2: unknown type "llvar"'
+        type: string
+      severity:
+        enum:
+        - error
+        - warning
+        example: error
+        type: string
+    type: object
   api.SpecSummary:
     properties:
       doc:
         description: Doc is where this version's protocol reference is served.
-        example: /api/v1/specs/iso8583-v87-ascii/v3.0.0/doc
+        example: /api/v1/specs/iso8583-v87-ascii/v3.1.2/doc
         type: string
       hash:
         example: 1c8831d23bdd8458feafe6a506c5d3730605b78fd22b5d5c7f1c147043ef71af
@@ -140,6 +575,13 @@ definitions:
         description: ImportedAt is absent for anything filed before the store kept
           dates.
         example: "2026-09-06T18:47:26Z"
+        type: string
+      kind:
+        description: |-
+          Kind is what the Mixer reads the document as, from its header: iso8583,
+          iso20022, translation, or data (lookup records). It is there whether or
+          not the document declares a protocol.
+        example: iso8583
         type: string
       latest:
         description: Latest reports whether a reference without a tag resolves here.
@@ -154,12 +596,16 @@ definitions:
           and relies on the loader's default.
         example: iso8583
         type: string
+      retired:
+        allOf:
+        - $ref: '#/definitions/manager.Retirement'
+        description: Retired is set on a version an operator withdrew from new work.
       size:
         description: Size of the stored document in bytes.
         example: 34441
         type: integer
       tag:
-        example: v3.0.0
+        example: v3.1.2
         type: string
       title:
         description: |-
@@ -168,7 +614,7 @@ definitions:
         example: ISO 8583:1987 (ASCII)
         type: string
       urn:
-        example: iso8583-v87-ascii:v3.0.0
+        example: iso8583-v87-ascii:v3.1.2
         type: string
     type: object
   api.SpecUploaded:
@@ -192,6 +638,214 @@ definitions:
         example: billpay-rtp:v1.0.0
         type: string
     type: object
+  api.SpecValidation:
+    properties:
+      issues:
+        items:
+          $ref: '#/definitions/api.SpecIssue'
+        type: array
+      kind:
+        description: |-
+          Kind is what the document would be filed as: iso8583, iso20022,
+          translation, or data. Empty when the document does not validate.
+        enum:
+        - iso8583
+        - iso20022
+        - translation
+        - data
+        example: iso8583
+        type: string
+      name:
+        description: Name and Tag are what an upload would file the document under.
+        example: iso8583-v87-ascii
+        type: string
+      tag:
+        example: v3.1.2
+        type: string
+      valid:
+        description: 'Valid reports that no issue is an error: the upload would accept
+          it.'
+        example: true
+        type: boolean
+    type: object
+  api.StoreKindStats:
+    properties:
+      bytes:
+        description: |-
+          Bytes is the size of the stored objects. An object stored before the
+          store kept sizes counts as zero.
+        example: 98304
+        type: integer
+      error:
+        description: |-
+          Error says why this kind could not be read. The other kinds are still
+          counted.
+        type: string
+      kind:
+        description: Kind is spec, scenario or wasm.
+        example: spec
+        type: string
+      names:
+        description: |-
+          Names is the number of distinct names. A Wasm module has no name, so
+          for wasm it is the number of modules.
+        example: 3
+        type: integer
+      versions:
+        description: Versions is the number of stored objects.
+        example: 5
+        type: integer
+    type: object
+  api.StoreStats:
+    properties:
+      kinds:
+        items:
+          $ref: '#/definitions/api.StoreKindStats'
+        type: array
+    type: object
+  api.TapHistogramBucket:
+    properties:
+      at:
+        example: "2026-12-20T16:42:00Z"
+        type: string
+      count:
+        example: 118
+        type: integer
+    type: object
+  api.TapHistogramResponse:
+    properties:
+      buckets:
+        items:
+          $ref: '#/definitions/api.TapHistogramBucket'
+        type: array
+      interval:
+        example: 1m0s
+        type: string
+      total:
+        example: 1250
+        type: integer
+    type: object
+  api.TapOpenRequest:
+    properties:
+      clear:
+        description: |-
+          Clear asks for values that are not masked. The Rack refuses it unless
+          its rack.tap.allow_clear is on. Absent, a renewal leaves the tap clear
+          or masked as it is, and a new tap is masked.
+        example: false
+        type: boolean
+      keep:
+        description: |-
+          Keep is how long the Mixer keeps each record of the tap. Empty leaves
+          the keep of an open tap as it is, and a new tap keeps nothing. "0s"
+          stops the keep. The Mixer caps it at tap.store.max_keep, and refuses it
+          when tap.store.enabled is off. The records are kept masked unless
+          tap.store.keep_clear is on.
+        example: 1h
+        type: string
+      ttl:
+        description: |-
+          TTL is how long the tap lives without a renewal. Empty takes api.tap_ttl.
+          The Rack caps it at its rack.tap.max_ttl.
+        example: 2m
+        type: string
+      viewer:
+        description: |-
+          Viewer names who holds the tap open, so the Rack counts the viewers of
+          a port and a close that names one ends only its part. At most 64
+          characters.
+        example: studio-3f2a
+        type: string
+    type: object
+  api.TapPurgeResponse:
+    properties:
+      rows:
+        description: Rows is how many records the purge removed, expired ones included.
+        example: 1250
+        type: integer
+    type: object
+  api.TapRecordsResponse:
+    properties:
+      records:
+        description: |-
+          Records are the records as the Rack published them, newest first unless
+          the request asks for the oldest first.
+        items:
+          type: object
+        type: array
+      total:
+        description: Total is how many records match, before limit and offset.
+        example: 1250
+        type: integer
+    type: object
+  api.TapRefusal:
+    properties:
+      code:
+        description: |-
+          Code is one of bad_request, unknown_rack, unknown_gear, unknown_port,
+          clear_not_allowed, keep_not_allowed.
+        example: unknown_port
+        type: string
+      error:
+        example: gear "router" has no port "reply"
+        type: string
+    type: object
+  api.TapResponse:
+    properties:
+      rack:
+        description: Rack is the name of the Rack that answered.
+        example: rack-01
+        type: string
+      subject:
+        description: |-
+          Subject is where the records of the opened tap arrive. Empty for a list
+          and for a close.
+        example: flux.tap.rack-01.decode-request.in
+        type: string
+      taps:
+        items:
+          $ref: '#/definitions/tap.Open'
+        type: array
+    type: object
+  api.TapStoragePort:
+    properties:
+      bytes:
+        example: 482113
+        type: integer
+      files:
+        example: 12
+        type: integer
+      gear:
+        example: encode-request
+        type: string
+      newest:
+        type: string
+      oldest:
+        type: string
+      port:
+        example: out
+        type: string
+      rack:
+        example: rack-switch
+        type: string
+      rows:
+        description: Rows counts the records that have not expired.
+        example: 1250
+        type: integer
+    type: object
+  api.TapStorageResponse:
+    properties:
+      max_keep:
+        example: 24h
+        type: string
+      max_rows:
+        example: 1000000
+        type: integer
+      ports:
+        items:
+          $ref: '#/definitions/api.TapStoragePort'
+        type: array
+    type: object
   api.TopologyStatusResponse:
     properties:
       active_scenario:
@@ -211,6 +865,106 @@ definitions:
         example: synchronized
         type: string
     type: object
+  calm.Architecture:
+    properties:
+      $schema:
+        type: string
+      description:
+        type: string
+      metadata:
+        additionalProperties: {}
+        type: object
+      name:
+        type: string
+      nodes:
+        items:
+          $ref: '#/definitions/calm.Node'
+        type: array
+      relationships:
+        items:
+          $ref: '#/definitions/calm.Relationship'
+        type: array
+      unique-id:
+        type: string
+    type: object
+  calm.Connects:
+    properties:
+      destination:
+        $ref: '#/definitions/calm.NodeRef'
+      source:
+        $ref: '#/definitions/calm.NodeRef'
+    type: object
+  calm.Container:
+    properties:
+      container:
+        type: string
+      nodes:
+        items:
+          type: string
+        type: array
+    type: object
+  calm.Node:
+    properties:
+      description:
+        type: string
+      metadata:
+        additionalProperties: {}
+        type: object
+      name:
+        type: string
+      node-type:
+        type: string
+      unique-id:
+        type: string
+    type: object
+  calm.NodeRef:
+    properties:
+      node:
+        type: string
+    type: object
+  calm.Relationship:
+    properties:
+      description:
+        type: string
+      metadata:
+        additionalProperties: {}
+        type: object
+      protocol:
+        type: string
+      relationship-type:
+        $ref: '#/definitions/calm.RelationshipType'
+      unique-id:
+        type: string
+    type: object
+  calm.RelationshipType:
+    properties:
+      composed-of:
+        $ref: '#/definitions/calm.Container'
+      connects:
+        $ref: '#/definitions/calm.Connects'
+      deployed-in:
+        $ref: '#/definitions/calm.Container'
+    type: object
+  catalog.TrustedKey:
+    properties:
+      fingerprint:
+        description: Fingerprint is the SHA-256 of the public key, in hex.
+        type: string
+      revoked:
+        type: boolean
+      vendor:
+        type: string
+    type: object
+  catalog.WasmMetadata:
+    properties:
+      hash:
+        type: string
+      size_bytes:
+        type: integer
+      status:
+        description: '"Trusted: VendorX" or "Untrusted"'
+        type: string
+    type: object
   config.ApiConfig:
     properties:
       approvalPushTimeout:
@@ -228,6 +982,15 @@ definitions:
           this field exists to require an explicit, named opt-out from.
         example: false
         type: boolean
+      clientAddressHeader:
+        description: |-
+          ClientAddressHeader names a request header that carries the address of
+          the client, such as X-Forwarded-For or CF-Connecting-IP, for the sign-in
+          limit per address. Set it only when a proxy in front of the Mixer sets
+          that header on every request: a client can send any header. Empty uses
+          the address of the connection.
+        example: ""
+        type: string
       controlConfirmTimeout:
         description: |-
           ControlConfirmTimeout bounds how long a control-plane command (the
@@ -237,6 +1000,15 @@ definitions:
           have reported.
         example: 2s
         type: string
+      maxReadSessions:
+        description: |-
+          MaxReadSessions caps the read sessions that live at once, over every
+          Mixer that shares the session bucket. A sign-in past it is refused with
+          503 until a session ends. Two sign-ins at the same moment can pass it
+          by one. Sessions of the API token are not counted and never refused.
+          0 sets no cap.
+        example: 0
+        type: integer
       port:
         description: Port to listen on.
         example: 8090
@@ -244,6 +1016,66 @@ definitions:
       readHeaderTimeout:
         description: ReadHeaderTimeout for the HTTP server.
         example: 3s
+        type: string
+      readSessionMaxRequests:
+        description: |-
+          ReadSessionMaxRequests caps the requests that one read session has
+          open at once on a Mixer, the event streams of a console included. A
+          request past it is refused with 429. 0 sets no cap.
+        example: 0
+        type: integer
+      sessionCookieSecure:
+        description: |-
+          SessionCookieSecure decides when the session cookie carries the Secure
+          flag, which keeps a browser from sending it over plain HTTP. "auto"
+          sets it when the Mixer itself serves TLS. "always" sets it on every
+          session cookie: use it when a proxy in front of the Mixer ends TLS and
+          reaches the Mixer over plain HTTP, or the cookie of every session
+          travels without the flag.
+        example: auto
+        type: string
+      sessionTTL:
+        description: |-
+          SessionTTL is how long a browser session lasts. A session is made from
+          the auth token, once, and carried in a cookie, for the routes an
+          extension serves to a browser (the event stream of a console cannot
+          send a header).
+        example: 8h
+        type: string
+      signinLimit:
+        description: |-
+          SigninLimit caps the sign-in attempts of POST /api/v1/session that this
+          Mixer takes in one api.signin_limit_interval, from every address
+          together. Every attempt counts, with a right token or a wrong one. An
+          attempt past it gets 429 and its token is not checked. The count is in
+          the memory of each Mixer: a cluster of three takes three times as many.
+          0 sets no limit.
+        example: 60
+        type: integer
+      signinLimitInterval:
+        description: SigninLimitInterval is the window that the two sign-in limits
+          count in.
+        example: 1m
+        type: string
+      signinLimitPerAddress:
+        description: |-
+          SigninLimitPerAddress caps the sign-in attempts from one source address
+          in one api.signin_limit_interval. 0 sets no limit. Behind a proxy every
+          attempt comes from the proxy's address unless api.client_address_header
+          names the header that carries the client's.
+        example: 10
+        type: integer
+      tapTTL:
+        description: |-
+          TapTTL is the time to live of a tap when the request does not give one.
+          The Rack caps it at its own rack.tap.max_ttl.
+        example: 2m
+        type: string
+      tapTimeout:
+        description: |-
+          TapTimeout bounds how long a tap request waits for the Rack to answer.
+          A Rack that does not answer in time gives 504.
+        example: 2s
         type: string
       tlscertFile:
         description: TLSCertFile path to server certificate.
@@ -301,6 +1133,11 @@ definitions:
           enrolled Rack.
         example: 1s
         type: string
+      pushTimeout:
+        description: PushTimeout bounds the push of the active scenario that follows
+          an enrollment.
+        example: 10s
+        type: string
     type: object
   config.IngestConfig:
     properties:
@@ -321,6 +1158,14 @@ definitions:
       debug:
         description: Hard-override for debug level
         type: boolean
+      errorGrace:
+        description: |-
+          ErrorGrace is how long an error is written as a warning while the
+          process settles: after it starts, after a connection it depends on comes
+          back, and while it stops. A failure that lasts longer is an error. "0s"
+          turns it off.
+        example: 30s
+        type: string
       filename:
         example: logs/fluxrig.log
         type: string
@@ -364,12 +1209,16 @@ definitions:
         $ref: '#/definitions/config.MixerSettings'
       observability:
         $ref: '#/definitions/config.ObservabilityConfig'
+      record:
+        $ref: '#/definitions/config.RecordConfig'
       registry:
         $ref: '#/definitions/config.RegistryConfig'
       snake:
         $ref: '#/definitions/config.SnakeConfig'
       store:
         $ref: '#/definitions/config.StoreConfig'
+      tap:
+        $ref: '#/definitions/config.TapConfig'
       telemetry:
         $ref: '#/definitions/config.TelemetryConfig'
       wasm:
@@ -377,11 +1226,31 @@ definitions:
     type: object
   config.MixerSettings:
     properties:
+      followInterval:
+        description: |-
+          FollowInterval is how often a Mixer that does not hold the write lease
+          checks the active-scenario pointer and reloads it when it changed.
+        example: 5s
+        type: string
+      forwardTimeout:
+        description: |-
+          ForwardTimeout bounds a control write forwarded to the lease holder. It
+          must cover a cross-site round trip plus the holder's own write.
+        example: 5s
+        type: string
       maxHops:
         description: Message Limits
         type: integer
       maxPayloadSize:
         type: integer
+      queueGroup:
+        description: |-
+          QueueGroup, when set, makes a Mixer's subscriptions a shared durable
+          queue group: exactly one member handles each message. It is turned on
+          automatically with the write lease, so several Mixers do not each
+          process the same Hello. Empty keeps every Mixer subscribing alone.
+        example: fluxrig-mixers
+        type: string
       scenarioWaitTimeout:
         description: ScenarioWaitTimeout is the time to wait for a rack to register
           when activating a scenario.
@@ -389,6 +1258,38 @@ definitions:
         type: string
       startupScenario:
         description: StartupScenario reference to the scenario to load on startup.
+        type: string
+      wireConsumerPruneInterval:
+        description: |-
+          WireConsumerPruneInterval is how often the Mixer that holds the write
+          lease deletes the consumers of Rack wires that the active scenario no
+          longer reads. "0s" turns it off: such a consumer then stays until its
+          inactivity limit (the Rack's snake.wire_consumer_inactive_threshold).
+        example: 1m
+        type: string
+    type: object
+  config.NATSStorageConfig:
+    properties:
+      bucket:
+        example: fluxrig_telemetry
+        type: string
+    type: object
+  config.OTLPStorageConfig:
+    properties:
+      cafile:
+        description: CAFile verifies the collector's certificate, when a public CA
+          does not.
+        type: string
+      endpoint:
+        description: |-
+          Endpoint is the collector's base URL; the paths /v1/logs, /v1/metrics
+          and /v1/traces are added to it.
+        example: https://collector.example:4318
+        type: string
+      headersFile:
+        description: |-
+          HeadersFile holds extra request headers, one "Name: value" per line,
+          such as an authorization token.
         type: string
     type: object
   config.ObservabilityConfig:
@@ -401,6 +1302,10 @@ definitions:
         description: Enabled master switch for observability features.
         example: true
         type: boolean
+      storage:
+        allOf:
+        - $ref: '#/definitions/config.StorageConfig'
+        description: Storage is where the Mixer keeps telemetry.
       tier:
         description: Tier selects the backend (embedded or standard).
         example: embedded
@@ -425,6 +1330,12 @@ definitions:
     properties:
       cleanupTimeout:
         type: string
+      controlQueueSize:
+        description: |-
+          ControlQueueSize is how many commands each gear holds before it reads them.
+          A command that finds the queue full is dropped and logged.
+        example: 100
+        type: integer
       convergenceTimeout:
         type: string
       drainTimeout:
@@ -437,12 +1348,22 @@ definitions:
         type: string
       enrollmentTimeout:
         type: string
+      handlerStopWait:
+        example: 5s
+        type: string
       handshakeInterval:
         type: string
       heartbeatInterval:
         type: string
       ip:
         example: 10.0.0.5
+        type: string
+      kind:
+        description: |-
+          Kind is empty for a Rack. A node of another kind enrolls with it, runs
+          no scenario, and runs the code this binary registers for the kind once
+          its enrollment is active. "robot-runner" is the only other kind.
+        example: robot-runner
         type: string
       laneQueueSize:
         description: |-
@@ -494,12 +1415,161 @@ definitions:
           whatever the bus takes as it takes it.
         example: subject
         type: string
+      stopQuiesceTimeout:
+        description: |-
+          StopQuiesceTimeout bounds how long a scenario reload or a shutdown waits for
+          the hot lane to empty before it stops the gears. HandlerStopWait bounds how
+          long removing a wire waits for a handler that is still running.
+        example: 5s
+        type: string
+      tap:
+        allOf:
+        - $ref: '#/definitions/config.TapSettings'
+        description: |-
+          Tap bounds the taps of this Rack: copies of the messages of one gear,
+          made while somebody looks.
+    type: object
+  config.RecordConfig:
+    properties:
+      emitControlPlane:
+        description: |-
+          EmitControlPlane writes a record for each control-plane change the Mixer
+          makes: scenario upload, import and activation; Rack approval, suspension,
+          activation and removal; spec and Wasm imports and Wasm key trust; taps
+          opened and closed; and the commands of a load run.
+        example: true
+        type: boolean
+      enabled:
+        description: |-
+          Enabled turns the trail on. Off by default: a deployment that does not
+          audit pays for no stream.
+        example: false
+        type: boolean
+      maxAge:
+        description: |-
+          MaxAge is the retention of the raw records. The seal carries its
+          entries, so this bounds only what is read before sealing; the chain
+          keeps the trail. Set it well above the seal interval.
+        example: 2160h
+        type: string
+      maxBytes:
+        description: MaxBytes bounds the raw stream on disk.
+        example: 1073741824
+        type: integer
+      queryMaxBytes:
+        description: |-
+          QueryMaxBytes bounds the payload bytes one API query or export keeps in
+          memory. This also limits the output if each record is near max_payload.
+        example: 67108864
+        type: integer
+      queryMaxEntries:
+        description: |-
+          QueryMaxEntries bounds the number of matching entries one API query or
+          export keeps in memory after it verifies the chain.
+        example: 10000
+        type: integer
+      sealInterval:
+        description: SealInterval is how often the holder appends a seal.
+        example: 60s
+        type: string
+      sealMaxBytes:
+        description: |-
+          SealMaxBytes bounds one seal, so a seal never exceeds the largest
+          payload the bus takes.
+        example: 1048576
+        type: integer
+      sealMaxEntries:
+        description: SealMaxEntries bounds one seal by count.
+        example: 1000
+        type: integer
+      sealStream:
+        description: SealStream is the stream of sealed batches.
+        example: flux-record-seals
+        type: string
+      sealSubject:
+        description: |-
+          SealSubject is the subject of a seal inside its stream. It must sit
+          outside record.subjects: NATS refuses two streams whose subjects overlap.
+        example: flux.record-seal
+        type: string
+      signingKeyFile:
+        description: |-
+          SigningKeyFile is the Ed25519 key the issuer signs seals with, mounted as
+          a secret. It is not the cluster key: that one identifies the control
+          plane, and a signature made with it would let a Rack sign a seal.
+        example: /etc/fluxrig/record.key
+        type: string
+      sink:
+        description: |-
+          Sink copies each seal to observability.storage. Its backend may be local
+          DuckDB, s3, nats or otlp. "none" keeps the chain only in the bus. A local
+          copy is per Mixer. Use s3, nats or otlp for a copy outside the Mixer.
+        example: none
+        type: string
+      sinkHosts:
+        description: |-
+          SinkHosts lists the hosts a remote sink may reach: the host of the S3
+          endpoint, or of the OTLP collector. The list is per environment. A local,
+          DuckDB or NATS sink runs inside the Mixer's perimeter and needs no entry.
+        example:
+        - s3.internal.example
+        items:
+          type: string
+        type: array
+      sinkPrefix:
+        description: SinkPrefix is the key prefix of a seal in the bucket.
+        example: records
+        type: string
+      stream:
+        description: Stream is the raw stream. Producers write to its subjects directly.
+        example: flux-record
+        type: string
+      subjects:
+        description: Subjects are the subjects of the raw stream.
+        example:
+        - flux.record.>
+        items:
+          type: string
+        type: array
+      trustedSignersFile:
+        description: |-
+          TrustedSignersFile is a newline-separated list of trusted Ed25519 public
+          keys in hex. Keep old keys in this file after rotation so earlier seals
+          remain verifiable. Every Mixer must use the same file.
+        example: /etc/fluxrig/record-trusted-signers.txt
+        type: string
     type: object
   config.RegistryConfig:
     properties:
       bucket:
         description: Bucket names the registry bucket.
         example: fluxrig_registry
+        type: string
+      leaseBucket:
+        description: |-
+          LeaseBucket names the bucket that holds the lease. It must differ from
+          the registry and liveness buckets.
+        example: fluxrig_lease
+        type: string
+      leaseEnabled:
+        description: |-
+          LeaseEnabled turns on the write lease: one Mixer holds it and does
+          every control-plane write, so several Mixers never write the registry
+          at once. Off by default, which keeps a single Mixer exactly as it was.
+        example: false
+        type: boolean
+      leaseRenew:
+        description: |-
+          LeaseRenew is how often the holder renews. It must be well under
+          LeaseTTL so an ordinary slow write does not lapse the lease.
+        example: 10s
+        type: string
+      leaseTTL:
+        description: |-
+          LeaseTTL is the lease duration: the bucket's max age, and how long a
+          holder may go without a successful renew before it stops writing. Sized
+          against the slowest election at cross-site latency.
+        example: 30s
         type: string
       livenessBucket:
         description: LivenessBucket names the presence bucket.
@@ -529,6 +1599,28 @@ definitions:
           replica, so a value above 1 needs as many JetStream servers.
         example: 1
         type: integer
+      sessionBucket:
+        description: |-
+          SessionBucket names the bucket of the browser sessions. Every Mixer
+          that uses the same bus reads the sessions there, so a session started
+          on one Mixer is accepted by the others and outlives a restart. Its max
+          age is api.session_ttl.
+        example: fluxrig_sessions
+        type: string
+      specBucket:
+        description: |-
+          SpecBucket names the bucket that holds the shared spec store. It is
+          used with the lease on: every Mixer of the cluster reads and imports
+          specs there. A single Mixer keeps its local store.
+        example: fluxrig_specs
+        type: string
+      specMaxSize:
+        description: |-
+          SpecMaxSize is the largest spec in bytes the shared store accepts. It
+          is the spec bucket's max value size, so it must not exceed the Snake's
+          max_payload (1 MiB by default).
+        example: 1048576
+        type: integer
       sweepInterval:
         description: |-
           SweepInterval is how often the Mixer repairs what a crash between two
@@ -557,8 +1649,49 @@ definitions:
         example: 30
         type: integer
     type: object
+  config.S3StorageConfig:
+    properties:
+      accessKeyFile:
+        description: |-
+          AccessKeyFile and SecretKeyFile hold the credentials. Empty reads
+          AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+        type: string
+      bucket:
+        example: fluxrig-telemetry
+        type: string
+      cafile:
+        description: CAFile verifies the service's certificate, when a public CA does
+          not.
+        type: string
+      endpoint:
+        description: Endpoint is the host and port of the service, without a scheme.
+        example: s3.amazonaws.com
+        type: string
+      plaintext:
+        description: Plaintext talks HTTP instead of HTTPS. Development only.
+        example: false
+        type: boolean
+      prefix:
+        description: Prefix is put before every object name.
+        example: telemetry
+        type: string
+      region:
+        example: us-east-1
+        type: string
+      secretKeyFile:
+        type: string
+    type: object
   config.SnakeConfig:
     properties:
+      ackWait:
+        description: |-
+          AckWait is how long a consumer of the guaranteed lane, and a durable
+          one, waits for a message's acknowledgement before it delivers it again.
+          A message sent through a NATS server that died arrives that late. It
+          must be longer than OperationTimeout, which bounds the processing of a
+          message by a gear: shorter, a slow gear gets each message twice.
+        example: 10s
+        type: string
       allowNonTLS:
         description: |-
           AllowNonTLS lets a plaintext client connect alongside a TLS one once
@@ -566,6 +1699,14 @@ definitions:
           configuring TLS actually requires it instead of just offering it.
         example: false
         type: boolean
+      clientCertFile:
+        description: |-
+          ClientCertFile and ClientKeyFile are the certificate this client presents
+          to NATS. CredentialsFile is a NATS credentials file, with the permissions
+          of this client.
+        type: string
+      clientKeyFile:
+        type: string
       clusterName:
         description: |-
           ClusterName is the JetStream domain the embedded server reports. It is
@@ -575,8 +1716,27 @@ definitions:
       connectTimeout:
         example: 10s
         type: string
+      consumerMissedHeartbeats:
+        description: |-
+          ConsumerMissedHeartbeats is how many heartbeats in a row the consumer
+          of a subscription may miss before the Rack replaces it, while the
+          cluster still lists it or cannot answer. A heartbeat is due every
+          operation_timeout. Rack-side only.
+        example: 2
+        type: integer
+      consumerReplicas:
+        description: |-
+          ConsumerReplicas is the replica count of the consumer behind each
+          acknowledged subscription (a guaranteed-lane wire, a scenario push).
+          0 takes the stream's replica count, so in a cluster the consumer
+          survives the loss or the partition of a Mixer. 1 keeps one replica,
+          lighter on the Mixers. Rack-side only.
+        example: 0
+        type: integer
       convergenceDelay:
         example: 100ms
+        type: string
+      credentialsFile:
         type: string
       dlqenabled:
         description: |-
@@ -606,6 +1766,41 @@ definitions:
       domain:
         example: flux
         type: string
+      eventsMaxAge:
+        description: |-
+          EventsMaxAge and EventsMaxBytes bound the stream of durable events. A
+          reader that was down longer than the age has lost what it missed.
+          Mixer-side only.
+        example: 1h
+        type: string
+      eventsMaxBytes:
+        example: 268435456
+        type: integer
+      external:
+        description: |-
+          External means that url names a NATS cluster the operator runs. A Mixer
+          starts no embedded server, and several Mixers on one cluster give HA. A
+          client verifies the host of the URL and not the domain, on a Mixer and on
+          a Rack.
+        example: false
+        type: boolean
+      failoverAfter:
+        description: |-
+          FailoverAfter is how many JetStream publishes in a row may find no
+          stream (a timeout or no responders) before a Rack drops its Mixer and
+          reconnects to another one in snake.url. A Mixer cut off from its cluster
+          keeps the Rack's connection open while every publish through it fails.
+          0 disables it. Rack-side only.
+        example: 2
+        type: integer
+      formTimeout:
+        description: |-
+          FormTimeout is how long a Mixer on an external NATS waits for it to
+          answer, and for a replicated stream to become placeable, before it gives
+          up starting. Generous by default: an operator restarting a NATS cluster
+          brings its servers up one after another.
+        example: 2m
+        type: string
       inactiveThreshold:
         example: 30s
         type: string
@@ -630,6 +1825,9 @@ definitions:
       kvttl:
         example: 0s
         type: string
+      maxPingsOut:
+        example: 3
+        type: integer
       offlineRetryInterval:
         example: 5s
         type: string
@@ -639,13 +1837,38 @@ definitions:
       operationTimeout:
         example: 5s
         type: string
+      pingInterval:
+        description: |-
+          PingInterval and MaxPingsOut decide how fast a client of NATS, a Mixer
+          or a Rack, notices a server that went silent: after MaxPingsOut
+          unanswered pings sent PingInterval apart it reconnects to another
+          server. A server that dies without closing its connections (a crash, a
+          cut link) is noticed only so, and until then every request on the
+          connection times out.
+        example: 5s
+        type: string
       port:
         example: 4222
         type: integer
       reconnectWait:
         example: 1s
         type: string
+      replicas:
+        description: |-
+          Replicas is how many copies of every stream and bucket the Mixer
+          provisions. The embedded server runs alone and holds one, so more than
+          1 needs snake.external, on a NATS cluster with at least that many servers.
+        example: 1
+        type: integer
       rootCAFile:
+        type: string
+      startTimeout:
+        description: |-
+          StartTimeout is how long the Mixer waits for its embedded server to
+          open its store and take connections. After an unclean stop the server
+          rebuilds the index of each stream from its blocks, which takes longer
+          as the store grows.
+        example: 2m
         type: string
       storeCipher:
         example: chacha
@@ -698,6 +1921,56 @@ definitions:
       url:
         example: nats://localhost:4222
         type: string
+      wireConsumerInactiveThreshold:
+        description: |-
+          WireConsumerInactiveThreshold is how long the durable consumer of one
+          wire of a Rack stays on the server with no Rack reading it. The Rack
+          sets it when it creates the consumer. "0s" takes the stream's maximum
+          age (stream_max_age). Rack-side only.
+        example: 0s
+        type: string
+    type: object
+  config.StorageConfig:
+    properties:
+      batchInterval:
+        description: |-
+          BatchInterval is how often the lease holder commits a batch: it writes
+          one file of each kind to s3 or nats, or sends one export to otlp. The
+          other Mixers see the telemetry up to the last batch. Each Mixer keeps
+          the files it writes or fetches for a query under store.dir/telemetry,
+          under the same retention as local files.
+        example: 15s
+        type: string
+      commitTimeout:
+        description: |-
+          CommitTimeout bounds one upload or export of a batch. A batch that does
+          not make it is tried again, and stays unconfirmed until it does.
+        example: 30s
+        type: string
+      compact:
+        description: |-
+          Compact merges, on the lease holder, the files of each hour of s3 or
+          nats into one file per kind, once no batch of the hour can change.
+          Turn it on only after every Mixer runs a version that reads merged
+          files: an older one counts the records of a merged hour twice.
+        example: false
+        type: boolean
+      compactInterval:
+        description: CompactInterval is how often the holder looks for hours to merge.
+        example: 10m
+        type: string
+      nats:
+        $ref: '#/definitions/config.NATSStorageConfig'
+      otlp:
+        $ref: '#/definitions/config.OTLPStorageConfig'
+      s3:
+        allOf:
+        - $ref: '#/definitions/config.S3StorageConfig'
+        description: S3, NATS and OTLP configure their type.
+      type:
+        description: Type is local, s3, nats or otlp.
+        example: local
+        type: string
     type: object
   config.StoreConfig:
     properties:
@@ -713,6 +1986,97 @@ definitions:
       walmaxSizeMB:
         example: 500
         type: integer
+    type: object
+  config.TapConfig:
+    properties:
+      store:
+        $ref: '#/definitions/config.TapStoreConfig'
+    type: object
+  config.TapSettings:
+    properties:
+      allowClear:
+        description: |-
+          AllowClear lets a tap carry values that are not masked. Off by default.
+          Turn it on only on a Rack that handles synthetic data: the Mixer can ask
+          for a clear tap, but only this setting allows it.
+        example: false
+        type: boolean
+      maxPending:
+        description: MaxPending caps the tapped requests that wait for a reply.
+        example: 10000
+        type: integer
+      maxRate:
+        description: |-
+          MaxRate is how many records one tap publishes per second. Over it, the
+          Rack drops records and says how many in the next one.
+        example: 200
+        type: integer
+      maxRecordBytes:
+        description: |-
+          MaxRecordBytes caps the size of one record. A bigger record loses the
+          CBOR bytes of its envelope, then its raw frame, then its envelope, then
+          its fields.
+        example: 65536
+        type: integer
+      maxTTL:
+        description: MaxTTL caps the time to live of a tap. A tap that nobody renews
+          stops.
+        example: 10m
+        type: string
+      pairTTL:
+        description: PairTTL is how long a tapped request waits for its reply to pair
+          with it.
+        example: 60s
+        type: string
+    type: object
+  config.TapStoreConfig:
+    properties:
+      batchInterval:
+        description: BatchInterval is how often the Mixer writes the records it read.
+        example: 5s
+        type: string
+      enabled:
+        description: |-
+          Enabled lets a tap ask for its records to be kept. Off, a keep is
+          refused and no stream is made.
+        example: true
+        type: boolean
+      keepClear:
+        description: |-
+          KeepClear lets the records of a clear tap be kept clear. Off, they are
+          kept masked, as a read session sees them.
+        example: false
+        type: boolean
+      maxBytes:
+        description: MaxBytes bounds the stream on disk.
+        example: 1073741824
+        type: integer
+      maxKeep:
+        description: |-
+          MaxKeep is the longest keep a tap may ask for, and the age past which
+          the stream drops a record no Mixer wrote.
+        example: 24h
+        type: string
+      maxPage:
+        description: MaxPage is the most records one read of the stored records returns.
+        example: 1000
+        type: integer
+      maxRows:
+        description: |-
+          MaxRows is how many records are kept for each Rack. Past it, the
+          oldest records of that Rack go first.
+        example: 1000000
+        type: integer
+      stream:
+        description: Stream is the stream that captures the records to keep.
+        example: flux-tap-records
+        type: string
+      sweepInterval:
+        description: |-
+          SweepInterval is how often the Mixer removes the records past their
+          keep, and the oldest records of a Rack over max_rows.
+        example: 1m
+        type: string
     type: object
   config.TelemetryConfig:
     properties:
@@ -757,6 +2121,98 @@ definitions:
         example: ./data/wasm/keys
         type: string
     type: object
+  gearctl.Gear:
+    properties:
+      by:
+        type: string
+      error:
+        description: Error is why the last resume or restart left the gear paused.
+        type: string
+      gear:
+        type: string
+      inputs:
+        description: Inputs are the ports a message can be injected into.
+        items:
+          type: string
+        type: array
+      reason:
+        type: string
+      restarts:
+        description: Restarts counts the starts after the first, since the scenario
+          applied.
+        type: integer
+      since:
+        description: |-
+          Since, By and Reason say who paused it, when and why. Since is set for
+          a running gear that was resumed or restarted.
+        type: string
+      state:
+        $ref: '#/definitions/gearctl.State'
+      type:
+        type: string
+    type: object
+  gearctl.State:
+    enum:
+    - running
+    - paused
+    type: string
+    x-enum-varnames:
+    - StateRunning
+    - StatePaused
+  manager.Retirement:
+    properties:
+      at:
+        type: string
+      by:
+        type: string
+      reason:
+        type: string
+    type: object
+  registry.Entity:
+    properties:
+      attributes:
+        additionalProperties: {}
+        description: |-
+          Attributes are what the registry records beside the name: the kind of
+          a node, and for a scenario entity its gear type, ports, ends and
+          scenario.
+        type: object
+      entity_id:
+        type: string
+      first_seen:
+        type: string
+      ip:
+        type: string
+      kind:
+        description: |-
+          Kind is the kind a node declared when it enrolled, such as
+          robot-runner. Empty for a Rack and for the entities of a scenario.
+        type: string
+      last_seen:
+        type: string
+      machine_id:
+        type: string
+      mixer_id:
+        type: string
+      name:
+        type: string
+      online:
+        description: Online reports a heartbeat within the liveness TTL. Nodes only.
+        type: boolean
+      port:
+        type: integer
+      status:
+        type: string
+      type:
+        description: |-
+          Type names the kind of entity: MIXER, RACK, SNAKE, SCENARIO, GEAR,
+          PORT_INPUT, PORT_OUTPUT or WIRE.
+        type: string
+      type_id:
+        type: integer
+      version:
+        type: string
+    type: object
   registry.GearSpec:
     properties:
       config:
@@ -774,6 +2230,13 @@ definitions:
         description: Assigned by Registry/Mixer
         example: "100"
         type: string
+      labels:
+        additionalProperties:
+          type: string
+        description: |-
+          Labels are free metadata. The runtime ignores them and the topology
+          views show them.
+        type: object
       name:
         example: iso8583-in
         type: string
@@ -782,11 +2245,40 @@ definitions:
           type: string
         description: Assigned by Mixer
         type: object
+      taps:
+        additionalProperties:
+          $ref: '#/definitions/registry.GearTap'
+        description: |-
+          Taps makes the Rack tap ports of the gear for as long as the scenario
+          runs, and the Mixer store their records. The key is the port name. A
+          port that is not in it is tapped only when a viewer asks.
+        type: object
       type:
         example: iso8583-server
         type: string
     type: object
+  registry.GearTap:
+    properties:
+      clear:
+        description: |-
+          Clear stores the records with clear values. The Rack must allow clear
+          taps (rack.tap.allow_clear) and the Mixer must store clear values
+          (tap.store.keep_clear).
+        example: false
+        type: boolean
+      keep:
+        description: Keep is how long the Mixer stores each record. Required.
+        example: 24h
+        type: string
+    type: object
   registry.LabelMatch:
+    properties:
+      labels:
+        additionalProperties:
+          type: string
+        type: object
+    type: object
+  registry.MixerMeta:
     properties:
       labels:
         additionalProperties:
@@ -831,9 +2323,28 @@ definitions:
     type: object
   registry.ScenarioMeta:
     properties:
+      mixer:
+        allOf:
+        - $ref: '#/definitions/registry.MixerMeta'
+        description: |-
+          Mixer places the Mixer in the topology views with the same label keys
+          as a Rack. Only the topology views read it.
+      mixer_region:
+        description: |-
+          MixerRegion names the region (the value of a Rack `region` label) that
+          hosts the Mixer. Only the topology views read it.
+        example: eu-west
+        type: string
       name:
         example: payment-switch
         type: string
+      placement:
+        description: |-
+          Placement lists the label keys that nest Racks into containers in the
+          topology views, the outermost first. Empty means [region].
+        items:
+          type: string
+        type: array
       version:
         example: 1.0.0
         type: string
@@ -846,6 +2357,13 @@ definitions:
       id:
         description: Assigned by Registry/Mixer
         type: string
+      labels:
+        additionalProperties:
+          type: string
+        description: |-
+          Labels are free metadata. The runtime ignores them and the topology
+          views show them.
+        type: object
       lane:
         description: |-
           Lane is "hot", "guaranteed" or empty. Empty means hot inside one Rack and
@@ -871,10 +2389,12 @@ definitions:
   sdk.GearStatus:
     enum:
     - stable
+    - experimental
     - roadmap
     type: string
     x-enum-varnames:
     - StatusStable
+    - StatusExperimental
     - StatusRoadmap
   sdk.Manifest:
     properties:
@@ -964,6 +2484,81 @@ definitions:
     - TerminusTransparent
     - TerminusIO
     - TerminusOpaque
+  tap.Open:
+    properties:
+      clear:
+        type: boolean
+      expires:
+        description: |-
+          Expires, Clear and KeepMillis are what the viewers asked for. A tap
+          that only the scenario declares has no Expires.
+        type: string
+      gear:
+        type: string
+      keep_ms:
+        description: |-
+          KeepMillis is how long the Mixer keeps each record of the tap. Zero
+          keeps none.
+        type: integer
+      port:
+        type: string
+      renewed:
+        description: |-
+          Renewed says the open extended a tap that was already open with the same
+          clear and keep settings. The Mixer records an opening once, not each
+          renewal.
+        type: boolean
+      scenario_clear:
+        type: boolean
+      scenario_keep_ms:
+        description: |-
+          ScenarioKeepMillis is the keep the scenario declares for the port, and
+          ScenarioClear says the scenario stores clear values. A viewer cannot
+          lower them. The Mixer keeps each record for the longer of the two keeps.
+        type: integer
+      viewers:
+        description: Viewers counts the viewers that hold the tap open.
+        type: integer
+    type: object
+  telemetry.EntityStats:
+    properties:
+      entity_id:
+        type: string
+      entity_name:
+        type: string
+      entity_type:
+        description: |-
+          The kind of entity, read from its ID: MIXER, RACK, GEAR, PORT_INPUT,
+          PORT_OUTPUT, WIRE or SNAKE. Empty when the ID names no kind.
+        example: GEAR
+        type: string
+      last_update:
+        type: string
+      metrics:
+        additionalProperties:
+          $ref: '#/definitions/telemetry.MetricValue'
+        type: object
+    type: object
+  telemetry.MetricType:
+    enum:
+    - counter
+    - gauge
+    type: string
+    x-enum-varnames:
+    - MetricTypeCounter
+    - MetricTypeGauge
+  telemetry.MetricValue:
+    properties:
+      name:
+        type: string
+      timestamp:
+        type: string
+      type:
+        $ref: '#/definitions/telemetry.MetricType'
+      value:
+        description: Float to support gauges and counters
+        type: number
+    type: object
 externalDocs:
   description: fluxrig Architecture Guide
   url: https://fluxrig.org/docs/architecture
@@ -1002,7 +2597,10 @@ paths:
       description: Sends a start, stop, rate, or reset command to a named gear and
         waits for it to acknowledge receiving the command. The gear must be running
         on an enrolled Rack and subscribed to its control plane; the response reflects
-        delivery, not that the gear finished acting on the command.
+        delivery, not that the gear finished acting on the command. A start also carries
+        the URN and the hash of the active scenario when it is one of the content
+        store, so a run can say what it ran against; run_id and test_case select the
+        run and its test case on a gear that controls runs.
       parameters:
       - description: Command
         enum:
@@ -1052,7 +2650,9 @@ paths:
       - control
   /entities/stats:
     get:
-      description: Returns cached metrics for a specific entity or all entities.
+      description: Returns the cached metrics of every entity, as an array. With id,
+        returns the one entity as an object. entity_type names the kind of each entity,
+        read from its ID.
       parameters:
       - description: Entity ID
         in: query
@@ -1064,8 +2664,9 @@ paths:
         "200":
           description: OK
           schema:
-            additionalProperties: true
-            type: object
+            items:
+              $ref: '#/definitions/telemetry.EntityStats'
+            type: array
       summary: Get Entity Stats
       tags:
       - telemetry
@@ -1125,11 +2726,17 @@ paths:
       - core
   /racks:
     get:
-      description: Returns a list of all known Racks
+      description: 'Returns a list of all known Racks, and the nodes of another kind
+        that enrolled like one. kind filters by kind: kind=robot-runner lists the
+        runners of the Robot suites, and kind= with no value lists the Racks only.'
       parameters:
       - description: Filter by status (active, pending, offline)
         in: query
         name: status
+        type: string
+      - description: Filter by kind; empty for the Racks only
+        in: query
+        name: kind
         type: string
       produces:
       - application/json
@@ -1141,6 +2748,31 @@ paths:
               $ref: '#/definitions/api.RackResponse'
             type: array
       summary: List Racks
+      tags:
+      - registry
+  /racks/{id}:
+    delete:
+      description: Removes a Rack from the registry. The Rack is named by its machine
+        ID or by its name. The same handler as the other Rack actions answers it,
+        so the removal is recorded in the audit trail as "rack.remove".
+      parameters:
+      - description: Rack machine ID or name
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ActionResponse'
+        "404":
+          description: Rack not found
+          schema:
+            type: string
+      summary: Remove a Rack
       tags:
       - registry
   /racks/{id}/{action}:
@@ -1175,6 +2807,507 @@ paths:
       summary: Rack Actions
       tags:
       - registry
+  /racks/{rack}/gears:
+    get:
+      description: 'Asks a Rack for the gears of its running scenario: whether each
+        runs or is paused, who paused or restarted it, when and why, and the ports
+        a message can be injected into.'
+      parameters:
+      - description: Rack name or machine ID
+        in: path
+        name: rack
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.GearsResponse'
+        "404":
+          description: No such Rack
+          schema:
+            $ref: '#/definitions/api.TapRefusal'
+        "503":
+          description: No control-plane connection
+          schema:
+            type: string
+        "504":
+          description: The Rack did not answer within api.tap_timeout
+          schema:
+            type: string
+      summary: List the gears of a Rack
+      tags:
+      - gears
+  /racks/{rack}/gears/{gear}/{action}:
+    post:
+      consumes:
+      - application/json
+      description: pause stops the gear. The bus wires into it stop taking messages,
+        which wait in the stream. What the wires inside the Rack bring waits in the
+        lane, and a sender that finds the lane full fails after its send timeout.
+        resume starts a new instance of the gear with the configuration of the scenario,
+        and what waited reaches it. restart does both in one step. What a gear keeps
+        only in memory does not survive. A pause of a paused gear and a resume of
+        a running one change nothing. Each request is recorded in the audit trail
+        before it is sent, and its outcome after.
+      parameters:
+      - description: Rack name or machine ID
+        in: path
+        name: rack
+        required: true
+        type: string
+      - description: Gear name
+        in: path
+        name: gear
+        required: true
+        type: string
+      - description: pause, resume or restart
+        in: path
+        name: action
+        required: true
+        type: string
+      - description: Why
+        in: body
+        name: body
+        schema:
+          $ref: '#/definitions/api.GearActionRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.GearsResponse'
+        "400":
+          description: An unknown action, or a body that does not decode
+          schema:
+            type: string
+        "404":
+          description: No such Rack or gear
+          schema:
+            $ref: '#/definitions/api.GearRefusal'
+        "500":
+          description: 'The gear did not start again: it stays paused'
+          schema:
+            $ref: '#/definitions/api.GearRefusal'
+        "503":
+          description: No control-plane connection, or the audit trail cannot record
+            the request
+          schema:
+            type: string
+        "504":
+          description: The Rack did not answer
+          schema:
+            type: string
+      summary: Pause, resume or restart a gear
+      tags:
+      - gears
+  /racks/{rack}/gears/{gear}/ports/{port}/inject:
+    post:
+      consumes:
+      - application/json
+      description: 'Hands one message to an input port of a gear, by the path a wire
+        delivers on: the hop, the tap and the metrics of the port. The answer comes
+        once the gear has processed it. The message carries the metadata flux.injected
+        and flux.injected_by. The ports a gear takes a message on are listed by GET
+        /racks/{rack}/gears. The audit trail records the request before it is sent,
+        with the size and the SHA-256 of the payload, and its outcome after.'
+      parameters:
+      - description: Rack name or machine ID
+        in: path
+        name: rack
+        required: true
+        type: string
+      - description: Gear name
+        in: path
+        name: gear
+        required: true
+        type: string
+      - description: Input port
+        in: path
+        name: port
+        required: true
+        type: string
+      - description: The message
+        in: body
+        name: body
+        required: true
+        schema:
+          $ref: '#/definitions/api.InjectRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.InjectResponse'
+        "400":
+          description: A body that does not decode, or two payloads
+          schema:
+            type: string
+        "404":
+          description: No such Rack, gear or port
+          schema:
+            $ref: '#/definitions/api.GearRefusal'
+        "409":
+          description: The gear is paused
+          schema:
+            $ref: '#/definitions/api.GearRefusal'
+        "413":
+          description: The body is larger than mixer.max_payload_size
+          schema:
+            type: string
+        "422":
+          description: The gear refused the message
+          schema:
+            $ref: '#/definitions/api.GearRefusal'
+        "503":
+          description: No control-plane connection, or the audit trail cannot record
+            the request
+          schema:
+            type: string
+        "504":
+          description: The Rack did not answer
+          schema:
+            type: string
+      summary: Inject a message into a gear
+      tags:
+      - gears
+  /racks/{rack}/gears/{gear}/ports/{port}/tap:
+    delete:
+      description: 'Asks a Rack to stop copying the messages of one port. Closing
+        a tap that is not open succeeds. A tap that the scenario declares stays open:
+        the close ends only what the viewers asked of it. With viewer, the close ends
+        only that viewer''s part, and the tap stays open while another viewer holds
+        it: the answer lists it then. The audit trail records a close that ended the
+        viewers'' tap.'
+      parameters:
+      - description: Rack name or machine ID
+        in: path
+        name: rack
+        required: true
+        type: string
+      - description: Gear name in the running scenario
+        in: path
+        name: gear
+        required: true
+        type: string
+      - description: Port of the gear
+        in: path
+        name: port
+        required: true
+        type: string
+      - description: The viewer that leaves
+        in: query
+        name: viewer
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.TapResponse'
+        "404":
+          description: No such Rack
+          schema:
+            $ref: '#/definitions/api.TapRefusal'
+        "503":
+          description: No control-plane connection
+          schema:
+            type: string
+        "504":
+          description: The Rack did not answer within api.tap_timeout
+          schema:
+            type: string
+      summary: Close a tap
+      tags:
+      - taps
+    post:
+      consumes:
+      - application/json
+      description: Asks a Rack to copy each message that crosses one port of a gear
+        to flux.tap.<rack>.<gear>.<port>, for a time to live. Any port can be tapped.
+        A request for a tap that is open renews it. A gear that knows the spec of
+        its messages, such as codec_iso8583, gives the fields, masked by the spec
+        unless the request asks for clear values and the Rack's rack.tap.allow_clear
+        is on. Any other gear gives the identity, the path and the metadata of each
+        message, and its payload only when the tap is clear. With a keep, the Mixer
+        also stores each record for that long, masked unless tap.store.keep_clear
+        is on. A renewal without a keep leaves the keep as it is, and one without
+        clear leaves the tap clear or masked as it is. The audit trail records an
+        opening, and a renewal that changes the keep, not a plain renewal.
+      parameters:
+      - description: Rack name or machine ID
+        in: path
+        name: rack
+        required: true
+        type: string
+      - description: Gear name in the running scenario
+        in: path
+        name: gear
+        required: true
+        type: string
+      - description: Port of the gear, such as in or out
+        in: path
+        name: port
+        required: true
+        type: string
+      - description: Time to live and clear values
+        in: body
+        name: body
+        schema:
+          $ref: '#/definitions/api.TapOpenRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.TapResponse'
+        "400":
+          description: Invalid body or time to live
+          schema:
+            $ref: '#/definitions/api.TapRefusal'
+        "403":
+          description: The Rack does not allow clear taps, or the Mixer does not store
+            tap records
+          schema:
+            $ref: '#/definitions/api.TapRefusal'
+        "404":
+          description: No such Rack, no such gear on it, or no such port on the gear
+          schema:
+            $ref: '#/definitions/api.TapRefusal'
+        "503":
+          description: No control-plane connection
+          schema:
+            type: string
+        "504":
+          description: The Rack did not answer within api.tap_timeout
+          schema:
+            type: string
+      summary: Open or renew a tap
+      tags:
+      - taps
+  /racks/{rack}/taps:
+    get:
+      description: Asks a Rack which of its ports are tapped now, with the expiry
+        of each tap and whether it carries clear values.
+      parameters:
+      - description: Rack name or machine ID
+        in: path
+        name: rack
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.TapResponse'
+        "404":
+          description: No such Rack
+          schema:
+            $ref: '#/definitions/api.TapRefusal'
+        "503":
+          description: No control-plane connection
+          schema:
+            type: string
+        "504":
+          description: The Rack did not answer within api.tap_timeout
+          schema:
+            type: string
+      summary: List the open taps of a Rack
+      tags:
+      - taps
+  /records:
+    get:
+      description: Returns the sealed records that match a time range and attribute
+        filters. The chain is verified before answering, so a trail that was altered
+        answers 409 instead of entries.
+      parameters:
+      - description: RFC 3339 start, inclusive
+        in: query
+        name: from
+        type: string
+      - description: RFC 3339 end, inclusive
+        in: query
+        name: to
+        type: string
+      - description: Subject prefix
+        in: query
+        name: subject
+        type: string
+      - collectionFormat: csv
+        description: key=value, repeatable
+        in: query
+        items:
+          type: string
+        name: attr
+        type: array
+      - description: Maximum entries
+        in: query
+        name: limit
+        type: integer
+      - description: When the limit is reached, keep the latest matching entries and
+          not the first
+        in: query
+        name: latest
+        type: boolean
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.RecordsResponse'
+        "409":
+          description: the chain does not verify
+          schema:
+            type: string
+        "501":
+          description: the audit trail is off
+          schema:
+            type: string
+      summary: Search the audit trail
+      tags:
+      - records
+    post:
+      consumes:
+      - application/json
+      description: Appends one JSON object to the raw stream under the given subject.
+        The sealer seals it on its next tick.
+      parameters:
+      - description: stream subject, under record.subjects, e.g. flux.record.test.run42
+        in: query
+        name: subject
+        required: true
+        type: string
+      - description: one JSON object
+        in: body
+        name: record
+        required: true
+        schema:
+          type: object
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/api.RecordWriteResponse'
+        "400":
+          description: the subject is not under record.subjects, or the body is not
+            one JSON object
+          schema:
+            type: string
+        "413":
+          description: the body is larger than record.seal_max_bytes
+          schema:
+            type: string
+        "501":
+          description: the audit trail is off
+          schema:
+            type: string
+        "503":
+          description: the write was not recorded or not published
+          schema:
+            type: string
+      security:
+      - BearerAuth: []
+      summary: Write one record to the audit trail
+      tags:
+      - records
+  /records/export:
+    get:
+      description: Streams the matching sealed records as JSON Lines. The chain is
+        verified first, so an export of an altered trail answers 409.
+      parameters:
+      - description: RFC 3339 start, inclusive
+        in: query
+        name: from
+        type: string
+      - description: RFC 3339 end, inclusive
+        in: query
+        name: to
+        type: string
+      - description: Subject prefix
+        in: query
+        name: subject
+        type: string
+      - collectionFormat: csv
+        description: key=value, repeatable
+        in: query
+        items:
+          type: string
+        name: attr
+        type: array
+      produces:
+      - application/x-ndjson
+      responses:
+        "200":
+          description: JSON Lines
+          schema:
+            type: string
+        "409":
+          description: the chain does not verify
+          schema:
+            type: string
+        "501":
+          description: the audit trail is off
+          schema:
+            type: string
+      summary: Export the audit trail
+      tags:
+      - records
+  /records/verify:
+    post:
+      description: 'Replays the sealed chain: index order, hash links, entry digests
+        and signatures. Answers 200 with what it covers, or 409 naming the seal that
+        does not verify.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.RecordsVerifyResponse'
+        "409":
+          description: the chain does not verify
+          schema:
+            type: string
+        "501":
+          description: the audit trail is off
+          schema:
+            type: string
+      summary: Verify the audit chain
+      tags:
+      - records
+  /registry:
+    get:
+      description: The node records of the registry (Mixers, Racks, Snakes and nodes
+        of other kinds) with their presence, the active-scenario pointer, and the
+        entities of the scenarios this Mixer registered (the scenario, its gears,
+        their ports and the wires), each with its entity ID. No secret and no configuration.
+        A part that cannot be read is named in problems, and the other parts are still
+        listed. A read session can call it.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.RegistryListing'
+        "501":
+          description: this Mixer does not list its registry
+          schema:
+            type: string
+      summary: List the registry
+      tags:
+      - registry
   /scenario/active:
     get:
       description: Returns the currently active scenario as YAML.
@@ -1188,6 +3321,52 @@ paths:
       summary: Get Active Scenario
       tags:
       - scenario
+  /scenario/active/gears/{gear}/spec/doc:
+    get:
+      description: 'Renders, for a person, the messages and the data elements of the
+        spec that a gear of the active scenario names in its configuration (spec_path,
+        or spec). The spec is read from the store when the scenario names it as name:tag
+        or by hash, and from a file where the Mixer runs when it names a path inside
+        that directory. The complete variant, which includes what the spec marks `scope:
+        private`, is the default: this route requires the API token or a session.'
+      parameters:
+      - description: Name of the gear in the active scenario
+        in: path
+        name: gear
+        required: true
+        type: string
+      - description: html (default) or markdown
+        in: query
+        name: format
+        type: string
+      - description: complete (default) or public
+        in: query
+        name: scope
+        type: string
+      produces:
+      - text/html
+      - text/plain
+      responses:
+        "200":
+          description: the protocol reference
+          schema:
+            type: string
+        "400":
+          description: unknown scope or format
+          schema:
+            type: string
+        "404":
+          description: no active scenario, no such gear, the gear names no spec, or
+            the spec is not where the Mixer can read it
+          schema:
+            type: string
+        "422":
+          description: the spec does not load
+          schema:
+            type: string
+      summary: The protocol reference of the spec a gear uses
+      tags:
+      - specs
   /scenario/import:
     post:
       consumes:
@@ -1233,9 +3412,450 @@ paths:
           description: Imported, but activation failed
           schema:
             type: string
+        "503":
+          description: 'No Mixer holds the write lease, or the cluster cannot answer
+            yet: retry'
+          schema:
+            type: string
       summary: Import Scenario
       tags:
       - scenario
+  /scenarios:
+    get:
+      description: 'Every version of every scenario, by name and then newest first,
+        with its hash. The version that the Mixer runs as its active scenario has
+        "active": true.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/api.ScenarioSummary'
+            type: array
+        "501":
+          description: this store holds no scenarios in the content store
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer: retry'
+          schema:
+            type: string
+      summary: List the scenarios in the content store
+      tags:
+      - scenario
+    post:
+      consumes:
+      - application/yaml
+      description: 'Validates the scenario and its gear configs, then files it under
+        name:tag. The scenario declares its meta.name and meta.version; the query
+        parameters override them. The name is normalised as the registry names a scenario:
+        a character outside letters, digits, "-" and "_" becomes "_" (so "Getting
+        Started" is filed as "Getting_Started"). A tag that already names other content
+        is refused: change the version. In a cluster the upload goes to the lease
+        holder, which files it in the shared store. A store that holds no scenarios
+        answers 501.'
+      parameters:
+      - description: Name to file under. Overrides meta.name.
+        in: query
+        name: name
+        type: string
+      - description: Version tag (e.g. v1.0.0). Overrides meta.version.
+        in: query
+        name: tag
+        type: string
+      - description: The scenario document, as YAML
+        in: body
+        name: body
+        required: true
+        schema:
+          type: string
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: '#/definitions/api.ScenarioUploaded'
+        "400":
+          description: the scenario does not validate
+          schema:
+            type: string
+        "409":
+          description: name:tag already names other content
+          schema:
+            type: string
+        "413":
+          description: larger than mixer.max_payload_size
+          schema:
+            type: string
+        "501":
+          description: this store holds no scenarios in the content store
+          schema:
+            type: string
+        "503":
+          description: 'no spec store, or the store is unavailable: retry'
+          schema:
+            type: string
+      summary: Upload a scenario into the content store
+      tags:
+      - scenario
+  /scenarios/{name}:
+    get:
+      description: Every version of one scenario in the content store, newest first,
+        with its hash. The name is normalised as an upload normalises it.
+      parameters:
+      - description: Scenario name
+        in: path
+        name: name
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/api.ScenarioSummary'
+            type: array
+        "404":
+          description: no scenario of that name
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer: retry'
+          schema:
+            type: string
+      summary: List the versions of a scenario
+      tags:
+      - scenario
+  /scenarios/{name}/{tag}:
+    get:
+      description: The scenario document as uploaded, byte for byte.
+      parameters:
+      - description: Scenario name
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: Version tag, or 'latest'
+        in: path
+        name: tag
+        required: true
+        type: string
+      produces:
+      - text/plain
+      responses:
+        "200":
+          description: the scenario document
+          schema:
+            type: string
+        "404":
+          description: no scenario of that name and tag
+          schema:
+            type: string
+        "501":
+          description: this store holds no scenarios in the content store
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer: retry'
+          schema:
+            type: string
+      summary: Fetch a stored scenario
+      tags:
+      - scenario
+  /scenarios/{name}/{tag}/activate:
+    post:
+      description: Activates one version of a scenario in the content store, by its
+        URN. The gear configs are checked as on an import. "latest" activates the
+        highest version. The record of the activation names the URN and the hash of
+        the bytes.
+      parameters:
+      - description: Scenario name
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: Version tag, or 'latest'
+        in: path
+        name: tag
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ScenarioActivated'
+        "202":
+          description: 'active, but not yet delivered: no target Rack was reachable'
+          schema:
+            type: string
+        "400":
+          description: the stored scenario does not validate
+          schema:
+            type: string
+        "404":
+          description: no scenario of that name and tag
+          schema:
+            type: string
+        "409":
+          description: the version is retired, or a gear deploys to a name that is
+            not an active Rack
+          schema:
+            type: string
+        "501":
+          description: this store holds no scenarios in the content store
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer, or no Mixer holds the write lease:
+            retry'
+          schema:
+            type: string
+      summary: Activate a stored scenario
+      tags:
+      - scenario
+  /scenarios/{name}/{tag}/calm:
+    get:
+      description: 'The topology of one version of a scenario in the content store,
+        as GET /topology/calm describes the active one: Racks, the gears deployed
+        to them, wires, sockets and the Mixer, as a CALM 1.3 architecture document.
+        The version does not need to be active, and nothing runs it: the document
+        describes the scenario, not the state of a deployment. Irregularities of the
+        topology are in metadata.fluxrig.problems.'
+      parameters:
+      - description: Scenario name
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: Version tag, or 'latest'
+        in: path
+        name: tag
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/calm.Architecture'
+        "404":
+          description: no scenario of that name and tag
+          schema:
+            type: string
+        "422":
+          description: the stored document is not a scenario the visualizers can read
+          schema:
+            type: string
+        "501":
+          description: this store holds no scenarios in the content store
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer: retry'
+          schema:
+            type: string
+      summary: A stored scenario as a CALM architecture
+      tags:
+      - scenario
+  /scenarios/{name}/{tag}/retire:
+    delete:
+      description: Removes the retired mark from one version of a stored scenario,
+        so it can be activated again.
+      parameters:
+      - description: Scenario name
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: Version tag
+        in: path
+        name: tag
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.RetireResponse'
+        "404":
+          description: no scenario of that name and tag
+          schema:
+            type: string
+        "501":
+          description: this store does not retire versions
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer, or no Mixer holds the write lease:
+            retry'
+          schema:
+            type: string
+      summary: Restore a retired version of a scenario
+      tags:
+      - scenario
+    post:
+      consumes:
+      - application/json
+      description: 'Marks one version of a stored scenario retired. Its bytes stay
+        in the store and it stays in the listings, with the mark, but it cannot be
+        activated until it is restored. The version the Mixer runs cannot be retired:
+        activate another first. "latest" still resolves to the highest version, retired
+        or not.'
+      parameters:
+      - description: Scenario name
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: Version tag
+        in: path
+        name: tag
+        required: true
+        type: string
+      - description: Why the version is retired
+        in: body
+        name: body
+        schema:
+          $ref: '#/definitions/api.RetireRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.RetireResponse'
+        "400":
+          description: the body does not decode, or the reason is too long
+          schema:
+            type: string
+        "404":
+          description: no scenario of that name and tag
+          schema:
+            type: string
+        "409":
+          description: the version is the active scenario
+          schema:
+            type: string
+        "501":
+          description: this store does not retire versions
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer, or no Mixer holds the write lease:
+            retry'
+          schema:
+            type: string
+      summary: Retire a version of a scenario
+      tags:
+      - scenario
+  /scenarios/validate:
+    post:
+      consumes:
+      - application/yaml
+      description: 'Runs the checks of the upload (YAML, structure, wires, gear configs,
+        name and version, a version that already names other content) and reports
+        every finding with the line it is about. It also warns of what an upload accepts
+        but an activation would refuse, or that looks wrong: a Rack that is not active,
+        a gear type this Mixer does not know, a wire to a port a gear does not declare,
+        a spec that is not in the store. Nothing is stored or changed. The structure
+        checks stop at the first error; the others report all they find. The answer
+        is 200 whether the document is valid or not.'
+      parameters:
+      - description: The scenario document, as YAML
+        in: body
+        name: body
+        required: true
+        schema:
+          type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.ScenarioValidation'
+        "413":
+          description: larger than mixer.max_payload_size
+          schema:
+            type: string
+      summary: Check a scenario document without storing it
+      tags:
+      - scenario
+  /session:
+    delete:
+      description: 'Ends the session that the cookie names and clears the cookie.
+        A live session must also send the X-Fluxrig-Console: 1 header. With no live
+        session the answer is the same.'
+      responses:
+        "204":
+          description: signed out
+        "403":
+          description: a live session must send the X-Fluxrig-Console header
+          schema:
+            type: string
+      summary: Sign out
+      tags:
+      - session
+    get:
+      description: 'Answers {"active": true, "scope": "read" or "write"} when the
+        cookie names a live session and {"active": false} otherwise, with 200 either
+        way and no credentials. A read session reaches only the routes that a reader
+        may call.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.SessionStatus'
+      summary: Is there a live session
+      tags:
+      - session
+    post:
+      consumes:
+      - application/json
+      description: 'Turns the API token into a session cookie (HttpOnly, SameSite=Strict)
+        that lasts api.session_ttl. The token is not kept in the browser. A request
+        that changes something and carries the cookie must also send the X-Fluxrig-Console:
+        1 header.'
+      parameters:
+      - description: The API token
+        in: body
+        name: body
+        required: true
+        schema:
+          properties:
+            token:
+              type: string
+          type: object
+      responses:
+        "204":
+          description: signed in; the cookie is set
+        "400":
+          description: 'the body is not {\"token\": \"...\"}'
+          schema:
+            type: string
+        "401":
+          description: unauthorized
+          schema:
+            type: string
+        "429":
+          description: too many sign-in attempts; Retry-After says when to try again
+          schema:
+            type: string
+      summary: Sign in with the API token
+      tags:
+      - session
   /specs:
     get:
       description: Every spec in the content-addressed store, by name, version tag
@@ -1275,6 +3895,12 @@ paths:
         in: query
         name: tag
         type: string
+      - description: The artefact, as YAML
+        in: body
+        name: body
+        required: true
+        schema:
+          type: string
       produces:
       - application/json
       responses:
@@ -1291,7 +3917,11 @@ paths:
           schema:
             type: string
         "413":
-          description: larger than mixer.max_payload_size
+          description: larger than mixer.max_payload_size or registry.spec_max_size
+          schema:
+            type: string
+        "503":
+          description: no Mixer holds the write lease, or the store is unavailable
           schema:
             type: string
       summary: Upload a spec or lookup data
@@ -1354,9 +3984,12 @@ paths:
       - specs
   /specs/{name}/{tag}/doc:
     get:
-      description: 'The messages, what each carries, and what every data element means
-        — derived from the spec on each request. Defaults to the public variant, which
-        omits fields the spec marks `scope: private`.'
+      description: 'The messages, what each carries, and what every element means
+        — derived from the spec on each request, for an ISO 8583 or an ISO 20022 spec.
+        Defaults to the public variant, which omits fields the spec marks `scope:
+        private`. For a translation spec it is the translation reference: the protocol
+        specs it names, and for each translation where every field of the target comes
+        from, with its tables and lookups. For lookup data it is a table of the records.'
       parameters:
       - description: Spec name
         in: path
@@ -1391,9 +4024,356 @@ paths:
           description: Not Found
           schema:
             type: string
+        "422":
+          description: the spec does not load
+          schema:
+            type: string
       summary: Render a spec's protocol reference
       tags:
       - specs
+  /specs/{name}/{tag}/retire:
+    delete:
+      description: Removes the retired mark from one version of a stored spec.
+      parameters:
+      - description: Spec name
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: Version tag
+        in: path
+        name: tag
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.RetireResponse'
+        "404":
+          description: no spec of that name and tag
+          schema:
+            type: string
+        "501":
+          description: this store does not retire versions
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer, or no Mixer holds the write lease:
+            retry'
+          schema:
+            type: string
+      summary: Restore a retired version of a spec
+      tags:
+      - specs
+    post:
+      consumes:
+      - application/json
+      description: Marks one version of a stored spec retired. Its bytes stay in the
+        store, so a scenario that names the version still resolves it; the mark tells
+        the reader of the listing not to use it in new work. "latest" still resolves
+        to the highest version, retired or not.
+      parameters:
+      - description: Spec name
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: Version tag
+        in: path
+        name: tag
+        required: true
+        type: string
+      - description: Why the version is retired
+        in: body
+        name: body
+        schema:
+          $ref: '#/definitions/api.RetireRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.RetireResponse'
+        "400":
+          description: the body does not decode, or the reason is too long
+          schema:
+            type: string
+        "404":
+          description: no spec of that name and tag
+          schema:
+            type: string
+        "501":
+          description: this store does not retire versions
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer, or no Mixer holds the write lease:
+            retry'
+          schema:
+            type: string
+      summary: Retire a version of a spec
+      tags:
+      - specs
+  /specs/validate:
+    post:
+      consumes:
+      - application/yaml
+      description: Runs the checks of the upload (YAML, the loader of its kind, the
+        store references of a translation, name and version, a version that already
+        names other content) and reports every finding, with the line it is about
+        when the finding names one. Nothing is stored or changed. The answer is 200
+        whether the document is valid or not.
+      parameters:
+      - description: Name to file under, as for the upload. Required for lookup data.
+        in: query
+        name: name
+        type: string
+      - description: Version tag, as for the upload. Required for lookup data.
+        in: query
+        name: tag
+        type: string
+      - description: The spec document, as YAML
+        in: body
+        name: body
+        required: true
+        schema:
+          type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.SpecValidation'
+        "413":
+          description: larger than mixer.max_payload_size
+          schema:
+            type: string
+        "503":
+          description: no spec store is configured
+          schema:
+            type: string
+      summary: Check a spec document without storing it
+      tags:
+      - specs
+  /store/stats:
+    get:
+      description: 'For specs, scenarios and Wasm modules: the number of names, of
+        stored versions, and their size in bytes. A kind that cannot be read carries
+        an error, and the other kinds are still counted.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.StoreStats'
+      summary: Total what the stores hold
+      tags:
+      - store
+  /taps/records:
+    delete:
+      description: 'Removes the stored records of a Rack, of a gear, of a port, or
+        seen before a time. A request with no filter must say all=true. A file that
+        holds records on both sides of before is written again with the later ones.
+        The Mixer that writes the store does the purge: a Mixer without the lease
+        forwards it. The audit trail records the purge, with its filters and the records
+        it removed.'
+      parameters:
+      - description: Rack name
+        in: query
+        name: rack
+        type: string
+      - description: Gear name. Needs rack
+        in: query
+        name: gear
+        type: string
+      - description: Port name. Needs gear
+        in: query
+        name: port
+        type: string
+      - description: 'RFC 3339 time: remove the records seen before it'
+        in: query
+        name: before
+        type: string
+      - description: Remove every stored record. Needed when no other filter is given
+        in: query
+        name: all
+        type: boolean
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.TapPurgeResponse'
+        "400":
+          description: A filter that cannot be read, or no filter without all=true
+          schema:
+            type: string
+        "501":
+          description: tap.store.enabled is off
+          schema:
+            type: string
+        "503":
+          description: 'No Mixer writes the store now: retry after Retry-After'
+          schema:
+            type: string
+      summary: Remove stored tap records
+      tags:
+      - taps
+    get:
+      description: Returns the records of the taps opened with a keep, as this Mixer
+        stores them, newest first. Expired records are not returned. A read session
+        gets the masked records only. A read that returns clear records is recorded
+        in the audit trail.
+      parameters:
+      - description: Rack name
+        in: query
+        name: rack
+        type: string
+      - description: Gear name. Needs rack
+        in: query
+        name: gear
+        type: string
+      - description: Port name. Needs gear
+        in: query
+        name: port
+        type: string
+      - description: RFC 3339 time the tap saw the record, inclusive
+        in: query
+        name: from
+        type: string
+      - description: RFC 3339 time the tap saw the record, exclusive
+        in: query
+        name: to
+        type: string
+      - description: fluxID of the message
+        in: query
+        name: message_id
+        type: string
+      - description: fluxID of the request a reply pairs with
+        in: query
+        name: request_id
+        type: string
+      - description: Message type, such as an MTI
+        in: query
+        name: message
+        type: string
+      - description: in or out
+        in: query
+        name: direction
+        type: string
+      - description: newest (default) or oldest
+        in: query
+        name: order
+        type: string
+      - description: Records in the page (default 100, at most tap.store.max_page)
+        in: query
+        name: limit
+        type: integer
+      - description: Records to skip
+        in: query
+        name: offset
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.TapRecordsResponse'
+        "400":
+          description: A filter that cannot be read
+          schema:
+            type: string
+        "501":
+          description: tap.store.enabled is off
+          schema:
+            type: string
+      summary: Read the stored tap records
+      tags:
+      - taps
+  /taps/records/histogram:
+    get:
+      description: Counts the stored records that a records query with the same filters
+        would return, by interval, oldest first, so a client can draw what is stored
+        before it reads it. The intervals start on multiples of their width. A read
+        session counts the masked records only.
+      parameters:
+      - description: Rack name
+        in: query
+        name: rack
+        type: string
+      - description: Gear name. Needs rack
+        in: query
+        name: gear
+        type: string
+      - description: Port name. Needs gear
+        in: query
+        name: port
+        type: string
+      - description: RFC 3339 time the tap saw the record, inclusive
+        in: query
+        name: from
+        type: string
+      - description: RFC 3339 time the tap saw the record, exclusive
+        in: query
+        name: to
+        type: string
+      - description: Message type, such as an MTI
+        in: query
+        name: message
+        type: string
+      - description: in or out
+        in: query
+        name: direction
+        type: string
+      - description: Width of an interval, a second or longer (default 1m)
+        in: query
+        name: interval
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.TapHistogramResponse'
+        "400":
+          description: A filter that cannot be read, or too many intervals
+          schema:
+            type: string
+        "501":
+          description: tap.store.enabled is off
+          schema:
+            type: string
+      summary: Count the stored tap records by interval
+      tags:
+      - taps
+  /taps/storage:
+    get:
+      description: 'Returns what this Mixer stores of the taps opened with a keep,
+        by port: the files, their size, and the records that have not expired with
+        the oldest and the newest.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.TapStorageResponse'
+        "501":
+          description: tap.store.enabled is off
+          schema:
+            type: string
+      summary: Count the stored tap records
+      tags:
+      - taps
   /telemetry/{type}:
     get:
       description: Query Logs or Metrics from DuckDB
@@ -1403,17 +4383,68 @@ paths:
         name: type
         required: true
         type: string
-      - description: Filter by Entity Name
+      - collectionFormat: multi
+        description: 'Metric name (metrics only). Repeat it for several: the limit
+          then applies to each name'
         in: query
+        items:
+          type: string
+        name: name
+        type: array
+      - collectionFormat: multi
+        description: Filter by entity name. Repeat it for several (logs only)
+        in: query
+        items:
+          type: string
         name: entity
-        type: string
-      - description: Filter by Level (logs only)
+        type: array
+      - description: 'Minimum level (logs only): TRACE, DEBUG, INFO, WARN or ERROR.
+          Keeps that level and every level above it'
         in: query
         name: min_level
         type: string
+      - collectionFormat: multi
+        description: These levels only (logs only). Repeat it for several
+        in: query
+        items:
+          type: string
+        name: level
+        type: array
+      - description: Text in the body or the attributes, ignoring case (logs only)
+        in: query
+        name: q
+        type: string
+      - collectionFormat: multi
+        description: 'key=value: the attribute key contains value, ignoring case (logs
+          only). Repeat it for several'
+        in: query
+        items:
+          type: string
+        name: attr
+        type: array
+      - description: 'The lines of this message: the flux_id attribute (logs only)'
+        in: query
+        name: message_id
+        type: string
+      - description: The lines of this trace (logs only)
+        in: query
+        name: trace_id
+        type: string
+      - description: newest (default), oldest, source or level (logs only)
+        in: query
+        name: order
+        type: string
+      - description: 'Skip this many lines of the order: the page (logs only)'
+        in: query
+        name: offset
+        type: integer
       - description: Start time (e.g. 1h, 2023-01-01T00:00:00Z)
         in: query
         name: since
+        type: string
+      - description: End time, as since
+        in: query
+        name: until
         type: string
       - description: Max records (default 100)
         in: query
@@ -1432,6 +4463,109 @@ paths:
       summary: Query Telemetry
       tags:
       - telemetry
+  /telemetry/logs/stats:
+    get:
+      description: Counts the logs that the Mixer holds for a window, in total, by
+        severity and by entity. The window is the same as for GET /telemetry/logs,
+        and the default is the last 24 hours.
+      parameters:
+      - description: 'Start of the window: an RFC 3339 time or a duration back from
+          now, for example 1h'
+        in: query
+        name: since
+        type: string
+      - description: End of the window, as since. The default is now
+        in: query
+        name: until
+        type: string
+      - collectionFormat: multi
+        description: Count the logs of these entities only. Repeat it for several
+        in: query
+        items:
+          type: string
+        name: entity
+        type: array
+      - description: 'Count this level and every level above it: TRACE, DEBUG, INFO,
+          WARN or ERROR'
+        in: query
+        name: min_level
+        type: string
+      - collectionFormat: multi
+        description: Count these levels only. Repeat it for several
+        in: query
+        items:
+          type: string
+        name: level
+        type: array
+      - description: Count the lines with this text in the body or the attributes,
+          ignoring case
+        in: query
+        name: q
+        type: string
+      - collectionFormat: multi
+        description: 'key=value: count the lines whose attribute key contains value,
+          ignoring case. Repeat it for several'
+        in: query
+        items:
+          type: string
+        name: attr
+        type: array
+      - description: Count the lines of this message (the flux_id attribute)
+        in: query
+        name: message_id
+        type: string
+      - description: Count the lines of this trace
+        in: query
+        name: trace_id
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.LogStats'
+        "400":
+          description: a parameter is not valid
+          schema:
+            type: string
+        "501":
+          description: the telemetry goes to an OpenTelemetry collector
+          schema:
+            type: string
+        "503":
+          description: 'the store does not answer: retry'
+          schema:
+            type: string
+      summary: Count the logs of a window
+      tags:
+      - telemetry
+  /topology/calm:
+    get:
+      description: The topology of the active scenario (Racks, the gears deployed
+        to them, wires, sockets and the Mixer) as a CALM 1.3 architecture document,
+        the same one that `fluxrig scenario calm` writes. A node says what it stands
+        for in metadata.fluxrig (its kind, and the name of the Rack or gear), so a
+        client can show the state of each. Irregularities of the topology, such as
+        a wire to a gear no one defines, are in metadata.fluxrig.problems.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/calm.Architecture'
+        "404":
+          description: no scenario is active
+          schema:
+            type: string
+        "503":
+          description: the scenario controller is not ready
+          schema:
+            type: string
+      summary: The active scenario as a CALM architecture
+      tags:
+      - topology
   /topology/list:
     get:
       description: Returns the projected topology with rack and gear details.
@@ -1461,7 +4595,8 @@ paths:
       - topology
   /wasm/catalog:
     get:
-      description: Returns the catalog of trusted and available Wasm modules
+      description: Returns the Wasm modules of the shared catalog, the same on every
+        Mixer
       produces:
       - application/json
       responses:
@@ -1469,9 +4604,12 @@ paths:
           description: OK
           schema:
             items:
-              additionalProperties: true
-              type: object
+              $ref: '#/definitions/catalog.WasmMetadata'
             type: array
+        "503":
+          description: The catalog store on the bus is not available
+          schema:
+            type: string
       summary: List Wasm Catalog
       tags:
       - wasm
@@ -1499,9 +4637,95 @@ paths:
         "200":
           description: OK
           schema:
-            additionalProperties: true
-            type: object
+            $ref: '#/definitions/catalog.WasmMetadata'
+        "400":
+          description: 'The module is refused: no trusted signature, or it fails the
+            sandbox'
+          schema:
+            type: string
+        "503":
+          description: 'The catalog store on the bus did not take the module: nothing
+            was imported'
+          schema:
+            type: string
       summary: Import Wasm Module
+      tags:
+      - wasm
+  /wasm/keys:
+    get:
+      description: Returns the vendors of the shared keyring, the same on every Mixer,
+        revoked ones included
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/catalog.TrustedKey'
+            type: array
+        "503":
+          description: The keyring store on the bus is not available
+          schema:
+            type: string
+      summary: List trusted Wasm vendors
+      tags:
+      - wasm
+  /wasm/keys/{vendor}:
+    delete:
+      description: Stops trusting the vendor on every Mixer. The vendor stays in the
+        keyring as revoked, so a key file a Mixer still holds does not add it back.
+      parameters:
+      - description: Vendor name
+        in: path
+        name: vendor
+        required: true
+        type: string
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Invalid vendor name
+          schema:
+            type: string
+        "503":
+          description: The keyring store on the bus is not available
+          schema:
+            type: string
+      summary: Revoke a Wasm vendor
+      tags:
+      - wasm
+    put:
+      consumes:
+      - application/octet-stream
+      description: Adds the vendor's Ed25519 public key (32 raw bytes) to the shared
+        keyring, or replaces it. Every Mixer trusts it at its next import.
+      parameters:
+      - description: 'Vendor name: letters, digits, - and _'
+        in: path
+        name: vendor
+        required: true
+        type: string
+      - description: Ed25519 public key, 32 bytes
+        in: body
+        name: body
+        required: true
+        schema:
+          items:
+            type: integer
+          type: array
+      responses:
+        "204":
+          description: No Content
+        "400":
+          description: Invalid vendor name or key
+          schema:
+            type: string
+        "503":
+          description: The keyring store on the bus is not available
+          schema:
+            type: string
+      summary: Trust a Wasm vendor
       tags:
       - wasm
 schemes:

@@ -25,6 +25,8 @@ func validTimeouts() *config.RackConfig {
 	cfg.Snake.OfflineStartTimeout = "3s"
 	cfg.Snake.OfflineRetryInterval = "5s"
 	cfg.Rack.LaneSendTimeout = "5s"
+	cfg.Rack.StopQuiesceTimeout = "4s"
+	cfg.Rack.HandlerStopWait = "3s"
 	cfg.Snake.ConnectTimeout = "10s"
 	cfg.Snake.ReconnectWait = "1s"
 	cfg.Rack.EnrollmentTimeout = "15s"
@@ -32,6 +34,7 @@ func validTimeouts() *config.RackConfig {
 	cfg.Rack.HeartbeatInterval = "30s"
 	cfg.Snake.InactiveThreshold = "30s"
 	cfg.Snake.DLQPublishTimeout = "5s"
+	cfg.Snake.AckWait = "10s"
 	return cfg
 }
 
@@ -43,6 +46,7 @@ func TestParseRackTimeouts(t *testing.T) {
 	assert.Equal(t, 35*time.Second, got.drain)
 	assert.Equal(t, 5*time.Second, got.convergence)
 	assert.Equal(t, 500*time.Millisecond, got.handshake)
+	assert.Equal(t, 10*time.Second, got.ackWait)
 	assert.Equal(t, 200*time.Millisecond, got.subscriptionRetry)
 	assert.Equal(t, 5*time.Second, got.operation)
 	assert.Equal(t, 500*time.Millisecond, got.initialRetryWait)
@@ -56,6 +60,8 @@ func TestParseRackTimeouts(t *testing.T) {
 	assert.Equal(t, 30*time.Second, got.heartbeat)
 	assert.Equal(t, 30*time.Second, got.inactiveThreshold)
 	assert.Equal(t, 5*time.Second, got.dlqPublish)
+	assert.Equal(t, 4*time.Second, got.stopQuiesce)
+	assert.Equal(t, 3*time.Second, got.handlerStopWait)
 }
 
 // "0s" is not a typo: it is the documented sentinel that turns off the initial-retry
@@ -106,6 +112,8 @@ func TestParseRackTimeouts_ClampsNonPositiveToDefault(t *testing.T) {
 		"rack.heartbeat_interval":       {func(c *config.RackConfig, v string) { c.Rack.HeartbeatInterval = v }, defaultHeartbeatInterval},
 		"snake.inactive_threshold":      {func(c *config.RackConfig, v string) { c.Snake.InactiveThreshold = v }, defaultInactiveThreshold},
 		"snake.dlq_publish_timeout":     {func(c *config.RackConfig, v string) { c.Snake.DLQPublishTimeout = v }, defaultDLQPublishTimeout},
+		"rack.stop_quiesce_timeout":     {func(c *config.RackConfig, v string) { c.Rack.StopQuiesceTimeout = v }, defaultStopQuiesce},
+		"rack.handler_stop_wait":        {func(c *config.RackConfig, v string) { c.Rack.HandlerStopWait = v }, defaultHandlerStopWait},
 	}
 	for setting, tc := range cases {
 		for _, bad := range []string{"0s", "-1s"} {
@@ -130,6 +138,8 @@ func TestParseRackTimeouts_ClampsNonPositiveToDefault(t *testing.T) {
 					"rack.heartbeat_interval":       got.heartbeat,
 					"snake.inactive_threshold":      got.inactiveThreshold,
 					"snake.dlq_publish_timeout":     got.dlqPublish,
+					"rack.stop_quiesce_timeout":     got.stopQuiesce,
+					"rack.handler_stop_wait":        got.handlerStopWait,
 				}
 				assert.Equal(t, tc.want, fields[setting], "%s did not clamp %q to its documented default", setting, bad)
 			})

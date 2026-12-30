@@ -18,6 +18,8 @@ type Metrics struct {
 	WireBytesIn          metric.Int64Counter
 	WireBytesOut         metric.Int64Counter
 	WireMessagesDuration metric.Float64Histogram
+	// WireErrors counts the messages of a wire that its target gear failed to process.
+	WireErrors metric.Int64Counter
 
 	// Gear Metrics
 	GearProcessingTime metric.Float64Histogram
@@ -77,6 +79,9 @@ func NewMetrics(meter metric.Meter) (*Metrics, error) {
 	}
 	if m.WireMessagesDuration, err = meter.Float64Histogram("flux.wire.duration_ms", metric.WithDescription("Wire message processing latency in milliseconds"), metric.WithUnit("ms")); err != nil {
 		return nil, fmt.Errorf("failed to create wire.duration_ms: %w", err)
+	}
+	if m.WireErrors, err = meter.Int64Counter("flux.wire.errors", metric.WithDescription("Messages of a wire its target gear failed to process")); err != nil {
+		return nil, fmt.Errorf("failed to create wire.errors: %w", err)
 	}
 
 	// 2. Gear Metrics

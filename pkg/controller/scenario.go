@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -107,19 +106,30 @@ type ScenarioController struct {
 	// YAML does not round-trip every value (a "\n" delimiter comes back
 	// empty), and a Rack keeps its gears only when a push matches its copy
 	// byte for byte.
-	activeYAML  []byte
+	activeYAML []byte
+	// activatedAt is when the active scenario was activated, sent with every
+	// push. Zero when the pointer predates it.
+	activatedAt time.Time
+	// pruner deletes the consumers of wires the active scenario dropped.
+	pruner      WireConsumerPruner
 	mixerID     uuid.UUID
 	waitTimeout time.Duration
 	specs       manager.Manager // resolves the spec artefacts a scenario names
+	// tapLimits are what the Mixer can store of a scenario's taps. Nil
+	// checks nothing: a controller in a test without a tap store.
+	tapLimits *registry.TapLimits
 
-	// deliveryMu guards the delivery record. It is separate from mu, which
-	// Activate holds for the whole push: PushActiveToRackSince consults the
-	// record from the enrollment path without waiting on an activation.
+	// deliveryMu guards the delivery record. It is separate from mu so an
+	// enrollment-triggered push consults the record without waiting on an
+	// activation: Activate releases mu before the fan-out below and only
+	// bumps the activation under deliveryMu.
 	deliveryMu sync.Mutex
 	// activation counts activations. delivered records, per Rack, the
 	// activation it last received and when, so the push that follows an
 	// enrollment does not send a Rack the scenario that the activation has
-	// just sent it: every push restarts the Rack's gears.
+	// just sent it: every push restarts the Rack's gears. Entries are
+	// bounded (see maxDeliveredEntries): a Rack that is renamed or removed
+	// leaves nothing behind forever.
 	activation uint64
 	delivered  map[string]delivery
 }
@@ -137,6 +147,20 @@ type delivery struct {
 func (c *ScenarioController) WithSpecStore(m manager.Manager) *ScenarioController {
 	c.specs = m
 	return c
+}
+
+// WithTapLimits makes Import and Activate refuse a scenario whose taps the
+// Mixer cannot store as the scenario says.
+func (c *ScenarioController) WithTapLimits(l registry.TapLimits) *ScenarioController {
+	c.tapLimits = &l
+	return c
+}
+
+func (c *ScenarioController) checkTaps(s *registry.Scenario) error {
+	if c.tapLimits == nil {
+		return nil
+	}
+	return s.CheckTaps(*c.tapLimits)
 }
 
 // NewScenarioController builds the controller. topo and racks may be nil in
@@ -178,6 +202,51 @@ func (c *ScenarioController) CurrentName() string {
 	return "none"
 }
 
+// FollowActive keeps this Mixer's active scenario in step with the pointer,
+// until ctx ends. It is for a Mixer that does not hold the write lease: the
+// holder moves the pointer, and every follower must converge on it so the API
+// reports the same scenario everywhere and each Mixer's topology rows match.
+// It polls at interval (a follower need not react instantly) and reloads only
+// when the pointer names a different scenario or a new activation, so a
+// steady state costs one read per tick.
+func (c *ScenarioController) FollowActive(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			active, err := c.repo.GetActive(ctx)
+			if err != nil {
+				continue // no pointer, or a transient read error: try again
+			}
+			if active.Name == c.CurrentName() && active.ActivatedAt == c.activatedNanos() {
+				continue
+			}
+			if errLoad := c.LoadActive(ctx); errLoad != nil {
+				c.log.Warn("follower could not reload the active scenario", "name", active.Name, "error", errLoad)
+			} else {
+				c.log.Info("follower adopted the active scenario", "name", active.Name)
+			}
+		}
+	}
+}
+
+// activatedNanos is when the active scenario was activated, in Unix
+// nanoseconds, or 0 when that is not known.
+func (c *ScenarioController) activatedNanos() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.activatedAt.IsZero() {
+		return 0
+	}
+	return c.activatedAt.UnixNano()
+}
+
 // GetActiveScenario returns the currently active scenario.
 func (c *ScenarioController) GetActiveScenario() *registry.Scenario {
 	c.mu.Lock()
@@ -201,6 +270,9 @@ func (c *ScenarioController) Import(ctx context.Context, content []byte, dryRun 
 
 	// 2. Validate (Logic Gate)
 	if err := s.Validate(); err != nil {
+		return "", fmt.Errorf("validation failed: %w", err)
+	}
+	if err := c.checkTaps(&s); err != nil {
 		return "", fmt.Errorf("validation failed: %w", err)
 	}
 
@@ -289,7 +361,7 @@ func (c *ScenarioController) PushActiveToRack(ctx context.Context, rackName stri
 // for nothing. A zero since always pushes.
 func (c *ScenarioController) PushActiveToRackSince(ctx context.Context, rackName string, since time.Time) error {
 	c.mu.Lock()
-	active, content := c.active, c.activeYAML
+	active, content, activatedAt := c.active, c.activeYAML, c.activatedAt
 	c.mu.Unlock()
 
 	if active == nil {
@@ -311,12 +383,17 @@ func (c *ScenarioController) PushActiveToRackSince(ctx context.Context, rackName
 		return fmt.Errorf("scenario bus not initialized")
 	}
 
-	return c.pushScenarioToRacks(ctx, active, content, rackName)
+	return c.pushScenarioToRacks(ctx, active, content, activatedAt, rackName, false)
 }
 
 func (c *ScenarioController) Activate(ctx context.Context, name string) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			c.mu.Unlock()
+		}
+	}()
 
 	safeName := sanitizeName(name)
 
@@ -340,6 +417,10 @@ func (c *ScenarioController) Activate(ctx context.Context, name string) error {
 	// its racks enroll.
 	if err := c.validateDeployTargets(ctx, &s); err != nil {
 		return fmt.Errorf("deploy target validation failed: %w", err)
+	}
+	// The Mixer's tap.store settings can change after the import.
+	if err := c.checkTaps(&s); err != nil {
+		return fmt.Errorf("tap validation failed: %w", err)
 	}
 
 	// 2. Register entities in DuckDB (if store available), before anything is
@@ -366,13 +447,15 @@ func (c *ScenarioController) Activate(ctx context.Context, name string) error {
 	if errEnc != nil {
 		return fmt.Errorf("failed to encode the registered scenario: %w", errEnc)
 	}
-	if err := c.repo.SetActive(ctx, registry.ActiveScenario{Name: safeName, Version: s.Meta.Version, Content: registered}); err != nil {
+	activatedAt := time.Now()
+	if err := c.repo.SetActive(ctx, registry.ActiveScenario{Name: safeName, Version: s.Meta.Version, Content: registered, ActivatedAt: activatedAt.UnixNano()}); err != nil {
 		return fmt.Errorf("failed to move the active scenario pointer: %w", err)
 	}
 
 	// 4. Set as active scenario in memory
 	c.active = &s
 	c.activeYAML = registered
+	c.activatedAt = activatedAt
 	c.deliveryMu.Lock()
 	c.activation++
 	c.deliveryMu.Unlock()
@@ -384,8 +467,18 @@ func (c *ScenarioController) Activate(ctx context.Context, name string) error {
 	// that enrolls later still gets it through PushActiveToRack. But the
 	// caller must not be told the activation reached anyone when it did
 	// not, so the error is returned rather than only logged.
-	if c.bus != nil {
-		if err := c.pushScenarioToRacks(ctx, &s, registered, ""); err != nil {
+	//
+	// The push runs WITHOUT holding c.mu: the fan-out below publishes with
+	// bus timeouts and waits for rack registrations, while PushActiveToRackSince
+	// needs c.mu on the enrollment path. Everything the push reads is in
+	// the copies below. Only the activation bump above stays guarded, by
+	// deliveryMu.
+	push, content, bus := *c.active, c.activeYAML, c.bus
+	unlocked = true
+	c.mu.Unlock()
+
+	if bus != nil {
+		if err := c.pushScenarioToRacks(ctx, &push, content, activatedAt, "", true); err != nil {
 			c.log.Warn("failed to push scenario to racks", "error", err)
 			return fmt.Errorf("scenario %q is active but was not delivered: %w", safeName, err)
 		}
@@ -459,6 +552,10 @@ func (c *ScenarioController) LoadActive(ctx context.Context) error {
 	}
 	c.active = &s
 	c.activeYAML = content
+	c.activatedAt = time.Time{}
+	if active.ActivatedAt > 0 {
+		c.activatedAt = time.Unix(0, active.ActivatedAt)
+	}
 	c.log.Info("active scenario restored", "name", name, "version", s.Meta.Version)
 	return nil
 }
@@ -470,22 +567,7 @@ func (c *ScenarioController) LoadActive(ctx context.Context) error {
 // traversal characters nor the subject separators/wildcards (".", "*", ">")
 // survive it.
 func sanitizeName(name string) string {
-	// 1. Remove any path-related characters
-	safeName := strings.ReplaceAll(name, "..", "")
-	safeName = strings.ReplaceAll(safeName, "/", "_")
-	safeName = strings.ReplaceAll(safeName, "\\", "_")
-
-	// 2. Restrict to alphanumeric, hyphens, and underscores
-	reg := regexp.MustCompile(`[^a-zA-Z0-9\-_]`)
-	safeName = reg.ReplaceAllString(safeName, "_")
-
-	// 3. Trim and ensure not empty
-	safeName = strings.Trim(safeName, "_-")
-	if safeName == "" {
-		safeName = "unnamed"
-	}
-
-	return safeName
+	return fluxmsg.SubjectToken(name)
 }
 
 // registerScenarioEntities persists scenario, gears, and wires to the registry.
@@ -537,6 +619,25 @@ func (c *ScenarioController) registerScenarioEntities(ctx context.Context, s *re
 	// Register Gears with their rack's machineID
 	// Track generated port IDs for wire registration: gearName -> portSuffix -> ID
 	gearPortIDs := make(map[string]map[string]uuid.UUID)
+
+	// The ports the wires use, besides in and out, by gear: each gets an ID
+	// here like in and out do, so that its metrics land on one entity on every
+	// Rack and across restarts.
+	wiredPorts := make(map[string]map[string]idgen.EntityType)
+	addWired := func(endpoint string, etype idgen.EntityType) {
+		gear, port, ok := wireEnd(endpoint)
+		if !ok || port == "in" || port == "out" {
+			return
+		}
+		if wiredPorts[gear] == nil {
+			wiredPorts[gear] = make(map[string]idgen.EntityType)
+		}
+		wiredPorts[gear][port] = etype
+	}
+	for _, w := range s.Wires {
+		addWired(w.From, idgen.EntityPortOutput)
+		addWired(w.To, idgen.EntityPortInput)
+	}
 
 	for i := range s.Gears {
 		g := &s.Gears[i] // Pointer to modify
@@ -610,6 +711,20 @@ func (c *ScenarioController) registerScenarioEntities(ctx context.Context, s *re
 			"in":  inPortID,
 			"out": outPortID,
 		}
+		for port, etype := range wiredPorts[g.Name] {
+			name := registry.PortEntityName(g.Name, port)
+			id := g.Ports[port]
+			if id == uuid.Nil {
+				var errID error
+				if id, errID = c.topo.GetEntityIDByName(ctx, name); errID != nil {
+					id = c.idGen.NextEntityID(etype)
+				}
+			}
+			if errReg := c.topo.RegisterPort(ctx, id, name, uint16(etype), gearEID, scenarioEID, machineID, c.mixerID); errReg != nil {
+				c.log.Warn("failed to register port", "name", name, "error", errReg)
+			}
+			ports[port] = id
+		}
 		g.Ports = ports // Assign to spec for Rack transmission
 		gearPortIDs[g.Name] = ports
 
@@ -682,8 +797,15 @@ func (c *ScenarioController) registerScenarioEntities(ctx context.Context, s *re
 // pushScenarioToRacks publishes the scenario to racks.
 // If specificRack is provided, it only pushes to that one.
 // Otherwise, it iterates over s.Racks.
-func (c *ScenarioController) pushScenarioToRacks(ctx context.Context, s *registry.Scenario, content []byte, specificRack string) error {
+// reapply marks an activation: see fluxmsg.ScenarioPayload.Reapply.
+// activatedAt is when the scenario was activated; every push carries it, so a
+// Rack that creates the consumer of a wire later starts it there.
+func (c *ScenarioController) pushScenarioToRacks(ctx context.Context, s *registry.Scenario, content []byte, activatedAt time.Time, specificRack string, reapply bool) error {
 	now := time.Now().Unix()
+	var activatedNanos int64
+	if !activatedAt.IsZero() {
+		activatedNanos = activatedAt.UnixNano()
+	}
 	scenarioName := s.Meta.Name
 	if scenarioName == "" {
 		scenarioName = fmt.Sprintf("scenario-%s", s.Meta.Version)
@@ -728,6 +850,8 @@ func (c *ScenarioController) pushScenarioToRacks(ctx context.Context, s *registr
 		}
 	}
 
+	targets = c.withoutOtherKinds(ctx, targets)
+
 	// A scenario without push targets activates into nothing. Say so
 	// loudly: this used to be a silent no-op (HTTP 200, zero delivery).
 	if len(targets) == 0 {
@@ -758,6 +882,9 @@ func (c *ScenarioController) pushScenarioToRacks(ctx context.Context, s *registr
 			RackName:  rackName,
 			MachineID: machineID,
 			Timestamp: now,
+			Reapply:   reapply,
+
+			ActivatedAt: activatedNanos,
 		}
 
 		// content is the scenario as registered, IDs included, encoded once
@@ -798,6 +925,18 @@ func (c *ScenarioController) pushScenarioToRacks(ctx context.Context, s *registr
 	return nil
 }
 
+// maxDeliveredEntries bounds the delivery record. It is keyed by Rack
+// name, so it grows by distinct names, not by pushes; a rename or a
+// removal leaves a stale entry behind. recordDelivery evicts entries older
+// than deliveredTTL and, past this many, the oldest ones, so the map
+// cannot grow without bound.
+const maxDeliveredEntries = 1024
+
+// deliveredTTL is how long a delivery record is kept. An enrollment push
+// only consults records newer than the enrollment itself (PushActiveToRackSince
+// compares against since), so anything older is never read again.
+const deliveredTTL = 24 * time.Hour
+
 // recordDelivery notes that rackName received the current activation now.
 func (c *ScenarioController) recordDelivery(rackName string) {
 	c.deliveryMu.Lock()
@@ -806,6 +945,31 @@ func (c *ScenarioController) recordDelivery(rackName string) {
 		c.delivered = make(map[string]delivery)
 	}
 	c.delivered[rackName] = delivery{activation: c.activation, at: time.Now()}
+	if len(c.delivered) <= maxDeliveredEntries {
+		return
+	}
+	// Over the cap: drop what the enrollment push never reads again, then
+	// the oldest, so a renamed or removed Rack leaves nothing behind.
+	now := time.Now()
+	for name, d := range c.delivered {
+		if now.Sub(d.at) >= deliveredTTL {
+			delete(c.delivered, name)
+		}
+	}
+	for len(c.delivered) > maxDeliveredEntries {
+		var oldest string
+		var at time.Time
+		first := true
+		for name, d := range c.delivered {
+			if first || d.at.Before(at) {
+				oldest, at, first = name, d.at, false
+			}
+		}
+		if first {
+			return
+		}
+		delete(c.delivered, oldest)
+	}
 }
 
 // hasGlobalGear reports whether a scenario has a gear with no deploy target,
@@ -825,6 +989,36 @@ func hasGlobalGear(s *registry.Scenario) bool {
 }
 
 // waitForRack polls the registry for a rack registration for up to 5 seconds.
+// withoutOtherKinds drops from targets every node that is not a Rack: a node
+// of another kind, such as a runner of the Robot suites, runs no scenario,
+// even when a scenario names it. When the registry cannot be listed, the
+// failure is logged and targets are kept, so an activation is not lost to it.
+func (c *ScenarioController) withoutOtherKinds(ctx context.Context, targets []string) []string {
+	if c.racks == nil || len(targets) == 0 {
+		return targets
+	}
+	all, err := c.racks.List(ctx, "")
+	if err != nil {
+		c.log.Warn("cannot list the registry to leave out nodes that are not Racks", "error", err)
+		return targets
+	}
+	other := make(map[string]string)
+	for _, r := range all {
+		if r.Kind != "" {
+			other[r.Name] = r.Kind
+		}
+	}
+	out := targets[:0:0]
+	for _, name := range targets {
+		if kind, ok := other[name]; ok {
+			c.log.Warn("not sending the scenario to a node that is not a Rack", "node", name, "kind", kind)
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
 func (c *ScenarioController) waitForRack(ctx context.Context, name string) (uuid.UUID, error) {
 	deadline := time.Now().Add(c.waitTimeout)
 	for time.Now().Before(deadline) {
@@ -911,4 +1105,18 @@ func (c *ScenarioController) collectSpecs(ctx context.Context, s *registry.Scena
 		}
 	}
 	return out
+}
+
+// wireEnd reads the gear and the port of a wire end: gear.port, or
+// rack.gear.port.
+func wireEnd(endpoint string) (gear, port string, ok bool) {
+	parts := strings.Split(endpoint, ".")
+	switch len(parts) {
+	case 2:
+		return parts[0], parts[1], parts[0] != "" && parts[1] != ""
+	case 3:
+		return parts[1], parts[2], parts[1] != "" && parts[2] != ""
+	default:
+		return "", "", false
+	}
 }

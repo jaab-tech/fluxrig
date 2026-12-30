@@ -268,6 +268,9 @@ ul.refs{margin:0 0 16px;padding-left:19px;max-width:74ch}
 ul.refs li{margin:0 0 9px}
 .muted{color:var(--muted);font-size:.92em}
 .tw{margin:0 0 20px;overflow-x:auto;border:1px solid var(--rule);border-radius:9px;background:var(--panel)}
+details.vals{margin:0 0 20px}
+details.vals>summary{cursor:pointer;padding:4px 0 10px;color:var(--muted);list-style:revert}
+details.vals>summary strong{color:var(--fg,inherit)}
 table{width:100%;min-width:520px;border-collapse:collapse;font-size:13.5px}
 th{padding:10px 14px;text-align:left;font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--muted);background:var(--raise);border-bottom:1px solid var(--rule);white-space:nowrap}
 td{padding:9px 14px;border-bottom:1px solid var(--rule-soft);vertical-align:top}
@@ -290,6 +293,7 @@ th:first-child{min-width:52px}
 .r-new{color:var(--new);border-color:var(--new)}
 .r-modified{color:var(--mod);border-color:var(--mod)}
 .r-varies{color:var(--muted);border-color:var(--rule)}
+.p-private{color:var(--forb);border:1px dashed var(--forb);font-weight:600}
 footer{border-top:1px solid var(--rule);background:var(--panel);padding:22px 0 40px;color:var(--muted);font-size:12.5px}
 footer p{max-width:76ch;margin:0}
 
@@ -470,7 +474,9 @@ const menuIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" st
 
 const closeIcon = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>`
 
-const pageJS = `
+// themeJS restores and switches the theme. Every page this package draws
+// carries it, so a reader's choice holds from one page to the next.
+const themeJS = `
 (function(){
   var root = document.documentElement;
   try {
@@ -488,8 +494,12 @@ const pageJS = `
       try { localStorage.setItem('protodoc-theme', next); } catch (e) {}
     });
   }
+})();
+`
 
-
+const pageJS = `
+(function(){
+  var root = document.documentElement;
   // Tabs. A deep link decides which pane opens, so a link to #de-39 from
   // anywhere lands on the element rather than on whichever pane was first.
   var panes = document.querySelectorAll('.pane'), tabs = document.querySelectorAll('.tab');

@@ -41,6 +41,10 @@ type Manifest struct {
 	// is the endpoint of a wire path. The zero value (TerminusTransparent)
 	// means a single-path pass-through, e.g. a codec.
 	Terminus TerminusKind `json:"terminus"`
+
+	// BusNeeds returns what a gear with this configuration does on the bus
+	// besides its wires. Nil means nothing.
+	BusNeeds func(config map[string]any) []BusNeed `json:"-"`
 }
 
 // GearCategory classifies a gear by role.
@@ -57,7 +61,13 @@ const (
 type GearStatus string
 
 const (
-	StatusStable  GearStatus = "stable"
+	// StatusStable: available, and its contract (ports, configuration,
+	// emitted data) is kept compatible within a major version.
+	StatusStable GearStatus = "stable"
+	// StatusExperimental: available and tested, but its contract may still
+	// change between minor versions, with the change named in the changelog.
+	StatusExperimental GearStatus = "experimental"
+	// StatusRoadmap: described, not available.
 	StatusRoadmap GearStatus = "roadmap"
 )
 

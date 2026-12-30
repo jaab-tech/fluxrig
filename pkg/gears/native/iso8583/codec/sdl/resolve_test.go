@@ -80,6 +80,37 @@ func TestSpecWithADanglingReferenceIsRejected(t *testing.T) {
 			body: "    39:\n      name: RC\n      messages:\n      - {mti: \"0200\", usage: mandatory, response_value: echo}\n",
 			want: "no prior value for it to relate to",
 		},
+		"two fields sharing one alias": {
+			// The encoder would write one value into both fields. Refused at load,
+			// not discovered on the wire.
+			body: "    2: {name: PAN, alias: pan}\n    4: {name: Amount, alias: pan}\n",
+			want: `alias "pan" is declared by field 2 and by field 4`,
+		},
+		"a subfield reusing a field's alias": {
+			body: "    2: {name: PAN, alias: pan}\n    3:\n      name: PC\n      subfields:\n        layout: positional\n        parts:\n        - {name: Type, alias: pan}\n",
+			want: `alias "pan" is declared by field 2 and by field 3 part 1`,
+		},
+		"two subfields declaring the same tag": {
+			body: "    3:\n      name: PC\n      subfields:\n        layout: tlv\n        parts:\n        - {tag: \"9F27\", name: CID}\n        - {tag: \"9F27\", name: Again}\n",
+			want: "declares tag 9F27 twice",
+		},
+		"a usage outside the mandatory, optional and forbidden vocabulary": {
+			// With a default in place, a misspelling would read as optional. It is refused instead.
+			body: "    39: {name: RC, messages: [{mti: \"0210\", usage: mandatry}]}\n",
+			want: `usage "mandatry" is not mandatory, optional or forbidden`,
+		},
+		"a responder default naming a field the spec does not declare": {
+			body: "    0: {name: MTI}\n  x-fluxrig-simulation:\n    responder:\n      default:\n        99: \"00\"\n",
+			want: "responder default names field 99, which this spec does not declare",
+		},
+		"a responder default drawn from a value set": {
+			body: "    39: {name: RC, values_ref: response_code}\n  x-fluxrig-simulation:\n    responder:\n      default:\n        39: {choose: {from: response_code}}\n",
+			want: "a responder answers with one value",
+		},
+		"an alias inside the raw key namespace": {
+			body: "    2: {name: PAN, alias: iso8583.field.4}\n",
+			want: `inside the reserved raw key namespace "iso8583."`,
+		},
 		"masking switched off on a classified field": {
 			body: "    2: {name: PAN, sensitivity: pan, log_mask: false}\n",
 			want: "cannot be switched off",
@@ -103,6 +134,18 @@ func TestSpecWithADanglingReferenceIsRejected(t *testing.T) {
 		"a generator weighting a value the set does not contain": {
 			body: "    0: {name: MTI}\n  x-fluxrig-simulation:\n    \"0200\":\n      39: {choose: {from: response_code, weights: {\"99\": 5}}}\n",
 			want: `weights the value "99"`,
+		},
+		"a generator choice with a weight below zero": {
+			body: "    0: {name: MTI}\n  x-fluxrig-simulation:\n    \"0200\":\n      3: {choose: [{value: \"000000\", weight: -1}]}\n",
+			want: "has the weight -1, which is below zero",
+		},
+		"a generator choice with no value": {
+			body: "    0: {name: MTI}\n  x-fluxrig-simulation:\n    \"0200\":\n      3: {choose: [{weight: 2}]}\n",
+			want: "choice 1 has no value",
+		},
+		"a responder answering with a choice": {
+			body: "    39: {name: RC}\n  x-fluxrig-simulation:\n    responder:\n      default:\n        39: {choose: [{value: \"00\"}, {value: \"05\"}]}\n",
+			want: "a responder answers with one value",
 		},
 		"a traffic mix generating a message outside the catalog": {
 			body: "    0: {name: MTI}\n  x-fluxrig-simulation:\n    mix:\n    - {use: \"9999\", weight: 1}\n",

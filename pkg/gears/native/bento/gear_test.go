@@ -276,7 +276,7 @@ func TestProcess_Cancel(t *testing.T) {
 
 	// Fill channel to force block
 	for i := 0; i < 100; i++ {
-		g.inChan <- fluxmsg.New()
+		g.inChan <- inbound{msg: fluxmsg.New()}
 	}
 
 	msg := fluxmsg.New()
@@ -327,4 +327,55 @@ func TestStart_InvalidConfig(t *testing.T) {
 	// Start attempts to marshal config to recreate stream builder
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "bento config invalid in start")
+}
+
+// On a wire with acknowledgement, the bus acknowledges a message when the
+// output of the stream has written it, not when it enters the input queue. A
+// stop before that leaves it unacknowledged, so the bus delivers it again.
+func TestProcess_AcknowledgesWhenTheOutputHasWritten(t *testing.T) {
+	g := New()
+	require.NoError(t, g.Init(&MockContext{config: map[string]any{
+		"ports": map[string]any{"inputs": []any{"in"}, "outputs": []any{"out"}},
+		"bento": map[string]any{},
+	}}))
+
+	release := make(chan struct{})
+	emitted := make(chan struct{}, 2)
+	emit := func(*fluxmsg.FluxMsg) {
+		emitted <- struct{}{}
+		<-release // the output is still writing
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, g.Start(ctx, emit))
+
+	settled := make(chan error, 1)
+	deferred := bus.RunDeferrable(ctx, func(ctx context.Context) error {
+		_, err := g.Process(ctx, fluxmsg.New())
+		return err
+	}, func(err error) { settled <- err })
+	require.True(t, deferred, "Process returns before the stream has finished")
+
+	select {
+	case <-emitted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the output never got the message")
+	}
+	select {
+	case err := <-settled:
+		t.Fatalf("acknowledged while the output was still writing (settled with %v)", err)
+	case <-time.After(100 * time.Millisecond): // a settle would come at once
+	}
+	close(release)
+	select {
+	case err := <-settled:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("not acknowledged after the output wrote it")
+	}
+
+	// After Stop, Process refuses: the bus delivers the message again.
+	require.NoError(t, g.Stop())
+	_, err := g.Process(context.Background(), fluxmsg.New())
+	require.ErrorIs(t, err, errStopped)
 }

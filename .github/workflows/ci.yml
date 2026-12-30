@@ -62,19 +62,18 @@ jobs:
       # showroom was the one CI did not run.
       - name: Check no internal-only references reach the mirror
         run: ./scripts/check_no_internal_leaks.sh
-      # A hosted runner installs the Go version that go.mod names. The
-      # self-hosted runner keeps the version it uses today. An empty input
-      # counts as unset.
+      # Every runner installs the Go version that go.mod names. A self-hosted
+      # runner that kept the version in its cache stopped building when go.mod
+      # moved past it.
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: ${{ runner.environment == 'self-hosted' && '1.26' || '' }}
-          go-version-file: ${{ runner.environment != 'self-hosted' && 'go.mod' || '' }}
+          go-version-file: go.mod
           cache: true
       - name: Run Linter
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.12.2
+          version: v2.16.0
           args: --timeout=5m
           install-mode: "goinstall"
 
@@ -96,14 +95,13 @@ jobs:
             find . -mindepth 1 -delete
           fi
       - uses: actions/checkout@v7
-      # A hosted runner installs the Go version that go.mod names. The
-      # self-hosted runner keeps the version it uses today. An empty input
-      # counts as unset.
+      # Every runner installs the Go version that go.mod names. A self-hosted
+      # runner that kept the version in its cache stopped building when go.mod
+      # moved past it.
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: ${{ runner.environment == 'self-hosted' && '1.26' || '' }}
-          go-version-file: ${{ runner.environment != 'self-hosted' && 'go.mod' || '' }}
+          go-version-file: go.mod
           cache: true
       - name: Run tests
         run: |
@@ -133,14 +131,13 @@ jobs:
             find . -mindepth 1 -delete
           fi
       - uses: actions/checkout@v7
-      # A hosted runner installs the Go version that go.mod names. The
-      # self-hosted runner keeps the version it uses today. An empty input
-      # counts as unset.
+      # Every runner installs the Go version that go.mod names. A self-hosted
+      # runner that kept the version in its cache stopped building when go.mod
+      # moved past it.
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: ${{ runner.environment == 'self-hosted' && '1.26' || '' }}
-          go-version-file: ${{ runner.environment != 'self-hosted' && 'go.mod' || '' }}
+          go-version-file: go.mod
           cache: true
       - name: Build binaries
         run: |
@@ -177,14 +174,13 @@ jobs:
             find . -mindepth 1 -delete
           fi
       - uses: actions/checkout@v7
-      # A hosted runner installs the Go version that go.mod names. The
-      # self-hosted runner keeps the version it uses today. An empty input
-      # counts as unset.
+      # Every runner installs the Go version that go.mod names. A self-hosted
+      # runner that kept the version in its cache stopped building when go.mod
+      # moved past it.
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: ${{ runner.environment == 'self-hosted' && '1.26' || '' }}
-          go-version-file: ${{ runner.environment != 'self-hosted' && 'go.mod' || '' }}
+          go-version-file: go.mod
           cache: true
       # Direct go build, not `make build`: the Makefile's build target also
       # regenerates the OpenAPI spec, which needs swag. The e2e suite below

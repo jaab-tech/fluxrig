@@ -29,6 +29,17 @@ type Janitor struct {
 	dataDir       string
 	retentionDays int
 	interval      time.Duration
+	skip          map[string]bool
+}
+
+// Skip leaves a directory below the data directory, and everything in it, to
+// its own retention: the stored tap records expire by their own keep. Call it
+// before Start.
+func (j *Janitor) Skip(dir string) {
+	if j.skip == nil {
+		j.skip = map[string]bool{}
+	}
+	j.skip[filepath.Clean(dir)] = true
 }
 
 // NewJanitor creates a new retention manager. A non-positive retentionDays
@@ -91,6 +102,9 @@ func (j *Janitor) clean() error {
 			// An unreadable entry must not abort the whole sweep.
 			j.logger.Warn("failed to inspect path during retention sweep", "path", path, "error", err)
 			return nil
+		}
+		if info != nil && info.IsDir() && j.skip[filepath.Clean(path)] {
+			return filepath.SkipDir
 		}
 		if info == nil || info.IsDir() {
 			return nil

@@ -5,6 +5,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,8 +14,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,10 +38,14 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/manager"
 	"github.com/jaab-tech/fluxrig/pkg/mixer/api/docs" // Swagger docs
 	"github.com/jaab-tech/fluxrig/pkg/pki"
+	"github.com/jaab-tech/fluxrig/pkg/record"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
+	"github.com/jaab-tech/fluxrig/pkg/registry/kvstore"
+	"github.com/jaab-tech/fluxrig/pkg/runstats"
 	"github.com/jaab-tech/fluxrig/pkg/security"
 	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 	"github.com/jaab-tech/fluxrig/pkg/version"
+	"github.com/jaab-tech/fluxrig/pkg/wasm/catalog"
 )
 
 // swag bakes the @version annotation into docs.go as a literal, so the checked-in
@@ -59,11 +68,104 @@ type Server struct {
 	wasmCatalog   WasmCatalog
 	gearFactory   *gears.Factory
 	specs         manager.Manager
+	kinds         sync.Map // spec hash -> artefact kind, see specKind
 	// ctrlNC is a persistent NATS connection used to confirm a control-plane
 	// command reached a listening gear (see handleSimControl). Nil in tests
 	// that do not exercise that endpoint; handleSimControl reports 503 rather
 	// than panicking when it is.
 	ctrlNC *nats.Conn
+	// lease is the write lease of a Mixer cluster, nil with the lease off.
+	lease        LeaseReader
+	leaseTimeout time.Duration
+	// records writes the Mixer's control-plane audit events. Nil when the
+	// audit trail is off, which is why every call site goes through emit.
+	records *record.Emitter
+	// trail reads the sealed chain for the record endpoints. Nil when the
+	// audit trail is off; those endpoints then answer 501.
+	trail *record.Store
+	// trailSigners pins verification to the public keys the operator trusts.
+	// It carries the old keys too, after rotation, so old seals still verify.
+	trailSigners []string
+	// sink reads the newest seal of the object copy, so verification can check
+	// the trail against it. Nil when no object sink is configured.
+	sink *record.SinkReader
+	// recordMetrics counts writes, queries, and verification failures.
+	recordMetrics *record.Metrics
+	// inflight counts the open requests of each read session.
+	inflight inflight
+	// inflightRefusals counts the refusals of the in-flight cap for the log.
+	inflightRefusals refusalCount
+	// signin limits the sign-in attempts of POST /api/v1/session.
+	signin *signinLimit
+
+	// sessions are the browser sessions that POST /api/v1/session made.
+	sessions *sessionStore
+
+	// tapStore reads and purges the kept tap records. Nil with
+	// tap.store.enabled off; those routes then answer 501.
+	tapStore TapStore
+
+	// The listing of GET /api/v1/registry (SetRegistryListing).
+	registryNodes    EntityLister
+	registryActive   ActiveReader
+	registryScenario EntityLister
+}
+
+// SetRecordSink gives verification the reader of the object sink. Called once
+// after SetRecordWiring, and only when record.sink is an object store.
+func (s *Server) SetRecordSink(reader *record.SinkReader) {
+	s.sink = reader
+}
+
+// SetRecordWiring attaches the audit trail to the API. Called once after the
+// server is built, so the constructor that many tests use keeps its shape.
+func (s *Server) SetRecordWiring(emit *record.Emitter, trail *record.Store, signers []string, metrics *record.Metrics) {
+	s.records = emit
+	s.trail = trail
+	s.trailSigners = append([]string(nil), signers...)
+	s.recordMetrics = metrics
+}
+
+// emit writes one control-plane audit event. A failure is logged, never
+// returned: an action must not fail because its audit copy could not be
+// written, and the Mixer still has the trail in the stream.
+func (s *Server) emit(ctx context.Context, ev record.Event) {
+	if s.records == nil {
+		return
+	}
+	if ev.Actor == "" {
+		ev.Actor = actorOf(ctx)
+	}
+	ev.Attrs = withSessionAttrs(ctx, ev.Attrs)
+	if err := s.records.Emit(ctx, ev); err != nil {
+		slog.Warn("record: the audit event was not written", "action", ev.Action, "error", err)
+	}
+}
+
+// actorOf names who asked: the subject of a session that an extension
+// started, or "api" for the API token, by bearer header or by a session made
+// from it. Two people who sign in with the token are both "api"; the session
+// attribute that emit adds tells their sessions apart.
+func actorOf(ctx context.Context) string {
+	if v, ok := ctx.Value(actorKey{}).(string); ok && v != "" {
+		return v
+	}
+	return "api"
+}
+
+type actorKey struct{}
+
+// LeaseReader is what /health needs from the write lease.
+type LeaseReader interface {
+	Held() bool
+	Holder(ctx context.Context) (kvstore.LeaseHolder, bool, error)
+}
+
+// WithLease makes /health report the write lease. timeout bounds the read of
+// the lease key, so a cluster that cannot answer does not hold the probe.
+func (s *Server) WithLease(l LeaseReader, timeout time.Duration) *Server {
+	s.lease, s.leaseTimeout = l, timeout
+	return s
 }
 
 // WithSpecStore gives the API the content-addressed store, so a spec that was
@@ -75,10 +177,13 @@ func (s *Server) WithSpecStore(m manager.Manager) *Server {
 	return s
 }
 
-// WasmCatalog defines the interface for the Wasm Catalog to avoid circular imports if needed.
+// WasmCatalog is the Wasm catalog and its keyring of trusted vendors.
 type WasmCatalog interface {
-	Import(ctx context.Context, payload []byte, allowUnsigned bool) (any, error)
-	List() (any, error)
+	Import(ctx context.Context, payload []byte, allowUnsigned bool) (catalog.WasmMetadata, error)
+	List(ctx context.Context) ([]catalog.WasmMetadata, error)
+	ListKeys(ctx context.Context) ([]catalog.TrustedKey, error)
+	TrustKey(ctx context.Context, vendor string, pub []byte) error
+	RevokeKey(ctx context.Context, vendor string) error
 }
 
 func NewServer(reg registry.Registry, pub message.Publisher, signer *pki.ClusterKey,
@@ -94,6 +199,10 @@ func NewServer(reg registry.Registry, pub message.Publisher, signer *pki.Cluster
 		// the same build does.
 		gearFactory: gears.NewFactory(),
 		ctrlNC:      ctrlNC,
+		// Until WithSessionBucket, the sessions live in this Mixer's memory,
+		// for as long as a session lasts.
+		sessions: newSessionStore(kvstore.NewMemoryBucket(SessionTTL(cfg)), defaultSessionTimeout),
+		signin:   newSigninLimitFor(cfg, time.Now),
 	}
 }
 
@@ -101,36 +210,157 @@ func NewServer(reg registry.Registry, pub message.Publisher, signer *pki.Cluster
 // can exercise the real request path (including auth) without binding a
 // socket. Start serves exactly this handler.
 func (s *Server) Handler() http.Handler {
+	mux := s.apiMux()
+
+	// The routes of registered extensions sit beside the API, each behind
+	// its own authentication, and get the API past authentication to call it
+	// in process. POST /api/v1/session takes the token in its body.
+	outer := http.NewServeMux()
+	outer.HandleFunc("POST /api/v1/session", s.handleSessionCreate)
+	outer.HandleFunc("GET /api/v1/session", s.handleSessionCheck)
+	outer.HandleFunc("DELETE /api/v1/session", s.handleSessionEnd)
+	s.mountExtensions(outer, mux)
+	// The whole API takes the bearer token or a browser session. A write made
+	// with a session must also send the console header, and a read session
+	// reaches only readRoutes.
+	outer.Handle("/", s.sessionAuth(mux, readableBy(readRoutes), unroutedBy(mux)))
+	return outer
+}
+
+// apiMux holds the routes of the API, before authentication.
+func (s *Server) apiMux() *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/config", s.handleConfig)
 	mux.HandleFunc("GET /api/v1/racks", s.handleRacks)
-	mux.HandleFunc("DELETE /api/v1/racks/{id}", s.handleRackAction)
+	mux.HandleFunc("DELETE /api/v1/racks/{id}", s.handleRackRemove)
 	mux.HandleFunc("POST /api/v1/racks/{id}/{action}", s.handleRackAction)
+	mux.HandleFunc("POST /api/v1/racks/{rack}/gears/{gear}/ports/{port}/tap", s.handleTapOpen)
+	mux.HandleFunc("DELETE /api/v1/racks/{rack}/gears/{gear}/ports/{port}/tap", s.handleTapClose)
+	mux.HandleFunc("GET /api/v1/racks/{rack}/taps", s.handleTapList)
+	mux.HandleFunc("GET /api/v1/racks/{rack}/gears", s.handleGearList)
+	mux.HandleFunc("POST /api/v1/racks/{rack}/gears/{gear}/{action}", s.handleGearAction)
+	mux.HandleFunc("POST /api/v1/racks/{rack}/gears/{gear}/ports/{port}/inject", s.handleGearInject)
+	mux.HandleFunc("GET /api/v1/taps/records", s.handleTapRecords)
+	mux.HandleFunc("GET /api/v1/taps/records/histogram", s.handleTapHistogram)
+	mux.HandleFunc("DELETE /api/v1/taps/records", s.handleTapPurge)
+	mux.HandleFunc("GET /api/v1/taps/storage", s.handleTapStorage)
 	mux.HandleFunc("GET /api/v1/telemetry/{type}", s.handleTelemetry)
+	mux.HandleFunc("GET /api/v1/telemetry/logs/stats", s.handleLogStats)
+	mux.HandleFunc("GET /api/v1/store/stats", s.handleStoreStats)
+	mux.HandleFunc("GET /api/v1/registry", s.handleRegistry)
+	mux.HandleFunc("GET /api/v1/records", s.handleRecords)
+	mux.HandleFunc("POST /api/v1/records", s.handleRecordsWrite)
+	mux.HandleFunc("GET /api/v1/records/export", s.handleRecordsExport)
+	mux.HandleFunc("POST /api/v1/records/verify", s.handleRecordsVerify)
 	mux.HandleFunc("GET /api/v1/entities/stats", s.handleEntityStats)
 	mux.HandleFunc("POST /api/v1/scenario/import", s.handleScenarioImport)
 	mux.HandleFunc("GET /api/v1/scenario/active", s.handleScenarioActive)
 	mux.HandleFunc("GET /api/v1/topology/status", s.handleTopologyStatus)
 	mux.HandleFunc("GET /api/v1/topology/list", s.handleTopologyList)
+	mux.HandleFunc("GET /api/v1/topology/calm", s.handleTopologyCalm)
+	mux.HandleFunc("GET /api/v1/scenario/active/gears/{gear}/spec/doc", s.handleGearSpecDoc)
 	mux.HandleFunc("POST /api/v1/wasm/import", s.handleWasmImport)
 	mux.HandleFunc("GET /api/v1/wasm/catalog", s.handleWasmCatalog)
+	mux.HandleFunc("GET /api/v1/wasm/keys", s.handleWasmKeys)
+	mux.HandleFunc("PUT /api/v1/wasm/keys/{vendor}", s.handleWasmKeyTrust)
+	mux.HandleFunc("DELETE /api/v1/wasm/keys/{vendor}", s.handleWasmKeyRevoke)
 	mux.HandleFunc("GET /api/v1/gears", s.handleGears)
 	mux.HandleFunc("GET /api/v1/gears/{type}", s.handleGearManifest)
 	mux.HandleFunc("GET /api/v1/specs", s.handleSpecs)
 	mux.HandleFunc("POST /api/v1/specs", s.handleSpecUpload)
+	mux.HandleFunc("POST /api/v1/scenarios", s.handleScenarioUpload)
+	mux.HandleFunc("POST /api/v1/scenarios/validate", s.handleScenarioValidate)
+	mux.HandleFunc("POST /api/v1/specs/validate", s.handleSpecValidate)
+	mux.HandleFunc("GET /api/v1/scenarios", s.handleScenarioList)
+	mux.HandleFunc("GET /api/v1/scenarios/{name}", s.handleScenarioHistory)
+	mux.HandleFunc("GET /api/v1/scenarios/{name}/{tag}", s.handleScenarioSource)
+	mux.HandleFunc("GET /api/v1/scenarios/{name}/{tag}/calm", s.handleScenarioCalm)
+	mux.HandleFunc("POST /api/v1/scenarios/{name}/{tag}/activate", s.handleScenarioActivate)
+	mux.HandleFunc("POST /api/v1/scenarios/{name}/{tag}/retire", s.handleScenarioRetire)
+	mux.HandleFunc("DELETE /api/v1/scenarios/{name}/{tag}/retire", s.handleScenarioRestore)
 	mux.HandleFunc("GET /api/v1/specs/{name}", s.handleSpecHistory)
 	mux.HandleFunc("GET /api/v1/specs/{name}/{tag}", s.handleSpecSource)
 	mux.HandleFunc("GET /api/v1/specs/{name}/{tag}/doc", s.handleSpecDoc)
+	mux.HandleFunc("POST /api/v1/specs/{name}/{tag}/retire", s.handleSpecRetire)
+	mux.HandleFunc("DELETE /api/v1/specs/{name}/{tag}/retire", s.handleSpecRestore)
 
 	// Simulator control plane endpoints
 	mux.HandleFunc("POST /api/v1/control/sim/{action}", s.handleSimControl)
 
 	// Swagger UI
 	mux.Handle("/swagger/", httpSwagger.WrapHandler)
+	return mux
+}
 
-	return s.authMiddleware(mux)
+// readRoutes are the routes of the API that a read session may call: the
+// topology, the scenarios and the specs, the Racks, their open taps and the
+// state of their gears, the gear catalog, the logs and the metrics, and the
+// counts. The list of open taps names gears and expiries only, and a reader
+// needs it to know which gears it can watch. Every other route answers 403 to
+// a read session, so a route added to the API is closed to a reader until it
+// is added here.
+//
+// Left out on purpose: the audit trail (it names every session's subject, and
+// each read of it is itself recorded), the configuration of the Mixer (file
+// paths and addresses a reader has no use for), the Wasm catalog and keys,
+// the Swagger UI, and every write.
+var readRoutes = []string{
+	"GET /api/v1/health",
+	"GET /api/v1/racks",
+	"GET /api/v1/racks/{rack}/taps",
+	"GET /api/v1/racks/{rack}/gears",
+	"GET /api/v1/taps/records",
+	"GET /api/v1/taps/records/histogram",
+	"GET /api/v1/taps/storage",
+	"GET /api/v1/telemetry/{type}",
+	"GET /api/v1/telemetry/logs/stats",
+	"GET /api/v1/store/stats",
+	"GET /api/v1/registry",
+	"GET /api/v1/entities/stats",
+	"GET /api/v1/scenario/active",
+	"GET /api/v1/topology/status",
+	"GET /api/v1/topology/list",
+	"GET /api/v1/topology/calm",
+	"GET /api/v1/scenario/active/gears/{gear}/spec/doc",
+	"GET /api/v1/gears",
+	"GET /api/v1/gears/{type}",
+	"GET /api/v1/specs",
+	"GET /api/v1/scenarios",
+	"GET /api/v1/scenarios/{name}",
+	"GET /api/v1/scenarios/{name}/{tag}",
+	"GET /api/v1/scenarios/{name}/{tag}/calm",
+	"GET /api/v1/specs/{name}",
+	"GET /api/v1/specs/{name}/{tag}",
+	"GET /api/v1/specs/{name}/{tag}/doc",
+}
+
+// readableBy reports whether a request matches one of patterns, by the rules
+// of the ServeMux that serves the API, so the list and the routes cannot
+// disagree on what a pattern matches.
+func readableBy(patterns []string) func(*http.Request) bool {
+	allow := http.NewServeMux()
+	for _, p := range patterns {
+		allow.Handle(p, http.NotFoundHandler())
+	}
+	return func(r *http.Request) bool {
+		_, pattern := allow.Handler(r)
+		return pattern != ""
+	}
+}
+
+// unroutedBy reports a request outside /api/ that mux has no route for, with
+// the handler of mux's own answer to it. Under /api/ a reader keeps getting
+// 403 for any route it may not call, one that does not exist included.
+func unroutedBy(mux *http.ServeMux) func(*http.Request) (http.Handler, bool) {
+	return func(r *http.Request) (http.Handler, bool) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			return nil, false
+		}
+		h, pattern := mux.Handler(r)
+		return h, pattern == ""
+	}
 }
 
 // authMiddleware requires "Authorization: Bearer <api.auth_token>" on every
@@ -259,7 +489,38 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Version:   version.String(),
 		MachineID: s.mixerID,
 		EntityID:  s.mixerEntityID,
+		Lease:     s.leaseStatus(r.Context()),
 	})
+}
+
+// leaseStatus reads the write lease for /health. A read that fails is
+// reported in the answer, not as a failed probe: the Mixer itself is up. The
+// answer carries only a generic "unavailable": /health is unauthenticated, and
+// the raw JetStream error would leak cluster internals to any caller.
+func (s *Server) leaseStatus(ctx context.Context) *LeaseStatus {
+	if s.lease == nil {
+		return nil
+	}
+	st := &LeaseStatus{Held: s.lease.Held()}
+	ctx, cancel := context.WithTimeout(ctx, s.leaseTimeout)
+	defer cancel()
+	h, ok, err := s.lease.Holder(ctx)
+	switch {
+	case err != nil:
+		st.Error = "unavailable"
+	case ok:
+		id := h.MixerID
+		st.Holder = &id
+		if !h.Since.IsZero() {
+			since := h.Since
+			st.HolderSince = &since
+		}
+		if !h.Renewed.IsZero() {
+			renewed := h.Renewed
+			st.Renewed = &renewed
+		}
+	}
+	return st
 }
 
 // handleConfig godoc
@@ -274,15 +535,33 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Config not available", http.StatusNotFound)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(s.cfg)
+	public := *s.cfg
+	public.Snake.URL = redactNATSURLUserInfo(public.Snake.URL)
+	_ = json.NewEncoder(w).Encode(&public)
+}
+
+// redactNATSURLUserInfo removes credentials from every server in a NATS URL
+// list before the configuration is returned by the unauthenticated API.
+func redactNATSURLUserInfo(raw string) string {
+	servers := strings.Split(raw, ",")
+	for i, server := range servers {
+		parsed, err := url.Parse(strings.TrimSpace(server))
+		if err != nil || parsed.User == nil {
+			continue
+		}
+		parsed.User = nil
+		servers[i] = parsed.String()
+	}
+	return strings.Join(servers, ",")
 }
 
 // handleRacks godoc
 // @Summary List Racks
-// @Description Returns a list of all known Racks
+// @Description Returns a list of all known Racks, and the nodes of another kind that enrolled like one. kind filters by kind: kind=robot-runner lists the runners of the Robot suites, and kind= with no value lists the Racks only.
 // @Tags registry
 // @Produce json
 // @Param status query string false "Filter by status (active, pending, offline)"
+// @Param kind query string false "Filter by kind; empty for the Racks only"
 // @Success 200 {array} api.RackResponse
 // @Router /racks [get]
 // @externalDocs.description Node Architecture
@@ -292,8 +571,18 @@ func (s *Server) handleRacks(w http.ResponseWriter, r *http.Request) {
 		status := r.URL.Query().Get("status")
 		list, err := s.reg.List(r.Context(), status)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 			return
+		}
+		if q := r.URL.Query(); q.Has("kind") {
+			kind := q.Get("kind")
+			kept := make([]*registry.Rack, 0, len(list))
+			for _, rack := range list {
+				if rack.Kind == kind {
+					kept = append(kept, rack)
+				}
+			}
+			list = kept
 		}
 		// Marshal before writing: an encode failure after the header is sent
 		// answers 200 with an empty body, which reads as "no Racks".
@@ -310,6 +599,19 @@ func (s *Server) handleRacks(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 }
 
+// handleRackRemove godoc
+// @Summary Remove a Rack
+// @Description Removes a Rack from the registry. The Rack is named by its machine ID or by its name. The same handler as the other Rack actions answers it, so the removal is recorded in the audit trail as "rack.remove".
+// @Tags registry
+// @Produce json
+// @Param id path string true "Rack machine ID or name"
+// @Success 200 {object} ActionResponse
+// @Failure 404 {string} string "Rack not found"
+// @Router /racks/{id} [delete]
+func (s *Server) handleRackRemove(w http.ResponseWriter, r *http.Request) {
+	s.handleRackAction(w, r)
+}
+
 // handleRackAction godoc
 // @Summary Rack Actions
 // @Description Perform actions on Racks (Approve, Suspend, Activate, Remove, Log-Level). Note: This single endpoint handles multiple actions for simplicity in this Alpha version.
@@ -324,6 +626,22 @@ func (s *Server) handleRacks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 	idStr := r.PathValue("id")
 	action := r.PathValue("action")
+
+	// One audit record per successful action, whichever branch answers. The
+	// recorder keeps the emitted event tied to the response the caller got.
+	rec := &statusRecorder{ResponseWriter: w}
+	w = rec
+	defer func() {
+		if rec.status != 0 && (rec.status < 200 || rec.status > 299) {
+			return
+		}
+		name := action
+		if name == "" {
+			name = "remove"
+		}
+		s.emit(r.Context(), record.Event{Action: "rack." + name,
+			Object: idStr, Attrs: map[string]string{"rack_id": idStr}})
+	}()
 
 	id, err := uuid.Parse(idStr)
 	// If not a valid UUID, we'll try to use it as a Name in some actions (like DELETE)
@@ -342,7 +660,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "Rack not found", http.StatusNotFound)
 				return
 			}
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -372,9 +690,11 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 
 			// The status before the approval says whether the Rack becomes
 			// active now. A Rack that is active already runs the scenario.
-			wasActive := false
+			// The name before it says where the Rack listens: an approval
+			// that renames it reaches it under the name it has now.
+			wasActive, listening := false, ""
 			if prev, errPrev := s.reg.Get(r.Context(), id); errPrev == nil {
-				wasActive = prev.Status == "active"
+				wasActive, listening = prev.Status == "active", prev.Name
 			}
 			approvedAt := time.Now()
 			rack, err := s.reg.Approve(r.Context(), id, req.Name)
@@ -384,7 +704,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				slog.Error("Approve failed", "error", err)
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 				return
 			}
 			var passportBytes []byte
@@ -405,7 +725,10 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// NOTIFY RACK
-			s.publishStatus(id, "active", "approved", passportBytes)
+			if listening == "" {
+				listening = rack.Name
+			}
+			s.publishStatus(listening, id, "active", "approved", passportBytes)
 			if !wasActive {
 				s.pushActiveToApprovedRack(r.Context(), rack.Name, approvedAt)
 			}
@@ -418,7 +741,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "Rack not found", http.StatusNotFound)
 					return
 				}
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 				return
 			}
 			var passportBytes []byte
@@ -439,7 +762,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// NOTIFY RACK
-			s.publishStatus(id, "inactive", "suspended", passportBytes)
+			s.publishStatus(s.rackName(r.Context(), id), id, "inactive", "suspended", passportBytes)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"suspended"}`))
 			return
@@ -450,7 +773,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "Rack not found", http.StatusNotFound)
 					return
 				}
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 				return
 			}
 			var passportBytes []byte
@@ -471,7 +794,7 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// NOTIFY RACK
-			s.publishStatus(id, "active", "activated", passportBytes)
+			s.publishStatus(s.rackName(r.Context(), id), id, "active", "activated", passportBytes)
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"activated"}`))
 			return
@@ -497,12 +820,12 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "Rack not found", http.StatusNotFound)
 					return
 				}
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 				return
 			}
 
 			// NOTIFY RACK
-			s.publishStatus(id, rack.Status, "set_log_level:"+req.Level, nil)
+			s.publishStatus(rack.Name, id, rack.Status, "set_log_level:"+req.Level, nil)
 
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "level": req.Level})
@@ -516,15 +839,16 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "Rack not found", http.StatusNotFound)
 					return
 				}
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 				return
 			}
 
 			// NOTIFY RACK with "agent:shutdown" command
-			s.publishStatus(id, rack.Status, "agent:shutdown", nil)
+			s.publishStatus(rack.Name, id, rack.Status, "agent:shutdown", nil)
 
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "shutdown_command_sent"})
+			return
 		}
 	}
 
@@ -537,9 +861,18 @@ func (s *Server) handleRackAction(w http.ResponseWriter, r *http.Request) {
 // @Tags telemetry
 // @Produce json
 // @Param type path string true "Type of telemetry (logs, metrics)"
-// @Param entity query string false "Filter by Entity Name"
-// @Param min_level query string false "Filter by Level (logs only)"
+// @Param name query []string false "Metric name (metrics only). Repeat it for several: the limit then applies to each name" collectionFormat(multi)
+// @Param entity query []string false "Filter by entity name. Repeat it for several (logs only)" collectionFormat(multi)
+// @Param min_level query string false "Minimum level (logs only): TRACE, DEBUG, INFO, WARN or ERROR. Keeps that level and every level above it"
+// @Param level query []string false "These levels only (logs only). Repeat it for several" collectionFormat(multi)
+// @Param q query string false "Text in the body or the attributes, ignoring case (logs only)"
+// @Param attr query []string false "key=value: the attribute key contains value, ignoring case (logs only). Repeat it for several" collectionFormat(multi)
+// @Param message_id query string false "The lines of this message: the flux_id attribute (logs only)"
+// @Param trace_id query string false "The lines of this trace (logs only)"
+// @Param order query string false "newest (default), oldest, source or level (logs only)"
+// @Param offset query int false "Skip this many lines of the order: the page (logs only)"
 // @Param since query string false "Start time (e.g. 1h, 2023-01-01T00:00:00Z)"
+// @Param until query string false "End time, as since"
 // @Param limit query int false "Max records (default 100)"
 // @Success 200 {array} map[string]interface{}
 // @Router /telemetry/{type} [get]
@@ -573,18 +906,36 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if path == "logs" {
-		query := registry.LogQuery{
-			Limit:      limit,
-			MinLevel:   q.Get("min_level"),
-			EntityName: q.Get("entity"),
-			Since:      parseTime("since"),
-			Until:      parseTime("until"),
+		query, err := logFilterQuery(q)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		query.Limit = limit
+		query.Since = parseTime("since")
+		query.Until = parseTime("until")
+		query.Order = q.Get("order")
+		if v := q.Get("offset"); v != "" {
+			n, errOffset := strconv.Atoi(v)
+			if errOffset != nil || n < 0 {
+				http.Error(w, "offset is a number of lines, 0 or more", http.StatusBadRequest)
+				return
+			}
+			query.Offset = n
 		}
 
 		logs, err := s.reg.QueryLogs(r.Context(), query)
+		if errors.Is(err, registry.ErrTelemetryElsewhere) {
+			http.Error(w, err.Error(), http.StatusNotImplemented)
+			return
+		}
+		if errors.Is(err, registry.ErrUnknownLevel) || errors.Is(err, registry.ErrBadLogQuery) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		if err != nil {
 			slog.Error("QueryLogs failed", "error", err, "query", query)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 			return
 		}
 		if err := json.NewEncoder(w).Encode(logs); err != nil {
@@ -596,15 +947,19 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	if path == "metrics" {
 		query := registry.MetricQuery{
 			Limit:      limit,
-			Name:       q.Get("name"),
+			Names:      q["name"],
 			EntityName: q.Get("entity"),
 			Since:      parseTime("since"),
 			Until:      parseTime("until"),
 		}
 
 		metrics, err := s.reg.QueryMetrics(r.Context(), query)
+		if errors.Is(err, registry.ErrTelemetryElsewhere) {
+			http.Error(w, err.Error(), http.StatusNotImplemented)
+			return
+		}
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			s.writeError(w, err, err.Error(), errorStatus(err, http.StatusInternalServerError))
 			return
 		}
 		_ = json.NewEncoder(w).Encode(metrics)
@@ -616,11 +971,11 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 
 // handleEntityStats godoc
 // @Summary Get Entity Stats
-// @Description Returns cached metrics for a specific entity or all entities.
+// @Description Returns the cached metrics of every entity, as an array. With id, returns the one entity as an object. entity_type names the kind of each entity, read from its ID.
 // @Tags telemetry
 // @Produce json
 // @Param id query string false "Entity ID"
-// @Success 200 {object} map[string]interface{}
+// @Success 200 {array} telemetry.EntityStats
 // @Router /entities/stats [get]
 func (s *Server) handleEntityStats(w http.ResponseWriter, r *http.Request) {
 	if s.metricsCache == nil {
@@ -650,6 +1005,27 @@ func (s *Server) handleEntityStats(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(ids)
 }
 
+// validateGearConfigs checks the configuration of every gear of a scenario
+// against the manifest of its type, the check a Rack makes when it applies the
+// scenario. A scenario that does not parse is left to Import, which reports it.
+// A gear type that the Mixer has no manifest for is not checked here.
+func (s *Server) validateGearConfigs(data []byte) error {
+	var sc registry.Scenario
+	if err := yaml.Unmarshal(data, &sc); err != nil {
+		return nil
+	}
+	var msgs []string
+	for _, g := range sc.Gears {
+		if err := s.gearFactory.ValidateConfig(g.Type, g.Config); err != nil {
+			msgs = append(msgs, fmt.Sprintf("gear %q: %v", g.Name, err))
+		}
+	}
+	if len(msgs) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(msgs, "; "))
+}
+
 // handleScenarioImport godoc
 // @Summary Import Scenario
 // @Description Upload a YAML scenario definition to update the topology.
@@ -664,6 +1040,7 @@ func (s *Server) handleEntityStats(w http.ResponseWriter, r *http.Request) {
 // @Failure 400 {string} string "The scenario could not be read or failed validation"
 // @Failure 409 {string} string "Imported, but not activated: a gear deploys to a name that is not an active Rack"
 // @Failure 500 {string} string "Imported, but activation failed"
+// @Failure 503 {string} string "No Mixer holds the write lease, or the cluster cannot answer yet: retry"
 // @Router /scenario/import [post]
 func (s *Server) handleScenarioImport(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -686,33 +1063,28 @@ func (s *Server) handleScenarioImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The gear configs are checked here, on the import, so a misspelt option
+	// is refused with a 400 that names it, and does not show up later as an
+	// error in the log of a Rack. A dry run is checked the same way.
+	if errCfg := s.validateGearConfigs(data); errCfg != nil {
+		slog.Error("Import failed", "error", errCfg)
+		http.Error(w, fmt.Sprintf("Import failed: invalid gear config: %v", errCfg), http.StatusBadRequest)
+		return
+	}
+
 	name, err := s.scenarioCtrl.Import(r.Context(), data, dryRun)
 	if err != nil {
 		slog.Error("Import failed", "error", err)
-		http.Error(w, fmt.Sprintf("Import failed: %v", err), http.StatusBadRequest)
+		s.writeError(w, err, fmt.Sprintf("Import failed: %v", err), errorStatus(err, http.StatusBadRequest))
 		return
+	}
+	if !dryRun {
+		s.emit(r.Context(), record.Event{Action: "scenario.import", Object: name})
 	}
 
 	// Activate if requested and not dry-run
 	if shouldActivate && !dryRun {
-		if err := s.scenarioCtrl.Activate(r.Context(), name); err != nil {
-			if errors.Is(err, controller.ErrNoRackReached) {
-				// The scenario is active; delivery to a still-disconnected Rack
-				// is pending, not failed, and a Rack that enrolls afterwards
-				// still gets it. Neither a client nor a server fault.
-				slog.Info("Activated with no Rack currently reachable", "scenario", name, "detail", err)
-				http.Error(w, fmt.Sprintf("Imported and active, but not yet delivered: %v", err), http.StatusAccepted)
-				return
-			}
-
-			// A deploy target that is not an active Rack is a state the caller can
-			// fix by enrolling it, not a fault of the Mixer.
-			status := http.StatusInternalServerError
-			if errors.Is(err, controller.ErrUnknownDeployTarget) {
-				status = http.StatusConflict
-			}
-			slog.Error("Activation failed", "scenario", name, "error", err)
-			http.Error(w, fmt.Sprintf("Imported but activation failed: %v", err), status)
+		if s.activateScenario(w, r, name, name, nil, "Imported") {
 			return
 		}
 	}
@@ -728,6 +1100,40 @@ func (s *Server) handleScenarioImport(w http.ResponseWriter, r *http.Request) {
 		resp.Status = "imported_and_activated"
 	}
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// activateScenario activates a scenario by name, and writes the answer when the
+// activation did not complete: 202 when it is active but not yet delivered, and
+// the error otherwise. stored is how the answer says the scenario was kept ("Imported"
+// or "Stored"). object and attrs are what the audit record names. It reports
+// whether it wrote an answer.
+func (s *Server) activateScenario(w http.ResponseWriter, r *http.Request, name, object string, attrs map[string]string, stored string) bool {
+	if err := s.scenarioCtrl.Activate(r.Context(), name); err != nil {
+		if errors.Is(err, controller.ErrNoRackReached) {
+			// The scenario is active; delivery to a still-disconnected Rack
+			// is pending, not failed, and a Rack that enrolls afterwards
+			// still gets it. Neither a client nor a server fault.
+			slog.Info("Activated with no Rack currently reachable", "scenario", name, "detail", err)
+			s.emit(r.Context(), record.Event{Action: "scenario.activate", Object: object, Attrs: attrs,
+				Outcome: "pending_delivery", Reason: "no Rack currently reachable"})
+			http.Error(w, fmt.Sprintf("%s and active, but not yet delivered: %v", stored, err), http.StatusAccepted)
+			return true
+		}
+
+		// A deploy target that is not an active Rack is a state the caller can
+		// fix by enrolling it, not a fault of the Mixer. A control write
+		// with no lease holder is retryable, not a server fault.
+		status := http.StatusInternalServerError
+		if errors.Is(err, controller.ErrUnknownDeployTarget) {
+			status = http.StatusConflict
+		}
+		status = errorStatus(err, status)
+		slog.Error("Activation failed", "scenario", name, "error", err)
+		s.writeError(w, err, fmt.Sprintf("%s but activation failed: %v", stored, err), status)
+		return true
+	}
+	s.emit(r.Context(), record.Event{Action: "scenario.activate", Object: object, Attrs: attrs})
+	return false
 }
 
 // handleScenarioActive godoc
@@ -863,12 +1269,22 @@ func (s *Server) pushActiveToApprovedRack(ctx context.Context, rackName string, 
 	}
 }
 
-func (s *Server) publishStatus(id uuid.UUID, status string, cmd string, passport []byte) {
+// rackName returns the registered name of a Rack, or "" when the registry
+// cannot give it.
+func (s *Server) rackName(ctx context.Context, id uuid.UUID) string {
+	if rack, err := s.reg.Get(ctx, id); err == nil {
+		return rack.Name
+	}
+	return ""
+}
+
+// publishStatus sends a Rack named name its status, a command and its passport.
+func (s *Server) publishStatus(name string, id uuid.UUID, status string, cmd string, passport []byte) {
 	if s.pub == nil {
 		return
 	}
 
-	topic := fmt.Sprintf("flux.agent.notify.%s", id.String())
+	topic := fluxmsg.NotifySubject(name, id)
 
 	payload := map[string]any{
 		"status":   status,
@@ -903,7 +1319,9 @@ func (s *Server) publishStatus(id uuid.UUID, status string, cmd string, passport
 // @Produce json
 // @Param allow_unsigned query boolean false "Allow unsigned modules"
 // @Param body body []byte true "Wasm binary payload"
-// @Success 200 {object} map[string]interface{}
+// @Success 200 {object} catalog.WasmMetadata
+// @Failure 400 {string} string "The module is refused: no trusted signature, or it fails the sandbox"
+// @Failure 503 {string} string "The catalog store on the bus did not take the module: nothing was imported"
 // @Router /wasm/import [post]
 func (s *Server) handleWasmImport(w http.ResponseWriter, r *http.Request) {
 	if s.wasmCatalog == nil {
@@ -922,10 +1340,16 @@ func (s *Server) handleWasmImport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta, err := s.wasmCatalog.Import(r.Context(), data, allowUnsigned)
+	if errors.Is(err, catalog.ErrUnavailable) {
+		http.Error(w, fmt.Sprintf("Wasm import failed, nothing was imported: %v", err), http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Wasm validation failed: %v", err), http.StatusBadRequest)
 		return
 	}
+	s.emit(r.Context(), record.Event{Action: "wasm.import", Object: meta.Hash,
+		Attrs: map[string]string{"status": meta.Status}})
 
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(meta)
@@ -933,10 +1357,11 @@ func (s *Server) handleWasmImport(w http.ResponseWriter, r *http.Request) {
 
 // handleWasmCatalog godoc
 // @Summary List Wasm Catalog
-// @Description Returns the catalog of trusted and available Wasm modules
+// @Description Returns the Wasm modules of the shared catalog, the same on every Mixer
 // @Tags wasm
 // @Produce json
-// @Success 200 {array} map[string]interface{}
+// @Success 200 {array} catalog.WasmMetadata
+// @Failure 503 {string} string "The catalog store on the bus is not available"
 // @Router /wasm/catalog [get]
 func (s *Server) handleWasmCatalog(w http.ResponseWriter, r *http.Request) {
 	if s.wasmCatalog == nil {
@@ -944,14 +1369,101 @@ func (s *Server) handleWasmCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	list, err := s.wasmCatalog.List()
+	list, err := s.wasmCatalog.List(r.Context())
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Failed to read Wasm catalog: %v", err), http.StatusInternalServerError)
+		http.Error(w, fmt.Sprintf("Failed to read Wasm catalog: %v", err), wasmErrorStatus(err))
 		return
 	}
 
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(list)
+}
+
+// wasmErrorStatus maps a catalog error to its HTTP status.
+func wasmErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, catalog.ErrUnavailable):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, catalog.ErrInvalidKey):
+		return http.StatusBadRequest
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// handleWasmKeys godoc
+// @Summary List trusted Wasm vendors
+// @Description Returns the vendors of the shared keyring, the same on every Mixer, revoked ones included
+// @Tags wasm
+// @Produce json
+// @Success 200 {array} catalog.TrustedKey
+// @Failure 503 {string} string "The keyring store on the bus is not available"
+// @Router /wasm/keys [get]
+func (s *Server) handleWasmKeys(w http.ResponseWriter, r *http.Request) {
+	if s.wasmCatalog == nil {
+		http.Error(w, "Wasm Catalog is not initialized", http.StatusServiceUnavailable)
+		return
+	}
+	keys, err := s.wasmCatalog.ListKeys(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Failed to read the keyring: %v", err), wasmErrorStatus(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(keys)
+}
+
+// handleWasmKeyTrust godoc
+// @Summary Trust a Wasm vendor
+// @Description Adds the vendor's Ed25519 public key (32 raw bytes) to the shared keyring, or replaces it. Every Mixer trusts it at its next import.
+// @Tags wasm
+// @Accept application/octet-stream
+// @Param vendor path string true "Vendor name: letters, digits, - and _"
+// @Param body body []byte true "Ed25519 public key, 32 bytes"
+// @Success 204
+// @Failure 400 {string} string "Invalid vendor name or key"
+// @Failure 503 {string} string "The keyring store on the bus is not available"
+// @Router /wasm/keys/{vendor} [put]
+func (s *Server) handleWasmKeyTrust(w http.ResponseWriter, r *http.Request) {
+	if s.wasmCatalog == nil {
+		http.Error(w, "Wasm Catalog is not initialized", http.StatusServiceUnavailable)
+		return
+	}
+	pub, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+	if err != nil {
+		http.Error(w, "Failed to read the public key", http.StatusBadRequest)
+		return
+	}
+	if err = s.wasmCatalog.TrustKey(r.Context(), r.PathValue("vendor"), pub); err != nil {
+		http.Error(w, err.Error(), wasmErrorStatus(err))
+		return
+	}
+	fingerprint := sha256.Sum256(pub)
+	s.emit(r.Context(), record.Event{Action: "wasm.key.trust", Object: r.PathValue("vendor"),
+		Attrs: map[string]string{"fingerprint": hex.EncodeToString(fingerprint[:])}})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleWasmKeyRevoke godoc
+// @Summary Revoke a Wasm vendor
+// @Description Stops trusting the vendor on every Mixer. The vendor stays in the keyring as revoked, so a key file a Mixer still holds does not add it back.
+// @Tags wasm
+// @Param vendor path string true "Vendor name"
+// @Success 204
+// @Failure 400 {string} string "Invalid vendor name"
+// @Failure 503 {string} string "The keyring store on the bus is not available"
+// @Router /wasm/keys/{vendor} [delete]
+func (s *Server) handleWasmKeyRevoke(w http.ResponseWriter, r *http.Request) {
+	if s.wasmCatalog == nil {
+		http.Error(w, "Wasm Catalog is not initialized", http.StatusServiceUnavailable)
+		return
+	}
+	if err := s.wasmCatalog.RevokeKey(r.Context(), r.PathValue("vendor")); err != nil {
+		http.Error(w, err.Error(), wasmErrorStatus(err))
+		return
+	}
+	s.emit(r.Context(), record.Event{Action: "wasm.key.revoke", Object: r.PathValue("vendor")})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // handleGears godoc
@@ -1002,11 +1514,22 @@ type SimControlArgs struct {
 	From  float64 `json:"from,omitempty"`
 	To    float64 `json:"to,omitempty"`
 	Over  string  `json:"over,omitempty"`
+	// RunID names the run that a start opens, for a gear that controls runs
+	// (sim_load): it is used instead of the run id the gear is configured with,
+	// so every start is a run of its own. Letters, digits, "-" and "_", at most 64.
+	RunID string `json:"run_id,omitempty" example:"smoke-20261209-1"`
+	// TestCase names the test case a start runs, instead of the active one of
+	// the gear's configuration.
+	TestCase string `json:"test_case,omitempty" example:"smoke"`
 }
+
+// runIDPattern is what a run id may be: it ends the NATS subject that the
+// evidence of the run is filed under, so it is one token.
+var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 // handleSimControl godoc
 // @Summary Simulator control
-// @Description Sends a start, stop, rate, or reset command to a named gear and waits for it to acknowledge receiving the command. The gear must be running on an enrolled Rack and subscribed to its control plane; the response reflects delivery, not that the gear finished acting on the command.
+// @Description Sends a start, stop, rate, or reset command to a named gear and waits for it to acknowledge receiving the command. The gear must be running on an enrolled Rack and subscribed to its control plane; the response reflects delivery, not that the gear finished acting on the command. A start also carries the URN and the hash of the active scenario when it is one of the content store, so a run can say what it ran against; run_id and test_case select the run and its test case on a gear that controls runs.
 // @Tags control
 // @Accept json
 // @Produce json
@@ -1034,6 +1557,17 @@ func (s *Server) handleSimControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The gear names the NATS subject the command is published on
+	// ("flux.ctrl.<gear>", see ctrl.ConfirmedPublish). A separator or
+	// wildcard would publish beside the named gear: to every gear, with ">" —
+	// or fail to match any, with "." splitting the token. Reject those names
+	// rather than remapping them: the gears subscribe under their own names,
+	// so a remapped subject would acknowledge nobody and read as down.
+	if strings.ContainsAny(args.Gear, ". *>") {
+		http.Error(w, `gear must be one subject token, without ".", " " or wildcards ("*" and ">")`, http.StatusBadRequest)
+		return
+	}
+
 	// Determine command from path
 	action := r.PathValue("action")
 	var cmd ctrl.Command
@@ -1046,6 +1580,25 @@ func (s *Server) handleSimControl(w http.ResponseWriter, r *http.Request) {
 		}
 		if args.Seed != 0 {
 			cmd.Args["seed"] = fmt.Sprintf("%d", args.Seed)
+		}
+		if args.RunID != "" {
+			if !runIDPattern.MatchString(args.RunID) {
+				http.Error(w, `run_id must be letters, digits, "-" and "_", at most 64`, http.StatusBadRequest)
+				return
+			}
+			cmd.Args[runstats.RunKey] = args.RunID
+		}
+		if args.TestCase != "" {
+			if len(args.TestCase) > 128 {
+				http.Error(w, "test_case is longer than 128 characters", http.StatusBadRequest)
+				return
+			}
+			cmd.Args[runstats.TestCaseKey] = args.TestCase
+		}
+		// The scenario the run is made against, as the activation recorded it.
+		if urn, hash := s.activeScenarioIdentity(r.Context()); urn != "" {
+			cmd.Args[runstats.ScenarioURNKey] = urn
+			cmd.Args[runstats.ScenarioHashKey] = hash
 		}
 	case "stop":
 		cmd = ctrl.Command{
@@ -1110,6 +1663,16 @@ func (s *Server) handleSimControl(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to publish command", http.StatusInternalServerError)
 		return
 	}
+
+	// One audit record per command a gear acknowledged, as for a Rack action:
+	// a load run started, stopped, re-rated or reset is a change made through
+	// the control plane. The arguments of the command name the run, the test
+	// case, the scenario and the rate.
+	attrs := make(map[string]string, len(cmd.Args))
+	for k, v := range cmd.Args {
+		attrs[k] = v
+	}
+	s.emit(r.Context(), record.Event{Action: "sim." + action, Object: args.Gear, Attrs: attrs})
 
 	w.WriteHeader(http.StatusOK)
 	status := "ok"

@@ -174,3 +174,45 @@ func toInt64(v any) int64 {
 		return 0
 	}
 }
+
+// A log line keeps the cause of an error, the attributes of a group, and the
+// value of a LogValuer, so the reader of the line learns what went wrong.
+func TestHandler_ErrorsAndGroupsKeepTheirValues(t *testing.T) {
+	w, _ := Open(t.TempDir(), nil)
+	defer func() { _ = w.Close() }()
+	logger := slog.New(NewHandler(w, nil, uuid.New(), "test", "test", nil))
+
+	logger.Error("dial failed",
+		"error", fmt.Errorf("dial tcp rack-issuer:18583: %w", errRefused),
+		slog.Group("peer", "host", "rack-issuer", "port", 18583),
+		"wait", 1500*time.Millisecond,
+		"who", secret("kept"),
+	)
+	data, err := w.Read(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msg fluxmsg.FluxMsg
+	if err := cbor.Unmarshal(data, &msg); err != nil {
+		t.Fatal(err)
+	}
+	attrs := normalizeMap(msg.Data)["attributes"].(map[string]any)
+	if attrs["error"] != "dial tcp rack-issuer:18583: connection refused" {
+		t.Errorf("error = %#v, want its text", attrs["error"])
+	}
+	if attrs["peer.host"] != "rack-issuer" || toInt64(attrs["peer.port"]) != 18583 {
+		t.Errorf("group = %#v", attrs)
+	}
+	if attrs["wait"] != "1.5s" {
+		t.Errorf("wait = %#v, want 1.5s", attrs["wait"])
+	}
+	if attrs["who"] != "[redacted]" {
+		t.Errorf("who = %#v, want the value the LogValuer gives", attrs["who"])
+	}
+}
+
+var errRefused = fmt.Errorf("connection refused")
+
+type secret string
+
+func (secret) LogValue() slog.Value { return slog.StringValue("[redacted]") }

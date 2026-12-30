@@ -1,0 +1,49 @@
+# Copyright (c) 2026 JAAB Tech SAS, Uruguay
+# SPDX-License-Identifier: Apache-2.0
+#
+# One Rack, a sender and a receiver on an internal wire, for the operator
+# actions suite. The receiver writes the FluxID of each message it handles to
+# received.jsonl in the directory of the Rack, so the suite can tell when a
+# paused gear stops taking messages, when it takes them again, and when an
+# injected message reached it.
+
+meta:
+  name: "operator_actions"
+  version: "1.1.0"
+
+racks:
+  - name: "rack-a"
+
+gears:
+  - name: "sender"
+    type: "bento"
+    deploy: "rack-a"
+    config:
+      ports:
+        outputs: ["out"]
+      bento:
+        input:
+          generate:
+            interval: "200ms"
+            mapping: |
+              root.n = count("operator_actions_sender")
+
+  - name: "receiver"
+    type: "bento"
+    deploy: "rack-a"
+    config:
+      ports:
+        inputs: ["in"]
+      bento:
+        pipeline:
+          processors:
+            - mapping: |
+                root = {"flux_id": meta("flux_id")}
+        output:
+          file:
+            path: "received.jsonl"
+            codec: lines
+
+wires:
+  - from: "sender.out"
+    to: "receiver.in"

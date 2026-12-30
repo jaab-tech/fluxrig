@@ -43,9 +43,12 @@ type Spec struct {
 	Hash          string
 	ParticipantID string
 	Protocols     map[string]Protocol
-	Translations  map[string]*Translation
-	tables        map[string]table
-	lookups       map[string]*lookup
+	// Refs holds the reference each protocol spec was named by in specs, by
+	// its local name: a store reference (name:tag) or a file path.
+	Refs         map[string]string
+	Translations map[string]*Translation
+	tables       map[string]table
+	lookups      map[string]*lookup
 }
 
 // Translation is one named translation between two messages.
@@ -148,6 +151,7 @@ func Load(content []byte, resolve Resolver) (*Spec, error) {
 		Hash:          hex.EncodeToString(sum[:]),
 		ParticipantID: d.Spec.ParticipantID,
 		Protocols:     map[string]Protocol{},
+		Refs:          map[string]string{},
 		Translations:  map[string]*Translation{},
 		tables:        map[string]table{},
 		lookups:       map[string]*lookup{},
@@ -170,6 +174,7 @@ func Load(content []byte, resolve Resolver) (*Spec, error) {
 	}
 	for _, name := range sortedKeys(d.Spec.Specs) {
 		ref := d.Spec.Specs[name]
+		s.Refs[name] = ref
 		raw, dir, err := resolve(ref)
 		if err != nil {
 			errs.add("specs %s: %q does not resolve: %v", name, ref, err)
@@ -223,6 +228,59 @@ func Load(content []byte, resolve Resolver) (*Spec, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// TableView is one table of a translation spec, as a reader sees it: its
+// entries sorted by key, and the default when it has one.
+type TableView struct {
+	Name       string
+	Entries    [][2]string
+	Default    string
+	HasDefault bool
+}
+
+// Tables lists the tables of the spec, sorted by name.
+func (s *Spec) Tables() []TableView {
+	out := make([]TableView, 0, len(s.tables))
+	for _, name := range sortedKeys(s.tables) {
+		t := s.tables[name]
+		v := TableView{Name: name}
+		for _, k := range sortedKeys(t.values) {
+			v.Entries = append(v.Entries, [2]string{k, t.values[k]})
+		}
+		if t.def != nil {
+			v.Default, v.HasDefault = *t.def, true
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// LookupView is one lookup of a translation spec: the field of which spec
+// keys it, the fields it gives, where its records come from, and how many
+// were read (Records is -1 before LoadLookups).
+type LookupView struct {
+	Name     string
+	KeySpec  string
+	KeyAlias string
+	Fields   []string
+	Source   string
+	Records  int
+}
+
+// Lookups lists the lookups of the spec, sorted by name.
+func (s *Spec) Lookups() []LookupView {
+	out := make([]LookupView, 0, len(s.lookups))
+	for _, name := range sortedKeys(s.lookups) {
+		l := s.lookups[name]
+		n := -1
+		if l.records != nil {
+			n = len(l.records)
+		}
+		out = append(out, LookupView{Name: name, KeySpec: l.keySpec, KeyAlias: l.keyAlias,
+			Fields: append([]string(nil), l.fields...), Source: l.source, Records: n})
+	}
+	return out
 }
 
 // LoadLookups reads the records of every lookup through resolve, the same

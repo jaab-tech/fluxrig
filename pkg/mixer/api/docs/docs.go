@@ -45,7 +45,7 @@ const docTemplate = `{
         },
         "/control/sim/{action}": {
             "post": {
-                "description": "Sends a start, stop, rate, or reset command to a named gear and waits for it to acknowledge receiving the command. The gear must be running on an enrolled Rack and subscribed to its control plane; the response reflects delivery, not that the gear finished acting on the command.",
+                "description": "Sends a start, stop, rate, or reset command to a named gear and waits for it to acknowledge receiving the command. The gear must be running on an enrolled Rack and subscribed to its control plane; the response reflects delivery, not that the gear finished acting on the command. A start also carries the URN and the hash of the active scenario when it is one of the content store, so a run can say what it ran against; run_id and test_case select the run and its test case on a gear that controls runs.",
                 "consumes": [
                     "application/json"
                 ],
@@ -122,7 +122,7 @@ const docTemplate = `{
         },
         "/entities/stats": {
             "get": {
-                "description": "Returns cached metrics for a specific entity or all entities.",
+                "description": "Returns the cached metrics of every entity, as an array. With id, returns the one entity as an object. entity_type names the kind of each entity, read from its ID.",
                 "produces": [
                     "application/json"
                 ],
@@ -142,8 +142,10 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "type": "object",
-                            "additionalProperties": true
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/telemetry.EntityStats"
+                            }
                         }
                     }
                 }
@@ -232,7 +234,7 @@ const docTemplate = `{
         },
         "/racks": {
             "get": {
-                "description": "Returns a list of all known Racks",
+                "description": "Returns a list of all known Racks, and the nodes of another kind that enrolled like one. kind filters by kind: kind=robot-runner lists the runners of the Robot suites, and kind= with no value lists the Racks only.",
                 "produces": [
                     "application/json"
                 ],
@@ -246,6 +248,12 @@ const docTemplate = `{
                         "description": "Filter by status (active, pending, offline)",
                         "name": "status",
                         "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Filter by kind; empty for the Racks only",
+                        "name": "kind",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -256,6 +264,41 @@ const docTemplate = `{
                             "items": {
                                 "$ref": "#/definitions/api.RackResponse"
                             }
+                        }
+                    }
+                }
+            }
+        },
+        "/racks/{id}": {
+            "delete": {
+                "description": "Removes a Rack from the registry. The Rack is named by its machine ID or by its name. The same handler as the other Rack actions answers it, so the removal is recorded in the audit trail as \"rack.remove\".",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "registry"
+                ],
+                "summary": "Remove a Rack",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Rack machine ID or name",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.ActionResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Rack not found",
+                        "schema": {
+                            "type": "string"
                         }
                     }
                 }
@@ -307,6 +350,692 @@ const docTemplate = `{
                 }
             }
         },
+        "/racks/{rack}/gears": {
+            "get": {
+                "description": "Asks a Rack for the gears of its running scenario: whether each runs or is paused, who paused or restarted it, when and why, and the ports a message can be injected into.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "gears"
+                ],
+                "summary": "List the gears of a Rack",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Rack name or machine ID",
+                        "name": "rack",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.GearsResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "No such Rack",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapRefusal"
+                        }
+                    },
+                    "503": {
+                        "description": "No control-plane connection",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "504": {
+                        "description": "The Rack did not answer within api.tap_timeout",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/racks/{rack}/gears/{gear}/ports/{port}/inject": {
+            "post": {
+                "description": "Hands one message to an input port of a gear, by the path a wire delivers on: the hop, the tap and the metrics of the port. The answer comes once the gear has processed it. The message carries the metadata flux.injected and flux.injected_by. The ports a gear takes a message on are listed by GET /racks/{rack}/gears. The audit trail records the request before it is sent, with the size and the SHA-256 of the payload, and its outcome after.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "gears"
+                ],
+                "summary": "Inject a message into a gear",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Rack name or machine ID",
+                        "name": "rack",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Gear name",
+                        "name": "gear",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Input port",
+                        "name": "port",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "The message",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/api.InjectRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.InjectResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "A body that does not decode, or two payloads",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "404": {
+                        "description": "No such Rack, gear or port",
+                        "schema": {
+                            "$ref": "#/definitions/api.GearRefusal"
+                        }
+                    },
+                    "409": {
+                        "description": "The gear is paused",
+                        "schema": {
+                            "$ref": "#/definitions/api.GearRefusal"
+                        }
+                    },
+                    "413": {
+                        "description": "The body is larger than mixer.max_payload_size",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "422": {
+                        "description": "The gear refused the message",
+                        "schema": {
+                            "$ref": "#/definitions/api.GearRefusal"
+                        }
+                    },
+                    "503": {
+                        "description": "No control-plane connection, or the audit trail cannot record the request",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "504": {
+                        "description": "The Rack did not answer",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/racks/{rack}/gears/{gear}/ports/{port}/tap": {
+            "post": {
+                "description": "Asks a Rack to copy each message that crosses one port of a gear to flux.tap.\u003crack\u003e.\u003cgear\u003e.\u003cport\u003e, for a time to live. Any port can be tapped. A request for a tap that is open renews it. A gear that knows the spec of its messages, such as codec_iso8583, gives the fields, masked by the spec unless the request asks for clear values and the Rack's rack.tap.allow_clear is on. Any other gear gives the identity, the path and the metadata of each message, and its payload only when the tap is clear. With a keep, the Mixer also stores each record for that long, masked unless tap.store.keep_clear is on. A renewal without a keep leaves the keep as it is, and one without clear leaves the tap clear or masked as it is. The audit trail records an opening, and a renewal that changes the keep, not a plain renewal.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "taps"
+                ],
+                "summary": "Open or renew a tap",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Rack name or machine ID",
+                        "name": "rack",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Gear name in the running scenario",
+                        "name": "gear",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Port of the gear, such as in or out",
+                        "name": "port",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Time to live and clear values",
+                        "name": "body",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapOpenRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid body or time to live",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapRefusal"
+                        }
+                    },
+                    "403": {
+                        "description": "The Rack does not allow clear taps, or the Mixer does not store tap records",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapRefusal"
+                        }
+                    },
+                    "404": {
+                        "description": "No such Rack, no such gear on it, or no such port on the gear",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapRefusal"
+                        }
+                    },
+                    "503": {
+                        "description": "No control-plane connection",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "504": {
+                        "description": "The Rack did not answer within api.tap_timeout",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Asks a Rack to stop copying the messages of one port. Closing a tap that is not open succeeds. A tap that the scenario declares stays open: the close ends only what the viewers asked of it. With viewer, the close ends only that viewer's part, and the tap stays open while another viewer holds it: the answer lists it then. The audit trail records a close that ended the viewers' tap.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "taps"
+                ],
+                "summary": "Close a tap",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Rack name or machine ID",
+                        "name": "rack",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Gear name in the running scenario",
+                        "name": "gear",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Port of the gear",
+                        "name": "port",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "The viewer that leaves",
+                        "name": "viewer",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "No such Rack",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapRefusal"
+                        }
+                    },
+                    "503": {
+                        "description": "No control-plane connection",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "504": {
+                        "description": "The Rack did not answer within api.tap_timeout",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/racks/{rack}/gears/{gear}/{action}": {
+            "post": {
+                "description": "pause stops the gear. The bus wires into it stop taking messages, which wait in the stream. What the wires inside the Rack bring waits in the lane, and a sender that finds the lane full fails after its send timeout. resume starts a new instance of the gear with the configuration of the scenario, and what waited reaches it. restart does both in one step. What a gear keeps only in memory does not survive. A pause of a paused gear and a resume of a running one change nothing. Each request is recorded in the audit trail before it is sent, and its outcome after.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "gears"
+                ],
+                "summary": "Pause, resume or restart a gear",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Rack name or machine ID",
+                        "name": "rack",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Gear name",
+                        "name": "gear",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "pause, resume or restart",
+                        "name": "action",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Why",
+                        "name": "body",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/api.GearActionRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.GearsResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "An unknown action, or a body that does not decode",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "404": {
+                        "description": "No such Rack or gear",
+                        "schema": {
+                            "$ref": "#/definitions/api.GearRefusal"
+                        }
+                    },
+                    "500": {
+                        "description": "The gear did not start again: it stays paused",
+                        "schema": {
+                            "$ref": "#/definitions/api.GearRefusal"
+                        }
+                    },
+                    "503": {
+                        "description": "No control-plane connection, or the audit trail cannot record the request",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "504": {
+                        "description": "The Rack did not answer",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/racks/{rack}/taps": {
+            "get": {
+                "description": "Asks a Rack which of its ports are tapped now, with the expiry of each tap and whether it carries clear values.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "taps"
+                ],
+                "summary": "List the open taps of a Rack",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Rack name or machine ID",
+                        "name": "rack",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "No such Rack",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapRefusal"
+                        }
+                    },
+                    "503": {
+                        "description": "No control-plane connection",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "504": {
+                        "description": "The Rack did not answer within api.tap_timeout",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/records": {
+            "get": {
+                "description": "Returns the sealed records that match a time range and attribute filters. The chain is verified before answering, so a trail that was altered answers 409 instead of entries.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "records"
+                ],
+                "summary": "Search the audit trail",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 start, inclusive",
+                        "name": "from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 end, inclusive",
+                        "name": "to",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Subject prefix",
+                        "name": "subject",
+                        "in": "query"
+                    },
+                    {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "csv",
+                        "description": "key=value, repeatable",
+                        "name": "attr",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Maximum entries",
+                        "name": "limit",
+                        "in": "query"
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "When the limit is reached, keep the latest matching entries and not the first",
+                        "name": "latest",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.RecordsResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "the chain does not verify",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "the audit trail is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Appends one JSON object to the raw stream under the given subject. The sealer seals it on its next tick.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "records"
+                ],
+                "summary": "Write one record to the audit trail",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "stream subject, under record.subjects, e.g. flux.record.test.run42",
+                        "name": "subject",
+                        "in": "query",
+                        "required": true
+                    },
+                    {
+                        "description": "one JSON object",
+                        "name": "record",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/api.RecordWriteResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "the subject is not under record.subjects, or the body is not one JSON object",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "413": {
+                        "description": "the body is larger than record.seal_max_bytes",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "the audit trail is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the write was not recorded or not published",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/records/export": {
+            "get": {
+                "description": "Streams the matching sealed records as JSON Lines. The chain is verified first, so an export of an altered trail answers 409.",
+                "produces": [
+                    "application/x-ndjson"
+                ],
+                "tags": [
+                    "records"
+                ],
+                "summary": "Export the audit trail",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 start, inclusive",
+                        "name": "from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 end, inclusive",
+                        "name": "to",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Subject prefix",
+                        "name": "subject",
+                        "in": "query"
+                    },
+                    {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "csv",
+                        "description": "key=value, repeatable",
+                        "name": "attr",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "JSON Lines",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "409": {
+                        "description": "the chain does not verify",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "the audit trail is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/records/verify": {
+            "post": {
+                "description": "Replays the sealed chain: index order, hash links, entry digests and signatures. Answers 200 with what it covers, or 409 naming the seal that does not verify.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "records"
+                ],
+                "summary": "Verify the audit chain",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.RecordsVerifyResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "the chain does not verify",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "the audit trail is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/registry": {
+            "get": {
+                "description": "The node records of the registry (Mixers, Racks, Snakes and nodes of other kinds) with their presence, the active-scenario pointer, and the entities of the scenarios this Mixer registered (the scenario, its gears, their ports and the wires), each with its entity ID. No secret and no configuration. A part that cannot be read is named in problems, and the other parts are still listed. A read session can call it.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "registry"
+                ],
+                "summary": "List the registry",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.RegistryListing"
+                        }
+                    },
+                    "501": {
+                        "description": "this Mixer does not list its registry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
         "/scenario/active": {
             "get": {
                 "description": "Returns the currently active scenario as YAML.",
@@ -320,6 +1049,66 @@ const docTemplate = `{
                 "responses": {
                     "200": {
                         "description": "Scenario YAML",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenario/active/gears/{gear}/spec/doc": {
+            "get": {
+                "description": "Renders, for a person, the messages and the data elements of the spec that a gear of the active scenario names in its configuration (spec_path, or spec). The spec is read from the store when the scenario names it as name:tag or by hash, and from a file where the Mixer runs when it names a path inside that directory. The complete variant, which includes what the spec marks ` + "`" + `scope: private` + "`" + `, is the default: this route requires the API token or a session.",
+                "produces": [
+                    "text/html",
+                    "text/plain"
+                ],
+                "tags": [
+                    "specs"
+                ],
+                "summary": "The protocol reference of the spec a gear uses",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Name of the gear in the active scenario",
+                        "name": "gear",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "html (default) or markdown",
+                        "name": "format",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "complete (default) or public",
+                        "name": "scope",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "the protocol reference",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "400": {
+                        "description": "unknown scope or format",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "404": {
+                        "description": "no active scenario, no such gear, the gear names no spec, or the spec is not where the Mixer can read it",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "422": {
+                        "description": "the spec does not load",
                         "schema": {
                             "type": "string"
                         }
@@ -393,6 +1182,607 @@ const docTemplate = `{
                         "schema": {
                             "type": "string"
                         }
+                    },
+                    "503": {
+                        "description": "No Mixer holds the write lease, or the cluster cannot answer yet: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios": {
+            "get": {
+                "description": "Every version of every scenario, by name and then newest first, with its hash. The version that the Mixer runs as its active scenario has \"active\": true.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "List the scenarios in the content store",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/api.ScenarioSummary"
+                            }
+                        }
+                    },
+                    "501": {
+                        "description": "this store holds no scenarios in the content store",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "description": "Validates the scenario and its gear configs, then files it under name:tag. The scenario declares its meta.name and meta.version; the query parameters override them. The name is normalised as the registry names a scenario: a character outside letters, digits, \"-\" and \"_\" becomes \"_\" (so \"Getting Started\" is filed as \"Getting_Started\"). A tag that already names other content is refused: change the version. In a cluster the upload goes to the lease holder, which files it in the shared store. A store that holds no scenarios answers 501.",
+                "consumes": [
+                    "application/yaml"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "Upload a scenario into the content store",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Name to file under. Overrides meta.name.",
+                        "name": "name",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag (e.g. v1.0.0). Overrides meta.version.",
+                        "name": "tag",
+                        "in": "query"
+                    },
+                    {
+                        "description": "The scenario document, as YAML",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/api.ScenarioUploaded"
+                        }
+                    },
+                    "400": {
+                        "description": "the scenario does not validate",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "409": {
+                        "description": "name:tag already names other content",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "413": {
+                        "description": "larger than mixer.max_payload_size",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "this store holds no scenarios in the content store",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "no spec store, or the store is unavailable: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios/validate": {
+            "post": {
+                "description": "Runs the checks of the upload (YAML, structure, wires, gear configs, name and version, a version that already names other content) and reports every finding with the line it is about. It also warns of what an upload accepts but an activation would refuse, or that looks wrong: a Rack that is not active, a gear type this Mixer does not know, a wire to a port a gear does not declare, a spec that is not in the store. Nothing is stored or changed. The structure checks stop at the first error; the others report all they find. The answer is 200 whether the document is valid or not.",
+                "consumes": [
+                    "application/yaml"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "Check a scenario document without storing it",
+                "parameters": [
+                    {
+                        "description": "The scenario document, as YAML",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.ScenarioValidation"
+                        }
+                    },
+                    "413": {
+                        "description": "larger than mixer.max_payload_size",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios/{name}": {
+            "get": {
+                "description": "Every version of one scenario in the content store, newest first, with its hash. The name is normalised as an upload normalises it.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "List the versions of a scenario",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Scenario name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/api.ScenarioSummary"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario of that name",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios/{name}/{tag}": {
+            "get": {
+                "description": "The scenario document as uploaded, byte for byte.",
+                "produces": [
+                    "text/plain"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "Fetch a stored scenario",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Scenario name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag, or 'latest'",
+                        "name": "tag",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "the scenario document",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario of that name and tag",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "this store holds no scenarios in the content store",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios/{name}/{tag}/activate": {
+            "post": {
+                "description": "Activates one version of a scenario in the content store, by its URN. The gear configs are checked as on an import. \"latest\" activates the highest version. The record of the activation names the URN and the hash of the bytes.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "Activate a stored scenario",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Scenario name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag, or 'latest'",
+                        "name": "tag",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.ScenarioActivated"
+                        }
+                    },
+                    "202": {
+                        "description": "active, but not yet delivered: no target Rack was reachable",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "400": {
+                        "description": "the stored scenario does not validate",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario of that name and tag",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "409": {
+                        "description": "the version is retired, or a gear deploys to a name that is not an active Rack",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "this store holds no scenarios in the content store",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer, or no Mixer holds the write lease: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios/{name}/{tag}/calm": {
+            "get": {
+                "description": "The topology of one version of a scenario in the content store, as GET /topology/calm describes the active one: Racks, the gears deployed to them, wires, sockets and the Mixer, as a CALM 1.3 architecture document. The version does not need to be active, and nothing runs it: the document describes the scenario, not the state of a deployment. Irregularities of the topology are in metadata.fluxrig.problems.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "A stored scenario as a CALM architecture",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Scenario name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag, or 'latest'",
+                        "name": "tag",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/calm.Architecture"
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario of that name and tag",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "422": {
+                        "description": "the stored document is not a scenario the visualizers can read",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "this store holds no scenarios in the content store",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/scenarios/{name}/{tag}/retire": {
+            "post": {
+                "description": "Marks one version of a stored scenario retired. Its bytes stay in the store and it stays in the listings, with the mark, but it cannot be activated until it is restored. The version the Mixer runs cannot be retired: activate another first. \"latest\" still resolves to the highest version, retired or not.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "Retire a version of a scenario",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Scenario name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag",
+                        "name": "tag",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Why the version is retired",
+                        "name": "body",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/api.RetireRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.RetireResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "the body does not decode, or the reason is too long",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario of that name and tag",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "409": {
+                        "description": "the version is the active scenario",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "this store does not retire versions",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer, or no Mixer holds the write lease: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Removes the retired mark from one version of a stored scenario, so it can be activated again.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "scenario"
+                ],
+                "summary": "Restore a retired version of a scenario",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Scenario name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag",
+                        "name": "tag",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.RetireResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario of that name and tag",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "this store does not retire versions",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer, or no Mixer holds the write lease: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/session": {
+            "get": {
+                "description": "Answers {\"active\": true, \"scope\": \"read\" or \"write\"} when the cookie names a live session and {\"active\": false} otherwise, with 200 either way and no credentials. A read session reaches only the routes that a reader may call.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "session"
+                ],
+                "summary": "Is there a live session",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.SessionStatus"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "description": "Turns the API token into a session cookie (HttpOnly, SameSite=Strict) that lasts api.session_ttl. The token is not kept in the browser. A request that changes something and carries the cookie must also send the X-Fluxrig-Console: 1 header.",
+                "consumes": [
+                    "application/json"
+                ],
+                "tags": [
+                    "session"
+                ],
+                "summary": "Sign in with the API token",
+                "parameters": [
+                    {
+                        "description": "The API token",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "token": {
+                                    "type": "string"
+                                }
+                            }
+                        }
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "signed in; the cookie is set"
+                    },
+                    "400": {
+                        "description": "the body is not {\\\"token\\\": \\\"...\\\"}",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "401": {
+                        "description": "unauthorized",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "429": {
+                        "description": "too many sign-in attempts; Retry-After says when to try again",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Ends the session that the cookie names and clears the cookie. A live session must also send the X-Fluxrig-Console: 1 header. With no live session the answer is the same.",
+                "tags": [
+                    "session"
+                ],
+                "summary": "Sign out",
+                "responses": {
+                    "204": {
+                        "description": "signed out"
+                    },
+                    "403": {
+                        "description": "a live session must send the X-Fluxrig-Console header",
+                        "schema": {
+                            "type": "string"
+                        }
                     }
                 }
             }
@@ -449,6 +1839,15 @@ const docTemplate = `{
                         "description": "Version tag (e.g. v1). Required for lookup data; overrides a spec's declared version.",
                         "name": "tag",
                         "in": "query"
+                    },
+                    {
+                        "description": "The artefact, as YAML",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
                     }
                 ],
                 "responses": {
@@ -471,7 +1870,71 @@ const docTemplate = `{
                         }
                     },
                     "413": {
+                        "description": "larger than mixer.max_payload_size or registry.spec_max_size",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "no Mixer holds the write lease, or the store is unavailable",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/specs/validate": {
+            "post": {
+                "description": "Runs the checks of the upload (YAML, the loader of its kind, the store references of a translation, name and version, a version that already names other content) and reports every finding, with the line it is about when the finding names one. Nothing is stored or changed. The answer is 200 whether the document is valid or not.",
+                "consumes": [
+                    "application/yaml"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "specs"
+                ],
+                "summary": "Check a spec document without storing it",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Name to file under, as for the upload. Required for lookup data.",
+                        "name": "name",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag, as for the upload. Required for lookup data.",
+                        "name": "tag",
+                        "in": "query"
+                    },
+                    {
+                        "description": "The spec document, as YAML",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.SpecValidation"
+                        }
+                    },
+                    "413": {
                         "description": "larger than mixer.max_payload_size",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "no spec store is configured",
                         "schema": {
                             "type": "string"
                         }
@@ -561,7 +2024,7 @@ const docTemplate = `{
         },
         "/specs/{name}/{tag}/doc": {
             "get": {
-                "description": "The messages, what each carries, and what every data element means — derived from the spec on each request. Defaults to the public variant, which omits fields the spec marks ` + "`" + `scope: private` + "`" + `.",
+                "description": "The messages, what each carries, and what every element means — derived from the spec on each request, for an ISO 8583 or an ISO 20022 spec. Defaults to the public variant, which omits fields the spec marks ` + "`" + `scope: private` + "`" + `. For a translation spec it is the translation reference: the protocol specs it names, and for each translation where every field of the target comes from, with its tables and lookups. For lookup data it is a table of the records.",
                 "produces": [
                     "text/html"
                 ],
@@ -615,6 +2078,543 @@ const docTemplate = `{
                         "schema": {
                             "type": "string"
                         }
+                    },
+                    "422": {
+                        "description": "the spec does not load",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/specs/{name}/{tag}/retire": {
+            "post": {
+                "description": "Marks one version of a stored spec retired. Its bytes stay in the store, so a scenario that names the version still resolves it; the mark tells the reader of the listing not to use it in new work. \"latest\" still resolves to the highest version, retired or not.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "specs"
+                ],
+                "summary": "Retire a version of a spec",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Spec name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag",
+                        "name": "tag",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Why the version is retired",
+                        "name": "body",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/api.RetireRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.RetireResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "the body does not decode, or the reason is too long",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "404": {
+                        "description": "no spec of that name and tag",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "this store does not retire versions",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer, or no Mixer holds the write lease: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Removes the retired mark from one version of a stored spec.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "specs"
+                ],
+                "summary": "Restore a retired version of a spec",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Spec name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Version tag",
+                        "name": "tag",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.RetireResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "no spec of that name and tag",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "this store does not retire versions",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer, or no Mixer holds the write lease: retry",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/store/stats": {
+            "get": {
+                "description": "For specs, scenarios and Wasm modules: the number of names, of stored versions, and their size in bytes. A kind that cannot be read carries an error, and the other kinds are still counted.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "store"
+                ],
+                "summary": "Total what the stores hold",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.StoreStats"
+                        }
+                    }
+                }
+            }
+        },
+        "/taps/records": {
+            "get": {
+                "description": "Returns the records of the taps opened with a keep, as this Mixer stores them, newest first. Expired records are not returned. A read session gets the masked records only. A read that returns clear records is recorded in the audit trail.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "taps"
+                ],
+                "summary": "Read the stored tap records",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Rack name",
+                        "name": "rack",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Gear name. Needs rack",
+                        "name": "gear",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Port name. Needs gear",
+                        "name": "port",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 time the tap saw the record, inclusive",
+                        "name": "from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 time the tap saw the record, exclusive",
+                        "name": "to",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "fluxID of the message",
+                        "name": "message_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "fluxID of the request a reply pairs with",
+                        "name": "request_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Message type, such as an MTI",
+                        "name": "message",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "in or out",
+                        "name": "direction",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "newest (default) or oldest",
+                        "name": "order",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Records in the page (default 100, at most tap.store.max_page)",
+                        "name": "limit",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Records to skip",
+                        "name": "offset",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapRecordsResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "A filter that cannot be read",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "tap.store.enabled is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Removes the stored records of a Rack, of a gear, of a port, or seen before a time. A request with no filter must say all=true. A file that holds records on both sides of before is written again with the later ones. The Mixer that writes the store does the purge: a Mixer without the lease forwards it. The audit trail records the purge, with its filters and the records it removed.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "taps"
+                ],
+                "summary": "Remove stored tap records",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Rack name",
+                        "name": "rack",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Gear name. Needs rack",
+                        "name": "gear",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Port name. Needs gear",
+                        "name": "port",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 time: remove the records seen before it",
+                        "name": "before",
+                        "in": "query"
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "Remove every stored record. Needed when no other filter is given",
+                        "name": "all",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapPurgeResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "A filter that cannot be read, or no filter without all=true",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "tap.store.enabled is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "No Mixer writes the store now: retry after Retry-After",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/taps/records/histogram": {
+            "get": {
+                "description": "Counts the stored records that a records query with the same filters would return, by interval, oldest first, so a client can draw what is stored before it reads it. The intervals start on multiples of their width. A read session counts the masked records only.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "taps"
+                ],
+                "summary": "Count the stored tap records by interval",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Rack name",
+                        "name": "rack",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Gear name. Needs rack",
+                        "name": "gear",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Port name. Needs gear",
+                        "name": "port",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 time the tap saw the record, inclusive",
+                        "name": "from",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "RFC 3339 time the tap saw the record, exclusive",
+                        "name": "to",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Message type, such as an MTI",
+                        "name": "message",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "in or out",
+                        "name": "direction",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Width of an interval, a second or longer (default 1m)",
+                        "name": "interval",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapHistogramResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "A filter that cannot be read, or too many intervals",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "tap.store.enabled is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/taps/storage": {
+            "get": {
+                "description": "Returns what this Mixer stores of the taps opened with a keep, by port: the files, their size, and the records that have not expired with the oldest and the newest.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "taps"
+                ],
+                "summary": "Count the stored tap records",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.TapStorageResponse"
+                        }
+                    },
+                    "501": {
+                        "description": "tap.store.enabled is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/telemetry/logs/stats": {
+            "get": {
+                "description": "Counts the logs that the Mixer holds for a window, in total, by severity and by entity. The window is the same as for GET /telemetry/logs, and the default is the last 24 hours.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "telemetry"
+                ],
+                "summary": "Count the logs of a window",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Start of the window: an RFC 3339 time or a duration back from now, for example 1h",
+                        "name": "since",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "End of the window, as since. The default is now",
+                        "name": "until",
+                        "in": "query"
+                    },
+                    {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "multi",
+                        "description": "Count the logs of these entities only. Repeat it for several",
+                        "name": "entity",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Count this level and every level above it: TRACE, DEBUG, INFO, WARN or ERROR",
+                        "name": "min_level",
+                        "in": "query"
+                    },
+                    {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "multi",
+                        "description": "Count these levels only. Repeat it for several",
+                        "name": "level",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Count the lines with this text in the body or the attributes, ignoring case",
+                        "name": "q",
+                        "in": "query"
+                    },
+                    {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "multi",
+                        "description": "key=value: count the lines whose attribute key contains value, ignoring case. Repeat it for several",
+                        "name": "attr",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Count the lines of this message (the flux_id attribute)",
+                        "name": "message_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Count the lines of this trace",
+                        "name": "trace_id",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.LogStats"
+                        }
+                    },
+                    "400": {
+                        "description": "a parameter is not valid",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "the telemetry goes to an OpenTelemetry collector",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the store does not answer: retry",
+                        "schema": {
+                            "type": "string"
+                        }
                     }
                 }
             }
@@ -638,21 +2638,91 @@ const docTemplate = `{
                         "required": true
                     },
                     {
-                        "type": "string",
-                        "description": "Filter by Entity Name",
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "multi",
+                        "description": "Metric name (metrics only). Repeat it for several: the limit then applies to each name",
+                        "name": "name",
+                        "in": "query"
+                    },
+                    {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "multi",
+                        "description": "Filter by entity name. Repeat it for several (logs only)",
                         "name": "entity",
                         "in": "query"
                     },
                     {
                         "type": "string",
-                        "description": "Filter by Level (logs only)",
+                        "description": "Minimum level (logs only): TRACE, DEBUG, INFO, WARN or ERROR. Keeps that level and every level above it",
                         "name": "min_level",
+                        "in": "query"
+                    },
+                    {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "multi",
+                        "description": "These levels only (logs only). Repeat it for several",
+                        "name": "level",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Text in the body or the attributes, ignoring case (logs only)",
+                        "name": "q",
+                        "in": "query"
+                    },
+                    {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        },
+                        "collectionFormat": "multi",
+                        "description": "key=value: the attribute key contains value, ignoring case (logs only). Repeat it for several",
+                        "name": "attr",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "The lines of this message: the flux_id attribute (logs only)",
+                        "name": "message_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "The lines of this trace (logs only)",
+                        "name": "trace_id",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "newest (default), oldest, source or level (logs only)",
+                        "name": "order",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Skip this many lines of the order: the page (logs only)",
+                        "name": "offset",
                         "in": "query"
                     },
                     {
                         "type": "string",
                         "description": "Start time (e.g. 1h, 2023-01-01T00:00:00Z)",
                         "name": "since",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "End time, as since",
+                        "name": "until",
                         "in": "query"
                     },
                     {
@@ -671,6 +2741,38 @@ const docTemplate = `{
                                 "type": "object",
                                 "additionalProperties": true
                             }
+                        }
+                    }
+                }
+            }
+        },
+        "/topology/calm": {
+            "get": {
+                "description": "The topology of the active scenario (Racks, the gears deployed to them, wires, sockets and the Mixer) as a CALM 1.3 architecture document, the same one that ` + "`" + `fluxrig scenario calm` + "`" + ` writes. A node says what it stands for in metadata.fluxrig (its kind, and the name of the Rack or gear), so a client can show the state of each. Irregularities of the topology, such as a wire to a gear no one defines, are in metadata.fluxrig.problems.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "topology"
+                ],
+                "summary": "The active scenario as a CALM architecture",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/calm.Architecture"
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario is active",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the scenario controller is not ready",
+                        "schema": {
+                            "type": "string"
                         }
                     }
                 }
@@ -719,7 +2821,7 @@ const docTemplate = `{
         },
         "/wasm/catalog": {
             "get": {
-                "description": "Returns the catalog of trusted and available Wasm modules",
+                "description": "Returns the Wasm modules of the shared catalog, the same on every Mixer",
                 "produces": [
                     "application/json"
                 ],
@@ -733,9 +2835,14 @@ const docTemplate = `{
                         "schema": {
                             "type": "array",
                             "items": {
-                                "type": "object",
-                                "additionalProperties": true
+                                "$ref": "#/definitions/catalog.WasmMetadata"
                             }
+                        }
+                    },
+                    "503": {
+                        "description": "The catalog store on the bus is not available",
+                        "schema": {
+                            "type": "string"
                         }
                     }
                 }
@@ -778,8 +2885,131 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "type": "object",
-                            "additionalProperties": true
+                            "$ref": "#/definitions/catalog.WasmMetadata"
+                        }
+                    },
+                    "400": {
+                        "description": "The module is refused: no trusted signature, or it fails the sandbox",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "The catalog store on the bus did not take the module: nothing was imported",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/wasm/keys": {
+            "get": {
+                "description": "Returns the vendors of the shared keyring, the same on every Mixer, revoked ones included",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "wasm"
+                ],
+                "summary": "List trusted Wasm vendors",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/catalog.TrustedKey"
+                            }
+                        }
+                    },
+                    "503": {
+                        "description": "The keyring store on the bus is not available",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
+        "/wasm/keys/{vendor}": {
+            "put": {
+                "description": "Adds the vendor's Ed25519 public key (32 raw bytes) to the shared keyring, or replaces it. Every Mixer trusts it at its next import.",
+                "consumes": [
+                    "application/octet-stream"
+                ],
+                "tags": [
+                    "wasm"
+                ],
+                "summary": "Trust a Wasm vendor",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Vendor name: letters, digits, - and _",
+                        "name": "vendor",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Ed25519 public key, 32 bytes",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "type": "integer"
+                            }
+                        }
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "400": {
+                        "description": "Invalid vendor name or key",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "The keyring store on the bus is not available",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Stops trusting the vendor on every Mixer. The vendor stays in the keyring as revoked, so a key file a Mixer still holds does not add it back.",
+                "tags": [
+                    "wasm"
+                ],
+                "summary": "Revoke a Wasm vendor",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Vendor name",
+                        "name": "vendor",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    },
+                    "400": {
+                        "description": "Invalid vendor name",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "The keyring store on the bus is not available",
+                        "schema": {
+                            "type": "string"
                         }
                     }
                 }
@@ -802,6 +3032,21 @@ const docTemplate = `{
                 }
             }
         },
+        "api.ActivePointer": {
+            "type": "object",
+            "properties": {
+                "activated_at": {
+                    "description": "ActivatedAt is when the scenario was activated, in Unix nanoseconds.\nZero for a pointer written before the field existed.",
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "version": {
+                    "type": "string"
+                }
+            }
+        },
         "api.ApproveRequest": {
             "type": "object",
             "properties": {
@@ -812,6 +3057,69 @@ const docTemplate = `{
                 }
             }
         },
+        "api.EntityLogCount": {
+            "type": "object",
+            "properties": {
+                "by_severity": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "integer",
+                        "format": "int64"
+                    }
+                },
+                "entity_name": {
+                    "type": "string",
+                    "example": "sim-node-01"
+                },
+                "total": {
+                    "type": "integer",
+                    "example": 64
+                }
+            }
+        },
+        "api.GearActionRequest": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "example": "the issuer asked for a quiet hour"
+                }
+            }
+        },
+        "api.GearRefusal": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "example": "unknown_gear"
+                },
+                "error": {
+                    "type": "string"
+                },
+                "flux_id": {
+                    "description": "FluxID names an injected message that the gear refused.",
+                    "type": "string"
+                },
+                "gear": {
+                    "$ref": "#/definitions/gearctl.Gear"
+                }
+            }
+        },
+        "api.GearsResponse": {
+            "type": "object",
+            "properties": {
+                "gears": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/gearctl.Gear"
+                    }
+                },
+                "rack": {
+                    "type": "string",
+                    "example": "rack-switch"
+                }
+            }
+        },
         "api.HealthResponse": {
             "type": "object",
             "properties": {
@@ -819,6 +3127,14 @@ const docTemplate = `{
                     "description": "EntityID is the unique fluxEntityID of this Mixer.",
                     "type": "string",
                     "example": "019de49b-0000-7000-8000-000000000000"
+                },
+                "lease": {
+                    "description": "Lease reports the write lease of a Mixer cluster. Absent when the lease\nis off (a single Mixer).",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/api.LeaseStatus"
+                        }
+                    ]
                 },
                 "machine_id": {
                     "description": "MachineID is the persistent machine ID.",
@@ -834,6 +3150,114 @@ const docTemplate = `{
                     "description": "Version of the service.",
                     "type": "string",
                     "example": "0.1.0"
+                }
+            }
+        },
+        "api.InjectRequest": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
+                "payload": {
+                    "type": "string",
+                    "format": "base64"
+                },
+                "payload_hex": {
+                    "type": "string",
+                    "example": "0800822000000000000004000000000000001220103000000001"
+                },
+                "payload_text": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.InjectResponse": {
+            "type": "object",
+            "properties": {
+                "flux_id": {
+                    "type": "string",
+                    "example": "019b3c2a-7d10-7c4e-9a51-2f0c8e6d1b77"
+                },
+                "gear": {
+                    "type": "string",
+                    "example": "encode-request"
+                },
+                "port": {
+                    "type": "string",
+                    "example": "in"
+                },
+                "rack": {
+                    "type": "string",
+                    "example": "rack-switch"
+                }
+            }
+        },
+        "api.LeaseStatus": {
+            "type": "object",
+            "properties": {
+                "error": {
+                    "description": "Error is \"unavailable\" when the lease could not be read. The raw cause\nis not returned because /health does not require authentication.",
+                    "type": "string"
+                },
+                "held": {
+                    "description": "Held is true when this Mixer holds the lease and may write.",
+                    "type": "boolean",
+                    "example": false
+                },
+                "holder": {
+                    "description": "Holder is the machine_id of the Mixer that holds the lease. Absent when\nno Mixer holds it: control writes answer 503 until one does.",
+                    "type": "string",
+                    "example": "019de49b-0000-7000-8000-000000000000"
+                },
+                "holder_since": {
+                    "description": "HolderSince is when the holder took the lease.",
+                    "type": "string"
+                },
+                "renewed": {
+                    "description": "Renewed is the holder's last successful renew.",
+                    "type": "string"
+                }
+            }
+        },
+        "api.LogStats": {
+            "type": "object",
+            "properties": {
+                "by_severity": {
+                    "description": "BySeverity counts the logs at each severity, in upper case.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "integer",
+                        "format": "int64"
+                    }
+                },
+                "entities": {
+                    "description": "Entities counts the logs of each entity, the most first.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.EntityLogCount"
+                    }
+                },
+                "since": {
+                    "description": "Since and Until are the window counted. Until is absent when the window\nruns to now.",
+                    "type": "string",
+                    "example": "2026-12-15T09:00:00Z"
+                },
+                "total": {
+                    "description": "Total is the number of logs in the window.",
+                    "type": "integer",
+                    "example": 130
+                },
+                "until": {
+                    "type": "string",
+                    "example": "2026-12-15T10:00:00Z"
                 }
             }
         },
@@ -863,6 +3287,11 @@ const docTemplate = `{
                     "type": "string",
                     "example": "192.168.1.50"
                 },
+                "kind": {
+                    "description": "Kind is absent for a Rack. robot-runner is a node that runs the Robot\nsuites: it enrolls and is approved like a Rack, and is never sent a\nscenario.",
+                    "type": "string",
+                    "example": "robot-runner"
+                },
                 "last_seen": {
                     "description": "LastSeen timestamp.",
                     "type": "string",
@@ -877,6 +3306,11 @@ const docTemplate = `{
                     "description": "Name of the rack.",
                     "type": "string",
                     "example": "rack-01"
+                },
+                "online": {
+                    "description": "Online reports whether a heartbeat arrived within registry.liveness_ttl.\nIt is presence, separate from Status: a suspended Rack can be online and\nan active one offline.",
+                    "type": "boolean",
+                    "example": true
                 },
                 "port": {
                     "description": "Port the Rack listens on.",
@@ -895,6 +3329,11 @@ const docTemplate = `{
                     "description": "Status of the rack (active, inactive, pending).",
                     "type": "string",
                     "example": "active"
+                },
+                "version": {
+                    "description": "Version of the Rack's binary.",
+                    "type": "string",
+                    "example": "v0.17.1"
                 }
             }
         },
@@ -923,6 +3362,188 @@ const docTemplate = `{
                 }
             }
         },
+        "api.RecordEntry": {
+            "type": "object",
+            "properties": {
+                "record": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
+                },
+                "record_raw": {
+                    "type": "string"
+                },
+                "seq": {
+                    "type": "integer"
+                },
+                "subject": {
+                    "type": "string"
+                },
+                "time": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.RecordWriteResponse": {
+            "type": "object",
+            "properties": {
+                "bytes": {
+                    "type": "integer"
+                },
+                "subject": {
+                    "type": "string"
+                }
+            }
+        },
+        "api.RecordsResponse": {
+            "type": "object",
+            "properties": {
+                "entries": {
+                    "description": "Entries are the matching records, oldest first.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.RecordEntry"
+                    }
+                },
+                "missing_ranges": {
+                    "description": "MissingRanges and MissingSequences report records retention removed\nbefore the sealer could read them. The response never hides these gaps.",
+                    "type": "integer"
+                },
+                "missing_sequences": {
+                    "type": "integer"
+                },
+                "seals": {
+                    "description": "Seals is how many seals the answer was built from, so a caller can tell\nan empty range from an empty chain.",
+                    "type": "integer"
+                },
+                "truncated": {
+                    "description": "Truncated reports that the request hit its limit and matching entries\nwere left out: the later ones, or the earlier ones with latest=true.",
+                    "type": "boolean"
+                }
+            }
+        },
+        "api.RecordsVerifyResponse": {
+            "type": "object",
+            "properties": {
+                "entries": {
+                    "type": "integer"
+                },
+                "first_seq": {
+                    "type": "integer"
+                },
+                "last_seq": {
+                    "type": "integer"
+                },
+                "missing_ranges": {
+                    "type": "integer"
+                },
+                "missing_sequences": {
+                    "type": "integer"
+                },
+                "seals": {
+                    "type": "integer"
+                },
+                "signers": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "sink_head_index": {
+                    "description": "SinkHeadIndex is the newest seal the sink holds, when the sink was read\nand matches the trail. Zero means no sink was read.",
+                    "type": "integer"
+                }
+            }
+        },
+        "api.RegistryListing": {
+            "type": "object",
+            "properties": {
+                "active": {
+                    "description": "Active is the active-scenario pointer, or null when no scenario is active.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/api.ActivePointer"
+                        }
+                    ]
+                },
+                "nodes": {
+                    "description": "Nodes are the Mixers, Racks, Snakes and other nodes that enrolled.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/registry.Entity"
+                    }
+                },
+                "problems": {
+                    "description": "Problems names each part that could not be read. The other parts are\nstill listed.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "scenario": {
+                    "description": "Scenario are the entities of the scenarios this Mixer registered:\nthe scenario, its gears, their ports and the wires.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/registry.Entity"
+                    }
+                }
+            }
+        },
+        "api.RetireRequest": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "example": "sends DE 39 as 05 on approvals"
+                }
+            }
+        },
+        "api.RetireResponse": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "example": "scenario"
+                },
+                "name": {
+                    "type": "string",
+                    "example": "payment-switch"
+                },
+                "retired": {
+                    "$ref": "#/definitions/manager.Retirement"
+                },
+                "tag": {
+                    "type": "string",
+                    "example": "v1.2.0"
+                },
+                "urn": {
+                    "type": "string",
+                    "example": "payment-switch:v1.2.0"
+                }
+            }
+        },
+        "api.ScenarioActivated": {
+            "type": "object",
+            "properties": {
+                "hash": {
+                    "type": "string",
+                    "example": "5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb"
+                },
+                "name": {
+                    "type": "string",
+                    "example": "payment-switch"
+                },
+                "status": {
+                    "type": "string",
+                    "example": "active"
+                },
+                "urn": {
+                    "type": "string",
+                    "example": "payment-switch:v1.0.0"
+                }
+            }
+        },
         "api.ScenarioImportResponse": {
             "type": "object",
             "properties": {
@@ -938,6 +3559,151 @@ const docTemplate = `{
                 }
             }
         },
+        "api.ScenarioIssue": {
+            "type": "object",
+            "properties": {
+                "line": {
+                    "description": "Line of the document the issue is about, from 1; 0 when it is about the whole.",
+                    "type": "integer",
+                    "example": 12
+                },
+                "message": {
+                    "type": "string",
+                    "example": "wire \"a.out\": target gear \"b\" is not defined"
+                },
+                "severity": {
+                    "type": "string",
+                    "enum": [
+                        "error",
+                        "warning"
+                    ],
+                    "example": "error"
+                }
+            }
+        },
+        "api.ScenarioSummary": {
+            "type": "object",
+            "properties": {
+                "active": {
+                    "description": "Active is set on the version that the Mixer runs as its active scenario.",
+                    "type": "boolean",
+                    "example": true
+                },
+                "hash": {
+                    "type": "string",
+                    "example": "5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb"
+                },
+                "imported_at": {
+                    "type": "string",
+                    "example": "2026-12-08T12:00:00Z"
+                },
+                "latest": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "name": {
+                    "type": "string",
+                    "example": "payment-switch"
+                },
+                "retired": {
+                    "description": "Retired is set on a version an operator withdrew: it is not activated\nuntil it is restored.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/manager.Retirement"
+                        }
+                    ]
+                },
+                "size": {
+                    "type": "integer",
+                    "example": 2048
+                },
+                "tag": {
+                    "type": "string",
+                    "example": "v1.0.0"
+                },
+                "urn": {
+                    "type": "string",
+                    "example": "payment-switch:v1.0.0"
+                }
+            }
+        },
+        "api.ScenarioUploaded": {
+            "type": "object",
+            "properties": {
+                "hash": {
+                    "type": "string",
+                    "example": "5dd8f432c33bc7a61f4cd49c8933e34a94f5586f60b878e99cdb51314ef6eacb"
+                },
+                "name": {
+                    "type": "string",
+                    "example": "payment-switch"
+                },
+                "tag": {
+                    "type": "string",
+                    "example": "v1.0.0"
+                },
+                "urn": {
+                    "type": "string",
+                    "example": "payment-switch:v1.0.0"
+                }
+            }
+        },
+        "api.ScenarioValidation": {
+            "type": "object",
+            "properties": {
+                "issues": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.ScenarioIssue"
+                    }
+                },
+                "name": {
+                    "description": "Name and Tag are what an upload would file the document under.",
+                    "type": "string",
+                    "example": "payment-switch"
+                },
+                "tag": {
+                    "type": "string",
+                    "example": "v1.0.1"
+                },
+                "valid": {
+                    "description": "Valid reports that no issue is an error: the upload would accept it.",
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "api.Scope": {
+            "type": "string",
+            "enum": [
+                "write",
+                "read"
+            ],
+            "x-enum-varnames": [
+                "ScopeWrite",
+                "ScopeRead"
+            ]
+        },
+        "api.SessionStatus": {
+            "type": "object",
+            "properties": {
+                "active": {
+                    "type": "boolean"
+                },
+                "scope": {
+                    "description": "Scope is \"read\" or \"write\", and is absent when there is no session.",
+                    "enum": [
+                        "read",
+                        "write"
+                    ],
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/api.Scope"
+                        }
+                    ]
+                }
+            }
+        },
         "api.SimControlArgs": {
             "type": "object",
             "properties": {
@@ -950,11 +3716,21 @@ const docTemplate = `{
                 "over": {
                     "type": "string"
                 },
+                "run_id": {
+                    "description": "RunID names the run that a start opens, for a gear that controls runs\n(sim_load): it is used instead of the run id the gear is configured with,\nso every start is a run of its own. Letters, digits, \"-\" and \"_\", at most 64.",
+                    "type": "string",
+                    "example": "smoke-20261209-1"
+                },
                 "seed": {
                     "type": "integer"
                 },
                 "shape": {
                     "type": "string"
+                },
+                "test_case": {
+                    "description": "TestCase names the test case a start runs, instead of the active one of\nthe gear's configuration.",
+                    "type": "string",
+                    "example": "smoke"
                 },
                 "to": {
                     "type": "number"
@@ -964,13 +3740,35 @@ const docTemplate = `{
                 }
             }
         },
+        "api.SpecIssue": {
+            "type": "object",
+            "properties": {
+                "line": {
+                    "description": "Line of the document the issue is about, from 1; 0 when it is about the whole.",
+                    "type": "integer",
+                    "example": 12
+                },
+                "message": {
+                    "type": "string",
+                    "example": "field 2: unknown type \"llvar\""
+                },
+                "severity": {
+                    "type": "string",
+                    "enum": [
+                        "error",
+                        "warning"
+                    ],
+                    "example": "error"
+                }
+            }
+        },
         "api.SpecSummary": {
             "type": "object",
             "properties": {
                 "doc": {
                     "description": "Doc is where this version's protocol reference is served.",
                     "type": "string",
-                    "example": "/api/v1/specs/iso8583-v87-ascii/v3.0.0/doc"
+                    "example": "/api/v1/specs/iso8583-v87-ascii/v3.1.2/doc"
                 },
                 "hash": {
                     "type": "string",
@@ -980,6 +3778,11 @@ const docTemplate = `{
                     "description": "ImportedAt is absent for anything filed before the store kept dates.",
                     "type": "string",
                     "example": "2026-09-06T18:47:26Z"
+                },
+                "kind": {
+                    "description": "Kind is what the Mixer reads the document as, from its header: iso8583,\niso20022, translation, or data (lookup records). It is there whether or\nnot the document declares a protocol.",
+                    "type": "string",
+                    "example": "iso8583"
                 },
                 "latest": {
                     "description": "Latest reports whether a reference without a tag resolves here.",
@@ -995,6 +3798,14 @@ const docTemplate = `{
                     "type": "string",
                     "example": "iso8583"
                 },
+                "retired": {
+                    "description": "Retired is set on a version an operator withdrew from new work.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/manager.Retirement"
+                        }
+                    ]
+                },
                 "size": {
                     "description": "Size of the stored document in bytes.",
                     "type": "integer",
@@ -1002,7 +3813,7 @@ const docTemplate = `{
                 },
                 "tag": {
                     "type": "string",
-                    "example": "v3.0.0"
+                    "example": "v3.1.2"
                 },
                 "title": {
                     "description": "Title is the human name the document declares, which is not the reference\nit is filed under.",
@@ -1011,7 +3822,7 @@ const docTemplate = `{
                 },
                 "urn": {
                     "type": "string",
-                    "example": "iso8583-v87-ascii:v3.0.0"
+                    "example": "iso8583-v87-ascii:v3.1.2"
                 }
             }
         },
@@ -1041,6 +3852,256 @@ const docTemplate = `{
                 }
             }
         },
+        "api.SpecValidation": {
+            "type": "object",
+            "properties": {
+                "issues": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.SpecIssue"
+                    }
+                },
+                "kind": {
+                    "description": "Kind is what the document would be filed as: iso8583, iso20022,\ntranslation, or data. Empty when the document does not validate.",
+                    "type": "string",
+                    "enum": [
+                        "iso8583",
+                        "iso20022",
+                        "translation",
+                        "data"
+                    ],
+                    "example": "iso8583"
+                },
+                "name": {
+                    "description": "Name and Tag are what an upload would file the document under.",
+                    "type": "string",
+                    "example": "iso8583-v87-ascii"
+                },
+                "tag": {
+                    "type": "string",
+                    "example": "v3.1.2"
+                },
+                "valid": {
+                    "description": "Valid reports that no issue is an error: the upload would accept it.",
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "api.StoreKindStats": {
+            "type": "object",
+            "properties": {
+                "bytes": {
+                    "description": "Bytes is the size of the stored objects. An object stored before the\nstore kept sizes counts as zero.",
+                    "type": "integer",
+                    "example": 98304
+                },
+                "error": {
+                    "description": "Error says why this kind could not be read. The other kinds are still\ncounted.",
+                    "type": "string"
+                },
+                "kind": {
+                    "description": "Kind is spec, scenario or wasm.",
+                    "type": "string",
+                    "example": "spec"
+                },
+                "names": {
+                    "description": "Names is the number of distinct names. A Wasm module has no name, so\nfor wasm it is the number of modules.",
+                    "type": "integer",
+                    "example": 3
+                },
+                "versions": {
+                    "description": "Versions is the number of stored objects.",
+                    "type": "integer",
+                    "example": 5
+                }
+            }
+        },
+        "api.StoreStats": {
+            "type": "object",
+            "properties": {
+                "kinds": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.StoreKindStats"
+                    }
+                }
+            }
+        },
+        "api.TapHistogramBucket": {
+            "type": "object",
+            "properties": {
+                "at": {
+                    "type": "string",
+                    "example": "2026-12-20T16:42:00Z"
+                },
+                "count": {
+                    "type": "integer",
+                    "example": 118
+                }
+            }
+        },
+        "api.TapHistogramResponse": {
+            "type": "object",
+            "properties": {
+                "buckets": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.TapHistogramBucket"
+                    }
+                },
+                "interval": {
+                    "type": "string",
+                    "example": "1m0s"
+                },
+                "total": {
+                    "type": "integer",
+                    "example": 1250
+                }
+            }
+        },
+        "api.TapOpenRequest": {
+            "type": "object",
+            "properties": {
+                "clear": {
+                    "description": "Clear asks for values that are not masked. The Rack refuses it unless\nits rack.tap.allow_clear is on. Absent, a renewal leaves the tap clear\nor masked as it is, and a new tap is masked.",
+                    "type": "boolean",
+                    "example": false
+                },
+                "keep": {
+                    "description": "Keep is how long the Mixer keeps each record of the tap. Empty leaves\nthe keep of an open tap as it is, and a new tap keeps nothing. \"0s\"\nstops the keep. The Mixer caps it at tap.store.max_keep, and refuses it\nwhen tap.store.enabled is off. The records are kept masked unless\ntap.store.keep_clear is on.",
+                    "type": "string",
+                    "example": "1h"
+                },
+                "ttl": {
+                    "description": "TTL is how long the tap lives without a renewal. Empty takes api.tap_ttl.\nThe Rack caps it at its rack.tap.max_ttl.",
+                    "type": "string",
+                    "example": "2m"
+                },
+                "viewer": {
+                    "description": "Viewer names who holds the tap open, so the Rack counts the viewers of\na port and a close that names one ends only its part. At most 64\ncharacters.",
+                    "type": "string",
+                    "example": "studio-3f2a"
+                }
+            }
+        },
+        "api.TapPurgeResponse": {
+            "type": "object",
+            "properties": {
+                "rows": {
+                    "description": "Rows is how many records the purge removed, expired ones included.",
+                    "type": "integer",
+                    "example": 1250
+                }
+            }
+        },
+        "api.TapRecordsResponse": {
+            "type": "object",
+            "properties": {
+                "records": {
+                    "description": "Records are the records as the Rack published them, newest first unless\nthe request asks for the oldest first.",
+                    "type": "array",
+                    "items": {
+                        "type": "object"
+                    }
+                },
+                "total": {
+                    "description": "Total is how many records match, before limit and offset.",
+                    "type": "integer",
+                    "example": 1250
+                }
+            }
+        },
+        "api.TapRefusal": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "description": "Code is one of bad_request, unknown_rack, unknown_gear, unknown_port,\nclear_not_allowed, keep_not_allowed.",
+                    "type": "string",
+                    "example": "unknown_port"
+                },
+                "error": {
+                    "type": "string",
+                    "example": "gear \"router\" has no port \"reply\""
+                }
+            }
+        },
+        "api.TapResponse": {
+            "type": "object",
+            "properties": {
+                "rack": {
+                    "description": "Rack is the name of the Rack that answered.",
+                    "type": "string",
+                    "example": "rack-01"
+                },
+                "subject": {
+                    "description": "Subject is where the records of the opened tap arrive. Empty for a list\nand for a close.",
+                    "type": "string",
+                    "example": "flux.tap.rack-01.decode-request.in"
+                },
+                "taps": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/tap.Open"
+                    }
+                }
+            }
+        },
+        "api.TapStoragePort": {
+            "type": "object",
+            "properties": {
+                "bytes": {
+                    "type": "integer",
+                    "example": 482113
+                },
+                "files": {
+                    "type": "integer",
+                    "example": 12
+                },
+                "gear": {
+                    "type": "string",
+                    "example": "encode-request"
+                },
+                "newest": {
+                    "type": "string"
+                },
+                "oldest": {
+                    "type": "string"
+                },
+                "port": {
+                    "type": "string",
+                    "example": "out"
+                },
+                "rack": {
+                    "type": "string",
+                    "example": "rack-switch"
+                },
+                "rows": {
+                    "description": "Rows counts the records that have not expired.",
+                    "type": "integer",
+                    "example": 1250
+                }
+            }
+        },
+        "api.TapStorageResponse": {
+            "type": "object",
+            "properties": {
+                "max_keep": {
+                    "type": "string",
+                    "example": "24h"
+                },
+                "max_rows": {
+                    "type": "integer",
+                    "example": 1000000
+                },
+                "ports": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/api.TapStoragePort"
+                    }
+                }
+            }
+        },
         "api.TopologyStatusResponse": {
             "type": "object",
             "properties": {
@@ -1066,6 +4127,158 @@ const docTemplate = `{
                 }
             }
         },
+        "calm.Architecture": {
+            "type": "object",
+            "properties": {
+                "$schema": {
+                    "type": "string"
+                },
+                "description": {
+                    "type": "string"
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "name": {
+                    "type": "string"
+                },
+                "nodes": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/calm.Node"
+                    }
+                },
+                "relationships": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/calm.Relationship"
+                    }
+                },
+                "unique-id": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.Connects": {
+            "type": "object",
+            "properties": {
+                "destination": {
+                    "$ref": "#/definitions/calm.NodeRef"
+                },
+                "source": {
+                    "$ref": "#/definitions/calm.NodeRef"
+                }
+            }
+        },
+        "calm.Container": {
+            "type": "object",
+            "properties": {
+                "container": {
+                    "type": "string"
+                },
+                "nodes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "calm.Node": {
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string"
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "name": {
+                    "type": "string"
+                },
+                "node-type": {
+                    "type": "string"
+                },
+                "unique-id": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.NodeRef": {
+            "type": "object",
+            "properties": {
+                "node": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.Relationship": {
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string"
+                },
+                "metadata": {
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "protocol": {
+                    "type": "string"
+                },
+                "relationship-type": {
+                    "$ref": "#/definitions/calm.RelationshipType"
+                },
+                "unique-id": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.RelationshipType": {
+            "type": "object",
+            "properties": {
+                "composed-of": {
+                    "$ref": "#/definitions/calm.Container"
+                },
+                "connects": {
+                    "$ref": "#/definitions/calm.Connects"
+                },
+                "deployed-in": {
+                    "$ref": "#/definitions/calm.Container"
+                }
+            }
+        },
+        "catalog.TrustedKey": {
+            "type": "object",
+            "properties": {
+                "fingerprint": {
+                    "description": "Fingerprint is the SHA-256 of the public key, in hex.",
+                    "type": "string"
+                },
+                "revoked": {
+                    "type": "boolean"
+                },
+                "vendor": {
+                    "type": "string"
+                }
+            }
+        },
+        "catalog.WasmMetadata": {
+            "type": "object",
+            "properties": {
+                "hash": {
+                    "type": "string"
+                },
+                "size_bytes": {
+                    "type": "integer"
+                },
+                "status": {
+                    "description": "\"Trusted: VendorX\" or \"Untrusted\"",
+                    "type": "string"
+                }
+            }
+        },
         "config.ApiConfig": {
             "type": "object",
             "properties": {
@@ -1079,10 +4292,20 @@ const docTemplate = `{
                     "type": "boolean",
                     "example": false
                 },
+                "clientAddressHeader": {
+                    "description": "ClientAddressHeader names a request header that carries the address of\nthe client, such as X-Forwarded-For or CF-Connecting-IP, for the sign-in\nlimit per address. Set it only when a proxy in front of the Mixer sets\nthat header on every request: a client can send any header. Empty uses\nthe address of the connection.",
+                    "type": "string",
+                    "example": ""
+                },
                 "controlConfirmTimeout": {
                     "description": "ControlConfirmTimeout bounds how long a control-plane command (the\nsimulator start/stop/rate/reset endpoints) waits for a gear to\nacknowledge receiving it before the request answers that nobody is\nlistening, rather than the success a bare, unconfirmed publish would\nhave reported.",
                     "type": "string",
                     "example": "2s"
+                },
+                "maxReadSessions": {
+                    "description": "MaxReadSessions caps the read sessions that live at once, over every\nMixer that shares the session bucket. A sign-in past it is refused with\n503 until a session ends. Two sign-ins at the same moment can pass it\nby one. Sessions of the API token are not counted and never refused.\n0 sets no cap.",
+                    "type": "integer",
+                    "example": 0
                 },
                 "port": {
                     "description": "Port to listen on.",
@@ -1093,6 +4316,46 @@ const docTemplate = `{
                     "description": "ReadHeaderTimeout for the HTTP server.",
                     "type": "string",
                     "example": "3s"
+                },
+                "readSessionMaxRequests": {
+                    "description": "ReadSessionMaxRequests caps the requests that one read session has\nopen at once on a Mixer, the event streams of a console included. A\nrequest past it is refused with 429. 0 sets no cap.",
+                    "type": "integer",
+                    "example": 0
+                },
+                "sessionCookieSecure": {
+                    "description": "SessionCookieSecure decides when the session cookie carries the Secure\nflag, which keeps a browser from sending it over plain HTTP. \"auto\"\nsets it when the Mixer itself serves TLS. \"always\" sets it on every\nsession cookie: use it when a proxy in front of the Mixer ends TLS and\nreaches the Mixer over plain HTTP, or the cookie of every session\ntravels without the flag.",
+                    "type": "string",
+                    "example": "auto"
+                },
+                "sessionTTL": {
+                    "description": "SessionTTL is how long a browser session lasts. A session is made from\nthe auth token, once, and carried in a cookie, for the routes an\nextension serves to a browser (the event stream of a console cannot\nsend a header).",
+                    "type": "string",
+                    "example": "8h"
+                },
+                "signinLimit": {
+                    "description": "SigninLimit caps the sign-in attempts of POST /api/v1/session that this\nMixer takes in one api.signin_limit_interval, from every address\ntogether. Every attempt counts, with a right token or a wrong one. An\nattempt past it gets 429 and its token is not checked. The count is in\nthe memory of each Mixer: a cluster of three takes three times as many.\n0 sets no limit.",
+                    "type": "integer",
+                    "example": 60
+                },
+                "signinLimitInterval": {
+                    "description": "SigninLimitInterval is the window that the two sign-in limits count in.",
+                    "type": "string",
+                    "example": "1m"
+                },
+                "signinLimitPerAddress": {
+                    "description": "SigninLimitPerAddress caps the sign-in attempts from one source address\nin one api.signin_limit_interval. 0 sets no limit. Behind a proxy every\nattempt comes from the proxy's address unless api.client_address_header\nnames the header that carries the client's.",
+                    "type": "integer",
+                    "example": 10
+                },
+                "tapTTL": {
+                    "description": "TapTTL is the time to live of a tap when the request does not give one.\nThe Rack caps it at its own rack.tap.max_ttl.",
+                    "type": "string",
+                    "example": "2m"
+                },
+                "tapTimeout": {
+                    "description": "TapTimeout bounds how long a tap request waits for the Rack to answer.\nA Rack that does not answer in time gives 504.",
+                    "type": "string",
+                    "example": "2s"
                 },
                 "tlscertFile": {
                     "description": "TLSCertFile path to server certificate.",
@@ -1163,6 +4426,11 @@ const docTemplate = `{
                     "description": "PushDelay is the time to wait before pushing state to a newly enrolled Rack.",
                     "type": "string",
                     "example": "1s"
+                },
+                "pushTimeout": {
+                    "description": "PushTimeout bounds the push of the active scenario that follows an enrollment.",
+                    "type": "string",
+                    "example": "10s"
                 }
             }
         },
@@ -1191,6 +4459,11 @@ const docTemplate = `{
                 "debug": {
                     "description": "Hard-override for debug level",
                     "type": "boolean"
+                },
+                "errorGrace": {
+                    "description": "ErrorGrace is how long an error is written as a warning while the\nprocess settles: after it starts, after a connection it depends on comes\nback, and while it stops. A failure that lasts longer is an error. \"0s\"\nturns it off.",
+                    "type": "string",
+                    "example": "30s"
                 },
                 "filename": {
                     "type": "string",
@@ -1255,6 +4528,9 @@ const docTemplate = `{
                 "observability": {
                     "$ref": "#/definitions/config.ObservabilityConfig"
                 },
+                "record": {
+                    "$ref": "#/definitions/config.RecordConfig"
+                },
                 "registry": {
                     "$ref": "#/definitions/config.RegistryConfig"
                 },
@@ -1263,6 +4539,9 @@ const docTemplate = `{
                 },
                 "store": {
                     "$ref": "#/definitions/config.StoreConfig"
+                },
+                "tap": {
+                    "$ref": "#/definitions/config.TapConfig"
                 },
                 "telemetry": {
                     "$ref": "#/definitions/config.TelemetryConfig"
@@ -1275,12 +4554,27 @@ const docTemplate = `{
         "config.MixerSettings": {
             "type": "object",
             "properties": {
+                "followInterval": {
+                    "description": "FollowInterval is how often a Mixer that does not hold the write lease\nchecks the active-scenario pointer and reloads it when it changed.",
+                    "type": "string",
+                    "example": "5s"
+                },
+                "forwardTimeout": {
+                    "description": "ForwardTimeout bounds a control write forwarded to the lease holder. It\nmust cover a cross-site round trip plus the holder's own write.",
+                    "type": "string",
+                    "example": "5s"
+                },
                 "maxHops": {
                     "description": "Message Limits",
                     "type": "integer"
                 },
                 "maxPayloadSize": {
                     "type": "integer"
+                },
+                "queueGroup": {
+                    "description": "QueueGroup, when set, makes a Mixer's subscriptions a shared durable\nqueue group: exactly one member handles each message. It is turned on\nautomatically with the write lease, so several Mixers do not each\nprocess the same Hello. Empty keeps every Mixer subscribing alone.",
+                    "type": "string",
+                    "example": "fluxrig-mixers"
                 },
                 "scenarioWaitTimeout": {
                     "description": "ScenarioWaitTimeout is the time to wait for a rack to register when activating a scenario.",
@@ -1289,6 +4583,38 @@ const docTemplate = `{
                 },
                 "startupScenario": {
                     "description": "StartupScenario reference to the scenario to load on startup.",
+                    "type": "string"
+                },
+                "wireConsumerPruneInterval": {
+                    "description": "WireConsumerPruneInterval is how often the Mixer that holds the write\nlease deletes the consumers of Rack wires that the active scenario no\nlonger reads. \"0s\" turns it off: such a consumer then stays until its\ninactivity limit (the Rack's snake.wire_consumer_inactive_threshold).",
+                    "type": "string",
+                    "example": "1m"
+                }
+            }
+        },
+        "config.NATSStorageConfig": {
+            "type": "object",
+            "properties": {
+                "bucket": {
+                    "type": "string",
+                    "example": "fluxrig_telemetry"
+                }
+            }
+        },
+        "config.OTLPStorageConfig": {
+            "type": "object",
+            "properties": {
+                "cafile": {
+                    "description": "CAFile verifies the collector's certificate, when a public CA does not.",
+                    "type": "string"
+                },
+                "endpoint": {
+                    "description": "Endpoint is the collector's base URL; the paths /v1/logs, /v1/metrics\nand /v1/traces are added to it.",
+                    "type": "string",
+                    "example": "https://collector.example:4318"
+                },
+                "headersFile": {
+                    "description": "HeadersFile holds extra request headers, one \"Name: value\" per line,\nsuch as an authorization token.",
                     "type": "string"
                 }
             }
@@ -1308,6 +4634,14 @@ const docTemplate = `{
                     "description": "Enabled master switch for observability features.",
                     "type": "boolean",
                     "example": true
+                },
+                "storage": {
+                    "description": "Storage is where the Mixer keeps telemetry.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/config.StorageConfig"
+                        }
+                    ]
                 },
                 "tier": {
                     "description": "Tier selects the backend (embedded or standard).",
@@ -1345,6 +4679,11 @@ const docTemplate = `{
                 "cleanupTimeout": {
                     "type": "string"
                 },
+                "controlQueueSize": {
+                    "description": "ControlQueueSize is how many commands each gear holds before it reads them.\nA command that finds the queue full is dropped and logged.",
+                    "type": "integer",
+                    "example": 100
+                },
                 "convergenceTimeout": {
                     "type": "string"
                 },
@@ -1358,6 +4697,10 @@ const docTemplate = `{
                 "enrollmentTimeout": {
                     "type": "string"
                 },
+                "handlerStopWait": {
+                    "type": "string",
+                    "example": "5s"
+                },
                 "handshakeInterval": {
                     "type": "string"
                 },
@@ -1367,6 +4710,11 @@ const docTemplate = `{
                 "ip": {
                     "type": "string",
                     "example": "10.0.0.5"
+                },
+                "kind": {
+                    "description": "Kind is empty for a Rack. A node of another kind enrolls with it, runs\nno scenario, and runs the code this binary registers for the kind once\nits enrollment is active. \"robot-runner\" is the only other kind.",
+                    "type": "string",
+                    "example": "robot-runner"
                 },
                 "laneQueueSize": {
                     "description": "LaneQueueSize is how many messages each wire inside the Rack can hold in memory\nbetween the gear that emits and the gear that consumes. LaneSendTimeout is how\nlong an emitting gear waits for room in a full queue before it gets an error.",
@@ -1409,6 +4757,124 @@ const docTemplate = `{
                     "description": "OutboxOrder is the drain order: \"subject\" (default) never forwards an\nemission ahead of an older one on the same subject, and \"none\" forwards\nwhatever the bus takes as it takes it.",
                     "type": "string",
                     "example": "subject"
+                },
+                "stopQuiesceTimeout": {
+                    "description": "StopQuiesceTimeout bounds how long a scenario reload or a shutdown waits for\nthe hot lane to empty before it stops the gears. HandlerStopWait bounds how\nlong removing a wire waits for a handler that is still running.",
+                    "type": "string",
+                    "example": "5s"
+                },
+                "tap": {
+                    "description": "Tap bounds the taps of this Rack: copies of the messages of one gear,\nmade while somebody looks.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/config.TapSettings"
+                        }
+                    ]
+                }
+            }
+        },
+        "config.RecordConfig": {
+            "type": "object",
+            "properties": {
+                "emitControlPlane": {
+                    "description": "EmitControlPlane writes a record for each control-plane change the Mixer\nmakes: scenario upload, import and activation; Rack approval, suspension,\nactivation and removal; spec and Wasm imports and Wasm key trust; taps\nopened and closed; and the commands of a load run.",
+                    "type": "boolean",
+                    "example": true
+                },
+                "enabled": {
+                    "description": "Enabled turns the trail on. Off by default: a deployment that does not\naudit pays for no stream.",
+                    "type": "boolean",
+                    "example": false
+                },
+                "maxAge": {
+                    "description": "MaxAge is the retention of the raw records. The seal carries its\nentries, so this bounds only what is read before sealing; the chain\nkeeps the trail. Set it well above the seal interval.",
+                    "type": "string",
+                    "example": "2160h"
+                },
+                "maxBytes": {
+                    "description": "MaxBytes bounds the raw stream on disk.",
+                    "type": "integer",
+                    "example": 1073741824
+                },
+                "queryMaxBytes": {
+                    "description": "QueryMaxBytes bounds the payload bytes one API query or export keeps in\nmemory. This also limits the output if each record is near max_payload.",
+                    "type": "integer",
+                    "example": 67108864
+                },
+                "queryMaxEntries": {
+                    "description": "QueryMaxEntries bounds the number of matching entries one API query or\nexport keeps in memory after it verifies the chain.",
+                    "type": "integer",
+                    "example": 10000
+                },
+                "sealInterval": {
+                    "description": "SealInterval is how often the holder appends a seal.",
+                    "type": "string",
+                    "example": "60s"
+                },
+                "sealMaxBytes": {
+                    "description": "SealMaxBytes bounds one seal, so a seal never exceeds the largest\npayload the bus takes.",
+                    "type": "integer",
+                    "example": 1048576
+                },
+                "sealMaxEntries": {
+                    "description": "SealMaxEntries bounds one seal by count.",
+                    "type": "integer",
+                    "example": 1000
+                },
+                "sealStream": {
+                    "description": "SealStream is the stream of sealed batches.",
+                    "type": "string",
+                    "example": "flux-record-seals"
+                },
+                "sealSubject": {
+                    "description": "SealSubject is the subject of a seal inside its stream. It must sit\noutside record.subjects: NATS refuses two streams whose subjects overlap.",
+                    "type": "string",
+                    "example": "flux.record-seal"
+                },
+                "signingKeyFile": {
+                    "description": "SigningKeyFile is the Ed25519 key the issuer signs seals with, mounted as\na secret. It is not the cluster key: that one identifies the control\nplane, and a signature made with it would let a Rack sign a seal.",
+                    "type": "string",
+                    "example": "/etc/fluxrig/record.key"
+                },
+                "sink": {
+                    "description": "Sink copies each seal to observability.storage. Its backend may be local\nDuckDB, s3, nats or otlp. \"none\" keeps the chain only in the bus. A local\ncopy is per Mixer. Use s3, nats or otlp for a copy outside the Mixer.",
+                    "type": "string",
+                    "example": "none"
+                },
+                "sinkHosts": {
+                    "description": "SinkHosts lists the hosts a remote sink may reach: the host of the S3\nendpoint, or of the OTLP collector. The list is per environment. A local,\nDuckDB or NATS sink runs inside the Mixer's perimeter and needs no entry.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "s3.internal.example"
+                    ]
+                },
+                "sinkPrefix": {
+                    "description": "SinkPrefix is the key prefix of a seal in the bucket.",
+                    "type": "string",
+                    "example": "records"
+                },
+                "stream": {
+                    "description": "Stream is the raw stream. Producers write to its subjects directly.",
+                    "type": "string",
+                    "example": "flux-record"
+                },
+                "subjects": {
+                    "description": "Subjects are the subjects of the raw stream.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "example": [
+                        "flux.record.\u003e"
+                    ]
+                },
+                "trustedSignersFile": {
+                    "description": "TrustedSignersFile is a newline-separated list of trusted Ed25519 public\nkeys in hex. Keep old keys in this file after rotation so earlier seals\nremain verifiable. Every Mixer must use the same file.",
+                    "type": "string",
+                    "example": "/etc/fluxrig/record-trusted-signers.txt"
                 }
             }
         },
@@ -1419,6 +4885,26 @@ const docTemplate = `{
                     "description": "Bucket names the registry bucket.",
                     "type": "string",
                     "example": "fluxrig_registry"
+                },
+                "leaseBucket": {
+                    "description": "LeaseBucket names the bucket that holds the lease. It must differ from\nthe registry and liveness buckets.",
+                    "type": "string",
+                    "example": "fluxrig_lease"
+                },
+                "leaseEnabled": {
+                    "description": "LeaseEnabled turns on the write lease: one Mixer holds it and does\nevery control-plane write, so several Mixers never write the registry\nat once. Off by default, which keeps a single Mixer exactly as it was.",
+                    "type": "boolean",
+                    "example": false
+                },
+                "leaseRenew": {
+                    "description": "LeaseRenew is how often the holder renews. It must be well under\nLeaseTTL so an ordinary slow write does not lapse the lease.",
+                    "type": "string",
+                    "example": "10s"
+                },
+                "leaseTTL": {
+                    "description": "LeaseTTL is the lease duration: the bucket's max age, and how long a\nholder may go without a successful renew before it stops writing. Sized\nagainst the slowest election at cross-site latency.",
+                    "type": "string",
+                    "example": "30s"
                 },
                 "livenessBucket": {
                     "description": "LivenessBucket names the presence bucket.",
@@ -1444,6 +4930,21 @@ const docTemplate = `{
                     "description": "Replicas is the replica count of both buckets. A single Mixer holds one\nreplica, so a value above 1 needs as many JetStream servers.",
                     "type": "integer",
                     "example": 1
+                },
+                "sessionBucket": {
+                    "description": "SessionBucket names the bucket of the browser sessions. Every Mixer\nthat uses the same bus reads the sessions there, so a session started\non one Mixer is accepted by the others and outlives a restart. Its max\nage is api.session_ttl.",
+                    "type": "string",
+                    "example": "fluxrig_sessions"
+                },
+                "specBucket": {
+                    "description": "SpecBucket names the bucket that holds the shared spec store. It is\nused with the lease on: every Mixer of the cluster reads and imports\nspecs there. A single Mixer keeps its local store.",
+                    "type": "string",
+                    "example": "fluxrig_specs"
+                },
+                "specMaxSize": {
+                    "description": "SpecMaxSize is the largest spec in bytes the shared store accepts. It\nis the spec bucket's max value size, so it must not exceed the Snake's\nmax_payload (1 MiB by default).",
+                    "type": "integer",
+                    "example": 1048576
                 },
                 "sweepInterval": {
                     "description": "SweepInterval is how often the Mixer repairs what a crash between two\nregistry writes left behind. It also sweeps once at startup.",
@@ -1472,13 +4973,64 @@ const docTemplate = `{
                 }
             }
         },
+        "config.S3StorageConfig": {
+            "type": "object",
+            "properties": {
+                "accessKeyFile": {
+                    "description": "AccessKeyFile and SecretKeyFile hold the credentials. Empty reads\nAWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.",
+                    "type": "string"
+                },
+                "bucket": {
+                    "type": "string",
+                    "example": "fluxrig-telemetry"
+                },
+                "cafile": {
+                    "description": "CAFile verifies the service's certificate, when a public CA does not.",
+                    "type": "string"
+                },
+                "endpoint": {
+                    "description": "Endpoint is the host and port of the service, without a scheme.",
+                    "type": "string",
+                    "example": "s3.amazonaws.com"
+                },
+                "plaintext": {
+                    "description": "Plaintext talks HTTP instead of HTTPS. Development only.",
+                    "type": "boolean",
+                    "example": false
+                },
+                "prefix": {
+                    "description": "Prefix is put before every object name.",
+                    "type": "string",
+                    "example": "telemetry"
+                },
+                "region": {
+                    "type": "string",
+                    "example": "us-east-1"
+                },
+                "secretKeyFile": {
+                    "type": "string"
+                }
+            }
+        },
         "config.SnakeConfig": {
             "type": "object",
             "properties": {
+                "ackWait": {
+                    "description": "AckWait is how long a consumer of the guaranteed lane, and a durable\none, waits for a message's acknowledgement before it delivers it again.\nA message sent through a NATS server that died arrives that late. It\nmust be longer than OperationTimeout, which bounds the processing of a\nmessage by a gear: shorter, a slow gear gets each message twice.",
+                    "type": "string",
+                    "example": "10s"
+                },
                 "allowNonTLS": {
                     "description": "AllowNonTLS lets a plaintext client connect alongside a TLS one once\nTLSCertFile/TLSKeyFile are set. Mixer-side only: false by default, so\nconfiguring TLS actually requires it instead of just offering it.",
                     "type": "boolean",
                     "example": false
+                },
+                "clientCertFile": {
+                    "description": "ClientCertFile and ClientKeyFile are the certificate this client presents\nto NATS. CredentialsFile is a NATS credentials file, with the permissions\nof this client.",
+                    "type": "string"
+                },
+                "clientKeyFile": {
+                    "type": "string"
                 },
                 "clusterName": {
                     "description": "ClusterName is the JetStream domain the embedded server reports. It is\nalso what a client uses to reach a domain-scoped server.",
@@ -1489,9 +5041,22 @@ const docTemplate = `{
                     "type": "string",
                     "example": "10s"
                 },
+                "consumerMissedHeartbeats": {
+                    "description": "ConsumerMissedHeartbeats is how many heartbeats in a row the consumer\nof a subscription may miss before the Rack replaces it, while the\ncluster still lists it or cannot answer. A heartbeat is due every\noperation_timeout. Rack-side only.",
+                    "type": "integer",
+                    "example": 2
+                },
+                "consumerReplicas": {
+                    "description": "ConsumerReplicas is the replica count of the consumer behind each\nacknowledged subscription (a guaranteed-lane wire, a scenario push).\n0 takes the stream's replica count, so in a cluster the consumer\nsurvives the loss or the partition of a Mixer. 1 keeps one replica,\nlighter on the Mixers. Rack-side only.",
+                    "type": "integer",
+                    "example": 0
+                },
                 "convergenceDelay": {
                     "type": "string",
                     "example": "100ms"
+                },
+                "credentialsFile": {
+                    "type": "string"
                 },
                 "dlqenabled": {
                     "description": "DLQEnabled routes unprocessable messages (decode failure, validation\nfailure, or a handler that failed on every redelivery) to the dead\nletter stream instead of dropping them with only a log line. Off keeps\nthe previous behavior: log and discard.",
@@ -1516,6 +5081,30 @@ const docTemplate = `{
                 "domain": {
                     "type": "string",
                     "example": "flux"
+                },
+                "eventsMaxAge": {
+                    "description": "EventsMaxAge and EventsMaxBytes bound the stream of durable events. A\nreader that was down longer than the age has lost what it missed.\nMixer-side only.",
+                    "type": "string",
+                    "example": "1h"
+                },
+                "eventsMaxBytes": {
+                    "type": "integer",
+                    "example": 268435456
+                },
+                "external": {
+                    "description": "External means that url names a NATS cluster the operator runs. A Mixer\nstarts no embedded server, and several Mixers on one cluster give HA. A\nclient verifies the host of the URL and not the domain, on a Mixer and on\na Rack.",
+                    "type": "boolean",
+                    "example": false
+                },
+                "failoverAfter": {
+                    "description": "FailoverAfter is how many JetStream publishes in a row may find no\nstream (a timeout or no responders) before a Rack drops its Mixer and\nreconnects to another one in snake.url. A Mixer cut off from its cluster\nkeeps the Rack's connection open while every publish through it fails.\n0 disables it. Rack-side only.",
+                    "type": "integer",
+                    "example": 2
+                },
+                "formTimeout": {
+                    "description": "FormTimeout is how long a Mixer on an external NATS waits for it to\nanswer, and for a replicated stream to become placeable, before it gives\nup starting. Generous by default: an operator restarting a NATS cluster\nbrings its servers up one after another.",
+                    "type": "string",
+                    "example": "2m"
                 },
                 "inactiveThreshold": {
                     "type": "string",
@@ -1545,6 +5134,10 @@ const docTemplate = `{
                     "type": "string",
                     "example": "0s"
                 },
+                "maxPingsOut": {
+                    "type": "integer",
+                    "example": 3
+                },
                 "offlineRetryInterval": {
                     "type": "string",
                     "example": "5s"
@@ -1557,6 +5150,11 @@ const docTemplate = `{
                     "type": "string",
                     "example": "5s"
                 },
+                "pingInterval": {
+                    "description": "PingInterval and MaxPingsOut decide how fast a client of NATS, a Mixer\nor a Rack, notices a server that went silent: after MaxPingsOut\nunanswered pings sent PingInterval apart it reconnects to another\nserver. A server that dies without closing its connections (a crash, a\ncut link) is noticed only so, and until then every request on the\nconnection times out.",
+                    "type": "string",
+                    "example": "5s"
+                },
                 "port": {
                     "type": "integer",
                     "example": 4222
@@ -1565,8 +5163,18 @@ const docTemplate = `{
                     "type": "string",
                     "example": "1s"
                 },
+                "replicas": {
+                    "description": "Replicas is how many copies of every stream and bucket the Mixer\nprovisions. The embedded server runs alone and holds one, so more than\n1 needs snake.external, on a NATS cluster with at least that many servers.",
+                    "type": "integer",
+                    "example": 1
+                },
                 "rootCAFile": {
                     "type": "string"
+                },
+                "startTimeout": {
+                    "description": "StartTimeout is how long the Mixer waits for its embedded server to\nopen its store and take connections. After an unclean stop the server\nrebuilds the index of each stream from its blocks, which takes longer\nas the store grows.",
+                    "type": "string",
+                    "example": "2m"
                 },
                 "storeCipher": {
                     "type": "string",
@@ -1630,6 +5238,55 @@ const docTemplate = `{
                 "url": {
                     "type": "string",
                     "example": "nats://localhost:4222"
+                },
+                "wireConsumerInactiveThreshold": {
+                    "description": "WireConsumerInactiveThreshold is how long the durable consumer of one\nwire of a Rack stays on the server with no Rack reading it. The Rack\nsets it when it creates the consumer. \"0s\" takes the stream's maximum\nage (stream_max_age). Rack-side only.",
+                    "type": "string",
+                    "example": "0s"
+                }
+            }
+        },
+        "config.StorageConfig": {
+            "type": "object",
+            "properties": {
+                "batchInterval": {
+                    "description": "BatchInterval is how often the lease holder commits a batch: it writes\none file of each kind to s3 or nats, or sends one export to otlp. The\nother Mixers see the telemetry up to the last batch. Each Mixer keeps\nthe files it writes or fetches for a query under store.dir/telemetry,\nunder the same retention as local files.",
+                    "type": "string",
+                    "example": "15s"
+                },
+                "commitTimeout": {
+                    "description": "CommitTimeout bounds one upload or export of a batch. A batch that does\nnot make it is tried again, and stays unconfirmed until it does.",
+                    "type": "string",
+                    "example": "30s"
+                },
+                "compact": {
+                    "description": "Compact merges, on the lease holder, the files of each hour of s3 or\nnats into one file per kind, once no batch of the hour can change.\nTurn it on only after every Mixer runs a version that reads merged\nfiles: an older one counts the records of a merged hour twice.",
+                    "type": "boolean",
+                    "example": false
+                },
+                "compactInterval": {
+                    "description": "CompactInterval is how often the holder looks for hours to merge.",
+                    "type": "string",
+                    "example": "10m"
+                },
+                "nats": {
+                    "$ref": "#/definitions/config.NATSStorageConfig"
+                },
+                "otlp": {
+                    "$ref": "#/definitions/config.OTLPStorageConfig"
+                },
+                "s3": {
+                    "description": "S3, NATS and OTLP configure their type.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/config.S3StorageConfig"
+                        }
+                    ]
+                },
+                "type": {
+                    "description": "Type is local, s3, nats or otlp.",
+                    "type": "string",
+                    "example": "local"
                 }
             }
         },
@@ -1651,6 +5308,99 @@ const docTemplate = `{
                 "walmaxSizeMB": {
                     "type": "integer",
                     "example": 500
+                }
+            }
+        },
+        "config.TapConfig": {
+            "type": "object",
+            "properties": {
+                "store": {
+                    "$ref": "#/definitions/config.TapStoreConfig"
+                }
+            }
+        },
+        "config.TapSettings": {
+            "type": "object",
+            "properties": {
+                "allowClear": {
+                    "description": "AllowClear lets a tap carry values that are not masked. Off by default.\nTurn it on only on a Rack that handles synthetic data: the Mixer can ask\nfor a clear tap, but only this setting allows it.",
+                    "type": "boolean",
+                    "example": false
+                },
+                "maxPending": {
+                    "description": "MaxPending caps the tapped requests that wait for a reply.",
+                    "type": "integer",
+                    "example": 10000
+                },
+                "maxRate": {
+                    "description": "MaxRate is how many records one tap publishes per second. Over it, the\nRack drops records and says how many in the next one.",
+                    "type": "integer",
+                    "example": 200
+                },
+                "maxRecordBytes": {
+                    "description": "MaxRecordBytes caps the size of one record. A bigger record loses the\nCBOR bytes of its envelope, then its raw frame, then its envelope, then\nits fields.",
+                    "type": "integer",
+                    "example": 65536
+                },
+                "maxTTL": {
+                    "description": "MaxTTL caps the time to live of a tap. A tap that nobody renews stops.",
+                    "type": "string",
+                    "example": "10m"
+                },
+                "pairTTL": {
+                    "description": "PairTTL is how long a tapped request waits for its reply to pair with it.",
+                    "type": "string",
+                    "example": "60s"
+                }
+            }
+        },
+        "config.TapStoreConfig": {
+            "type": "object",
+            "properties": {
+                "batchInterval": {
+                    "description": "BatchInterval is how often the Mixer writes the records it read.",
+                    "type": "string",
+                    "example": "5s"
+                },
+                "enabled": {
+                    "description": "Enabled lets a tap ask for its records to be kept. Off, a keep is\nrefused and no stream is made.",
+                    "type": "boolean",
+                    "example": true
+                },
+                "keepClear": {
+                    "description": "KeepClear lets the records of a clear tap be kept clear. Off, they are\nkept masked, as a read session sees them.",
+                    "type": "boolean",
+                    "example": false
+                },
+                "maxBytes": {
+                    "description": "MaxBytes bounds the stream on disk.",
+                    "type": "integer",
+                    "example": 1073741824
+                },
+                "maxKeep": {
+                    "description": "MaxKeep is the longest keep a tap may ask for, and the age past which\nthe stream drops a record no Mixer wrote.",
+                    "type": "string",
+                    "example": "24h"
+                },
+                "maxPage": {
+                    "description": "MaxPage is the most records one read of the stored records returns.",
+                    "type": "integer",
+                    "example": 1000
+                },
+                "maxRows": {
+                    "description": "MaxRows is how many records are kept for each Rack. Past it, the\noldest records of that Rack go first.",
+                    "type": "integer",
+                    "example": 1000000
+                },
+                "stream": {
+                    "description": "Stream is the stream that captures the records to keep.",
+                    "type": "string",
+                    "example": "flux-tap-records"
+                },
+                "sweepInterval": {
+                    "description": "SweepInterval is how often the Mixer removes the records past their\nkeep, and the oldest records of a Rack over max_rows.",
+                    "type": "string",
+                    "example": "1m"
                 }
             }
         },
@@ -1717,6 +5467,125 @@ const docTemplate = `{
                 }
             }
         },
+        "gearctl.Gear": {
+            "type": "object",
+            "properties": {
+                "by": {
+                    "type": "string"
+                },
+                "error": {
+                    "description": "Error is why the last resume or restart left the gear paused.",
+                    "type": "string"
+                },
+                "gear": {
+                    "type": "string"
+                },
+                "inputs": {
+                    "description": "Inputs are the ports a message can be injected into.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "reason": {
+                    "type": "string"
+                },
+                "restarts": {
+                    "description": "Restarts counts the starts after the first, since the scenario applied.",
+                    "type": "integer"
+                },
+                "since": {
+                    "description": "Since, By and Reason say who paused it, when and why. Since is set for\na running gear that was resumed or restarted.",
+                    "type": "string"
+                },
+                "state": {
+                    "$ref": "#/definitions/gearctl.State"
+                },
+                "type": {
+                    "type": "string"
+                }
+            }
+        },
+        "gearctl.State": {
+            "type": "string",
+            "enum": [
+                "running",
+                "paused"
+            ],
+            "x-enum-varnames": [
+                "StateRunning",
+                "StatePaused"
+            ]
+        },
+        "manager.Retirement": {
+            "type": "object",
+            "properties": {
+                "at": {
+                    "type": "string"
+                },
+                "by": {
+                    "type": "string"
+                },
+                "reason": {
+                    "type": "string"
+                }
+            }
+        },
+        "registry.Entity": {
+            "type": "object",
+            "properties": {
+                "attributes": {
+                    "description": "Attributes are what the registry records beside the name: the kind of\na node, and for a scenario entity its gear type, ports, ends and\nscenario.",
+                    "type": "object",
+                    "additionalProperties": {}
+                },
+                "entity_id": {
+                    "type": "string"
+                },
+                "first_seen": {
+                    "type": "string"
+                },
+                "ip": {
+                    "type": "string"
+                },
+                "kind": {
+                    "description": "Kind is the kind a node declared when it enrolled, such as\nrobot-runner. Empty for a Rack and for the entities of a scenario.",
+                    "type": "string"
+                },
+                "last_seen": {
+                    "type": "string"
+                },
+                "machine_id": {
+                    "type": "string"
+                },
+                "mixer_id": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "online": {
+                    "description": "Online reports a heartbeat within the liveness TTL. Nodes only.",
+                    "type": "boolean"
+                },
+                "port": {
+                    "type": "integer"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "type": {
+                    "description": "Type names the kind of entity: MIXER, RACK, SNAKE, SCENARIO, GEAR,\nPORT_INPUT, PORT_OUTPUT or WIRE.",
+                    "type": "string"
+                },
+                "type_id": {
+                    "type": "integer"
+                },
+                "version": {
+                    "type": "string"
+                }
+            }
+        },
         "registry.GearSpec": {
             "type": "object",
             "properties": {
@@ -1740,6 +5609,13 @@ const docTemplate = `{
                     "type": "string",
                     "example": "100"
                 },
+                "labels": {
+                    "description": "Labels are free metadata. The runtime ignores them and the topology\nviews show them.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                },
                 "name": {
                     "type": "string",
                     "example": "iso8583-in"
@@ -1751,13 +5627,46 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "taps": {
+                    "description": "Taps makes the Rack tap ports of the gear for as long as the scenario\nruns, and the Mixer store their records. The key is the port name. A\nport that is not in it is tapped only when a viewer asks.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "$ref": "#/definitions/registry.GearTap"
+                    }
+                },
                 "type": {
                     "type": "string",
                     "example": "iso8583-server"
                 }
             }
         },
+        "registry.GearTap": {
+            "type": "object",
+            "properties": {
+                "clear": {
+                    "description": "Clear stores the records with clear values. The Rack must allow clear\ntaps (rack.tap.allow_clear) and the Mixer must store clear values\n(tap.store.keep_clear).",
+                    "type": "boolean",
+                    "example": false
+                },
+                "keep": {
+                    "description": "Keep is how long the Mixer stores each record. Required.",
+                    "type": "string",
+                    "example": "24h"
+                }
+            }
+        },
         "registry.LabelMatch": {
+            "type": "object",
+            "properties": {
+                "labels": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "registry.MixerMeta": {
             "type": "object",
             "properties": {
                 "labels": {
@@ -1825,9 +5734,29 @@ const docTemplate = `{
         "registry.ScenarioMeta": {
             "type": "object",
             "properties": {
+                "mixer": {
+                    "description": "Mixer places the Mixer in the topology views with the same label keys\nas a Rack. Only the topology views read it.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/registry.MixerMeta"
+                        }
+                    ]
+                },
+                "mixer_region": {
+                    "description": "MixerRegion names the region (the value of a Rack ` + "`" + `region` + "`" + ` label) that\nhosts the Mixer. Only the topology views read it.",
+                    "type": "string",
+                    "example": "eu-west"
+                },
                 "name": {
                     "type": "string",
                     "example": "payment-switch"
+                },
+                "placement": {
+                    "description": "Placement lists the label keys that nest Racks into containers in the\ntopology views, the outermost first. Empty means [region].",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 },
                 "version": {
                     "type": "string",
@@ -1845,6 +5774,13 @@ const docTemplate = `{
                 "id": {
                     "description": "Assigned by Registry/Mixer",
                     "type": "string"
+                },
+                "labels": {
+                    "description": "Labels are free metadata. The runtime ignores them and the topology\nviews show them.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "string"
+                    }
                 },
                 "lane": {
                     "description": "Lane is \"hot\", \"guaranteed\" or empty. Empty means hot inside one Rack and\nguaranteed between Racks.",
@@ -1876,10 +5812,12 @@ const docTemplate = `{
             "type": "string",
             "enum": [
                 "stable",
+                "experimental",
                 "roadmap"
             ],
             "x-enum-varnames": [
                 "StatusStable",
+                "StatusExperimental",
                 "StatusRoadmap"
             ]
         },
@@ -1987,6 +5925,97 @@ const docTemplate = `{
                 "TerminusIO",
                 "TerminusOpaque"
             ]
+        },
+        "tap.Open": {
+            "type": "object",
+            "properties": {
+                "clear": {
+                    "type": "boolean"
+                },
+                "expires": {
+                    "description": "Expires, Clear and KeepMillis are what the viewers asked for. A tap\nthat only the scenario declares has no Expires.",
+                    "type": "string"
+                },
+                "gear": {
+                    "type": "string"
+                },
+                "keep_ms": {
+                    "description": "KeepMillis is how long the Mixer keeps each record of the tap. Zero\nkeeps none.",
+                    "type": "integer"
+                },
+                "port": {
+                    "type": "string"
+                },
+                "renewed": {
+                    "description": "Renewed says the open extended a tap that was already open with the same\nclear and keep settings. The Mixer records an opening once, not each\nrenewal.",
+                    "type": "boolean"
+                },
+                "scenario_clear": {
+                    "type": "boolean"
+                },
+                "scenario_keep_ms": {
+                    "description": "ScenarioKeepMillis is the keep the scenario declares for the port, and\nScenarioClear says the scenario stores clear values. A viewer cannot\nlower them. The Mixer keeps each record for the longer of the two keeps.",
+                    "type": "integer"
+                },
+                "viewers": {
+                    "description": "Viewers counts the viewers that hold the tap open.",
+                    "type": "integer"
+                }
+            }
+        },
+        "telemetry.EntityStats": {
+            "type": "object",
+            "properties": {
+                "entity_id": {
+                    "type": "string"
+                },
+                "entity_name": {
+                    "type": "string"
+                },
+                "entity_type": {
+                    "description": "The kind of entity, read from its ID: MIXER, RACK, GEAR, PORT_INPUT,\nPORT_OUTPUT, WIRE or SNAKE. Empty when the ID names no kind.",
+                    "type": "string",
+                    "example": "GEAR"
+                },
+                "last_update": {
+                    "type": "string"
+                },
+                "metrics": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "$ref": "#/definitions/telemetry.MetricValue"
+                    }
+                }
+            }
+        },
+        "telemetry.MetricType": {
+            "type": "string",
+            "enum": [
+                "counter",
+                "gauge"
+            ],
+            "x-enum-varnames": [
+                "MetricTypeCounter",
+                "MetricTypeGauge"
+            ]
+        },
+        "telemetry.MetricValue": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string"
+                },
+                "timestamp": {
+                    "type": "string"
+                },
+                "type": {
+                    "$ref": "#/definitions/telemetry.MetricType"
+                },
+                "value": {
+                    "description": "Float to support gauges and counters",
+                    "type": "number"
+                }
+            }
         }
     },
     "externalDocs": {

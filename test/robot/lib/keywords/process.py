@@ -11,6 +11,7 @@ from robot.api import logger
 from robot.api.deco import keyword
 
 from binpaths import bin_dir
+from ports import materialize, port as shifted_port
 
 _FALLBACK_ROOT = None
 
@@ -46,54 +47,42 @@ class ProcessKeywords:
         return comp_home
 
     @keyword
-    def force_cleanup_environment(self):
+    def force_cleanup_environment(self, *suite_ports):
         """
-        Safely kills any lingering fluxrig binaries (mixer/rack) from previous runs.
-        Does NOT use 'pkill -f' to avoid killing the IDE/Agent.
+        Stops the fluxrig processes that this Robot run started and left
+        running, such as those of a suite whose teardown failed, then checks
+        that the suites' shared ports, and those given as arguments, are free.
+
+        Only children of this process are signalled. Never by name or by port
+        alone: the host can be shared, and another run's Mixer has both.
         """
-        targets = ["fluxrig", "fluxrig-mixer", "iso8583-tool"]
-        logger.info(f"Ensuring environment is clean (killing {targets})...")
-        
-        # 1. Kill by name
-        for name in targets:
-            try:
-                pids = [int(p) for p in subprocess.check_output(["pgrep", "-x", name]).decode().split()]
-                if not pids:
-                    continue
-                
-                logger.info(f"Terminating lingering {name} (PIDs: {pids})")
+        pids = []
+        for name in ("fluxrig", "fluxrig-mixer", "iso8583-tool"):
+            found = subprocess.run(
+                ["pgrep", "-P", str(os.getpid()), "-x", name], capture_output=True, text=True
+            )
+            pids += [int(p) for p in found.stdout.split()]
+
+        if pids:
+            logger.info(f"Stopping what this run left running (PIDs: {pids})")
+            for sig in (signal.SIGTERM, signal.SIGKILL):
                 for pid in pids:
                     try:
-                        os.kill(pid, signal.SIGTERM)
+                        os.kill(pid, sig)
                     except ProcessLookupError:
                         continue
+                if sig == signal.SIGTERM:
+                    time.sleep(1.0)
 
-                # Wait for processes to exit
-                time.sleep(1.0)
-                
-                # Check if still alive and SIGKILL
-                for pid in pids:
-                    try:
-                        os.kill(pid, 0) # Check existence
-                        logger.info(f"Hygienic SIGKILL on {name} (PID: {pid})")
-                        os.kill(pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        continue
-            except subprocess.CalledProcessError:
-                pass
-
-        # 2. Kill by port
-        ports = [54321, 8583, 8090, 8590, 4222]
-        for port in ports:
-            try:
-                pids = [int(p) for p in subprocess.check_output(["lsof", "-ti", f":{port}"]).decode().split()]
-                for pid in pids:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        continue
-            except subprocess.CalledProcessError:
-                pass
+        script = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "e2e", "utils", "require_free_ports.sh"
+        )
+        # The suites' shared ports, moved by FLUXRIG_TEST_PORT_OFFSET. A suite
+        # passes its own ports already moved.
+        ports = [str(shifted_port(p)) for p in (4222, 8090, 8583, 8590, 54321)] + [str(p) for p in suite_ports]
+        check = subprocess.run(["bash", script] + ports, capture_output=True, text=True)
+        if check.returncode != 0:
+            raise AssertionError(check.stderr.strip())
 
     @keyword
     def setup_workspace(self, suite_path: str, output_dir: str = None):
@@ -169,11 +158,13 @@ class ProcessKeywords:
         bin_path = os.path.join(bin_dir(self.root_dir), "fluxrig-mixer")
         if not os.path.isabs(config_file):
             config_file = os.path.abspath(config_file)
+        # With FLUXRIG_TEST_PORT_OFFSET, a copy with the ports moved.
+        config_file = materialize(config_file)
             
         # Parse TOML for Port and Log File
         cfg = self._parse_toml(config_file)
-        port = cfg.get("api", {}).get("port", 8090)
-        snake_port = cfg.get("snake", {}).get("port", 4222)
+        port = cfg.get("api", {}).get("port", shifted_port(8090))
+        snake_port = cfg.get("snake", {}).get("port", shifted_port(4222))
         log_rel_path = cfg.get("logging", {}).get("filename", "logs/mixer.log")
 
         # work_dir IS the component home now
@@ -238,6 +229,8 @@ class ProcessKeywords:
         bin_path = os.path.join(bin_dir(self.root_dir), "fluxrig")
         if not os.path.isabs(config_file):
             config_file = os.path.abspath(config_file)
+        # With FLUXRIG_TEST_PORT_OFFSET, a copy with the ports moved.
+        config_file = materialize(config_file)
 
         cfg = self._parse_toml(config_file)
         log_rel_path = cfg.get("logging", {}).get("filename", "logs/rack.log")
@@ -301,6 +294,20 @@ class ProcessKeywords:
             del self.processes[alias]
 
     @keyword
+    def process_should_have_exited(self, alias: str):
+        """Fails while the process started under alias still runs. Returns its
+        exit code, and forgets the process so the teardown does not stop it."""
+        if alias not in self.processes:
+            raise AssertionError(f"no process was started as {alias}")
+        proc = self.processes[alias]["proc"]
+        code = proc.poll()
+        if code is None:
+            raise AssertionError(f"{alias} (PID {proc.pid}) still runs")
+        del self.processes[alias]
+        logger.info(f"{alias} exited with {code}")
+        return code
+
+    @keyword
     def stop_all_processes(self):
         """Stops all managed processes."""
         for alias in list(self.processes.keys()):
@@ -330,12 +337,18 @@ class ProcessKeywords:
         bin_path = os.path.join(bin_dir(self.root_dir), "fluxrig")
         if not os.path.isabs(config_file):
             config_file = os.path.abspath(config_file)
+        # With FLUXRIG_TEST_PORT_OFFSET, a copy with the ports moved.
+        config_file = materialize(config_file)
             
         cmd = [bin_path, "check", "-c", config_file]
         logger.info(f"Running Check: {' '.join(cmd)}")
-        
+        # A Rack config names the bus and not the Mixer API, so check would
+        # probe the usual port. The suite's Mixer listens on the moved one.
+        env = os.environ.copy()
+        env.setdefault("FLUXRIG_API_URL", f"http://localhost:{shifted_port(8090)}")
+
         try:
-            output = subprocess.check_output(cmd, stderr=subprocess.STDOUT, cwd=work_dir).decode()
+            output = subprocess.check_output(cmd, stderr=subprocess.STDOUT, cwd=work_dir, env=env).decode()
             logger.info(output)
             if "FAIL" in output:
                  raise AssertionError(f"fluxrig Check Failed:\n{output}")

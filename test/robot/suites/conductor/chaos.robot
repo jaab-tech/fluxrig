@@ -14,14 +14,16 @@ Suite Setup       Setup Chaos Suite
 Suite Teardown    Teardown Chaos Suite
 
 *** Variables ***
-${SCHEME_A_PORT}       10001
-${SCHEME_B_PORT}       10002
-${PROXY_A_LISTEN}      127.0.0.1:20001
-${PROXY_B_LISTEN}      127.0.0.1:20002
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${SCHEME_A_PORT}       ${{ str(10001 + int($PORT_OFFSET)) }}
+${SCHEME_B_PORT}       ${{ str(10002 + int($PORT_OFFSET)) }}
+${PROXY_A_LISTEN}      127.0.0.1:${{ 20001 + int($PORT_OFFSET) }}
+${PROXY_B_LISTEN}      127.0.0.1:${{ 20002 + int($PORT_OFFSET) }}
 # Terminal-facing proxy: POS terminals reach the switch ingress (:8583) through
 # this listener, so a suite can blip the terminal link, not just the uplinks.
-${TERMINAL_PROXY}      127.0.0.1:28583
-${TERMINAL_PROXY_PT}   28583
+${TERMINAL_PROXY}      127.0.0.1:${{ 28583 + int($PORT_OFFSET) }}
+${TERMINAL_PROXY_PT}   ${{ str(28583 + int($PORT_OFFSET)) }}
 
 *** Keywords ***
 Setup Chaos Suite
@@ -32,9 +34,9 @@ Setup Chaos Suite
     Wait For Port    port=${SCHEME_A_PORT}    timeout=10
     Wait For Port    port=${SCHEME_B_PORT}    timeout=10
     # Toxiproxy in front of each scheme.
-    Start Process    toxiproxy-server    stdout=${WORK_DIR}/toxiproxy.log    stderr=STDOUT    alias=toxiproxy
+    Start Process    toxiproxy-server    -port    ${{ str(8474 + int($PORT_OFFSET)) }}    stdout=${WORK_DIR}/toxiproxy.log    stderr=STDOUT    alias=toxiproxy
     Sleep    1s
-    Connect To Toxiproxy    localhost:8474
+    Connect To Toxiproxy    localhost:${{ 8474 + int($PORT_OFFSET) }}
     Create Proxy    scheme_a    127.0.0.1:${SCHEME_A_PORT}    ${PROXY_A_LISTEN}
     Create Proxy    scheme_b    127.0.0.1:${SCHEME_B_PORT}    ${PROXY_B_LISTEN}
     Deploy Switch Scenario    ${CURDIR}/scenarios/switch_proxied.yaml

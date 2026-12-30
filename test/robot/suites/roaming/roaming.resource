@@ -13,10 +13,12 @@ Library           Collections
 Library           Process
 
 *** Variables ***
-${MIXER_PORT}       8090
-${SCHEME_PORT}      8586
-${CAMARA_PORT}      19500
-${AUTHORIZER_PORT}  18590
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${MIXER_PORT}       ${{ str(8090 + int($PORT_OFFSET)) }}
+${SCHEME_PORT}      ${{ str(8586 + int($PORT_OFFSET)) }}
+${CAMARA_PORT}      ${{ str(19500 + int($PORT_OFFSET)) }}
+${AUTHORIZER_PORT}  ${{ str(18590 + int($PORT_OFFSET)) }}
 ${WORK_DIR}         ${EMPTY}
 # Must equal the key the enrolment fixtures were derived under. Changing it
 # without regenerating them makes every card miss and every outcome `unknown`,
@@ -29,7 +31,7 @@ Start Roaming Platform
     ...                the enrichment under test, the operator endpoint, and the
     ...                issuer's authorizer.
     [Arguments]    ${suite_dir}
-    Force Cleanup Environment
+    Force Cleanup Environment    ${SCHEME_PORT}    ${CAMARA_PORT}    ${AUTHORIZER_PORT}
     ${wd}=    Setup Workspace    ${suite_dir}    output_dir=${OUTPUT_DIR}
     Set Suite Variable    ${WORK_DIR}    ${wd}
     Set Suite Variable    ${SUITE_DIR}    ${suite_dir}
@@ -92,7 +94,9 @@ Restart Authorizer With Delay
     Sleep    2s    reason=reconnect_wait is 1s; give the client a cycle to redial
 
 Stop Roaming Platform
-    Run Keyword And Ignore Error    Stop Conductor Process    authorizer
+    # Every host the suite started: Restart Authorizer With Delay leaves
+    # `authorizer_slow` on the authorizer's port, under its own alias.
+    Run Keyword And Ignore Error    Stop All Conductor Processes
     FOR    ${r}    IN    fluxrig    telco
         Run Keyword And Ignore Error    Stop Process    rack-${r}
     END

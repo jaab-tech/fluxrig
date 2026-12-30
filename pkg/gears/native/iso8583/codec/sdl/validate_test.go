@@ -4,6 +4,7 @@
 package sdl
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -41,7 +42,7 @@ func TestAGoodMessagePasses(t *testing.T) {
 		"4", "000000010000",
 		"7", "0906120000",
 		"11", "000001",
-		"22", "90", // magnetic stripe: DE 55 forbidden, DE 14 not required
+		"22", "901", "22.1", "90", // magnetic stripe: DE 55 forbidden, DE 14 not required
 		"35", "4111111111111111=2812",
 		"41", "TERM0001",
 		"42", "MERCHANT000001",
@@ -55,7 +56,7 @@ func TestAGoodMessagePasses(t *testing.T) {
 // there fails the message.
 func TestAMissingMandatoryElementIsRejected(t *testing.T) {
 	v := refValidator(t)
-	m := msg("0100", "3", "000000", "4", "000000010000", "22", "90", "35", "x=2812")
+	m := msg("0100", "3", "000000", "4", "000000010000", "22", "901", "22.1", "90", "35", "x=2812")
 
 	got := v.Validate(m)
 	require.True(t, Rejects(got))
@@ -82,19 +83,19 @@ func TestAConditionalRuleAppliesOnlyWhereItsConditionHolds(t *testing.T) {
 		"42", "MERCHANT000001", "49", "858", "35", "4111111111111111=2812",
 	}
 
-	chipNoICC := msg("0100", append(append([]string{}, base...), "22", "05")...)
+	chipNoICC := msg("0100", append(append([]string{}, base...), "22", "051", "22.1", "05")...)
 	got := v.Validate(chipNoICC)
 	require.True(t, Rejects(got), "a chip read with no DE 55 passed:\n  %s", reasons(got))
 	require.Contains(t, reasons(got), "DE 55")
 	// The reason says what made the rule apply, or a rejection is unreadable.
-	require.Contains(t, reasons(got), "field(22)")
+	require.Contains(t, reasons(got), "field(22.1)")
 
-	stripeWithICC := msg("0100", append(append([]string{}, base...), "22", "90", "55", "9F02...")...)
+	stripeWithICC := msg("0100", append(append([]string{}, base...), "22", "901", "22.1", "90", "55", "9F02...")...)
 	got = v.Validate(stripeWithICC)
 	require.True(t, Rejects(got), "a stripe read carrying DE 55 passed:\n  %s", reasons(got))
 	require.Contains(t, reasons(got), "must not be present")
 
-	chipWithICC := msg("0100", append(append([]string{}, base...), "22", "05", "55", "9F02...")...)
+	chipWithICC := msg("0100", append(append([]string{}, base...), "22", "051", "22.1", "05", "55", "9F02...")...)
 	require.Empty(t, v.Validate(chipWithICC), "a chip read carrying DE 55 was rejected")
 }
 
@@ -157,7 +158,7 @@ func TestChecksCarryTheirOwnSeverity(t *testing.T) {
 	v := refValidator(t)
 	// No PAN and no track 2: "Credential present" fails, and it rejects.
 	m := msg("0100", "3", "000000", "4", "000000010000", "7", "0906120000",
-		"11", "000001", "22", "90", "41", "TERM0001", "42", "MERCHANT000001", "49", "858")
+		"11", "000001", "22", "901", "22.1", "90", "41", "TERM0001", "42", "MERCHANT000001", "49", "858")
 
 	var credential, amount *Violation
 	for i, x := range v.Validate(m) {
@@ -177,7 +178,7 @@ func TestChecksCarryTheirOwnSeverity(t *testing.T) {
 
 	// A zero amount fails a check the spec marked warn: recorded, not rejected.
 	zero := msg("0100", "2", "4111111111111111", "3", "000000", "4", "0",
-		"7", "0906120000", "11", "000001", "22", "90", "35", "x=2812",
+		"7", "0906120000", "11", "000001", "22", "901", "22.1", "90", "35", "x=2812",
 		"41", "TERM0001", "42", "MERCHANT000001", "49", "858")
 	var warned bool
 	for _, x := range v.Validate(zero) {
@@ -195,7 +196,7 @@ func TestChecksCarryTheirOwnSeverity(t *testing.T) {
 // rejection wants to know what to fix.
 func TestEveryViolationIsReported(t *testing.T) {
 	v := refValidator(t)
-	got := v.Validate(msg("0100", "22", "05"))
+	got := v.Validate(msg("0100", "22", "051", "22.1", "05"))
 	require.Greater(t, len(got), 3, "only %d violations on a nearly empty request:\n  %s", len(got), reasons(got))
 }
 
@@ -327,4 +328,227 @@ func TestAnUnboundExpressionComparesAsText(t *testing.T) {
 
 	e.BindKinds(func(FieldRef) string { return "amount" })
 	require.True(t, e.Eval(msg("0200", "4", "000000001000")), "binding did not change how it compares")
+}
+
+// A part's closed set is a rule as a field's is. DE 3 holds its parts only in
+// its whole value, so the validator cuts each one at the place the spec's wire
+// section gives it.
+func TestAPartOutsideItsClosedSetIsRejected(t *testing.T) {
+	v := refValidator(t)
+	base := []string{
+		"2", "4111111111111111", "4", "000000010000",
+		"7", "0906120000", "11", "000001", "22", "901", "22.1", "90", "41", "TERM0001",
+		"42", "MERCHANT000001", "49", "858", "35", "4111111111111111=2812",
+	}
+	with := func(proc string) fakeMsg {
+		return msg("0100", append(append([]string{}, base...), "3", proc)...)
+	}
+
+	require.Empty(t, v.Validate(with("012000")), "listed values were rejected")
+
+	got := v.Validate(with("990000"))
+	require.Len(t, got, 1, "%s", reasons(got))
+	require.Equal(t, ViolationValue, got[0].Kind)
+	require.Equal(t, "3.1", got[0].Path)
+	require.Contains(t, got[0].Reason, "Transaction type")
+	require.Contains(t, got[0].Reason, "00, 01, 09, 20, 30")
+	// The value can be anything a terminal sent, so it stays out of the reason.
+	require.NotContains(t, got[0].Reason, "99")
+
+	got = v.Validate(with("000040"))
+	require.Len(t, got, 1, "%s", reasons(got))
+	require.Equal(t, "3.3", got[0].Path)
+
+	// A value too short to reach a part has nothing there to check. The codec
+	// pads a short processing code, and that is its concern, not this one.
+	require.Empty(t, v.Validate(with("00")))
+}
+
+// A part held where the codec put it is read from there: a TLV part by its tag,
+// and a part of a composite by its position. A tag the message does not carry
+// has no value to check.
+func TestAPartIsReadWhereTheCodecHoldsIt(t *testing.T) {
+	spec, err := ParseSemantic([]byte(`
+spec:
+  id: acme
+  name: Acme
+  version: "1.0.0"
+  protocol: iso8583
+  wire:
+    format: moov
+    source: "moov:spec87ascii"
+  messages:
+    catalog:
+      "0200": {name: Request, flow: request, pairs_with: "0210"}
+      "0210": {name: Response, flow: response, pairs_with: "0200"}
+  enums:
+    currency:
+      closed: true
+      values:
+        "840": {name: USD}
+  fields:
+    3:
+      name: Processing Code
+      messages:
+        - {mti: "0200", usage: optional}
+      subfields:
+        layout: positional
+        parts:
+          - name: Transaction type
+            validValues:
+              closed: true
+              values:
+                "00": {name: Goods}
+    55:
+      name: ICC Data
+      messages:
+        - {mti: "0200", usage: optional}
+      subfields:
+        layout: tlv
+        parts:
+          - tag: 9F02
+            name: Amount
+          - tag: 5F2A
+            name: Currency
+            values_ref: currency
+`))
+	require.NoError(t, err)
+	v, err := NewValidator(spec)
+	require.NoError(t, err)
+
+	require.Empty(t, v.Validate(msg("0200", "55", "x", "55.5F2A", "840")))
+	require.Empty(t, v.Validate(msg("0200", "55", "x", "55.9F02", "000000001000")),
+		"a tag the message does not carry was judged")
+
+	got := v.Validate(msg("0200", "55", "x", "55.5F2A", "978"))
+	require.Len(t, got, 1, "%s", reasons(got))
+	require.Equal(t, "55.5F2A", got[0].Path)
+	require.Contains(t, got[0].Reason, "Currency")
+
+	// No wire section gives DE 3 its ranges here, so its part is read only
+	// where a composite holds it.
+	got = v.Validate(msg("0200", "3", "990000", "3.1", "99"))
+	require.Len(t, got, 1, "%s", reasons(got))
+	require.Equal(t, "3.1", got[0].Path)
+	require.Empty(t, v.Validate(msg("0200", "3", "990000")),
+		"a part with no place to cut it from was judged")
+}
+
+// A layout that repeats is cut group by group, and the reason says which group
+// broke the rule.
+func TestARepeatingLayoutIsCheckedGroupByGroup(t *testing.T) {
+	spec, err := ParseSemantic([]byte(`
+spec:
+  id: acme
+  name: Acme
+  version: "1.0.0"
+  protocol: iso8583
+  wire:
+    format: moov
+    source: "moov:spec87ascii"
+    fields:
+      "54":
+        subfields:
+          layout: positional
+          repeat: {length: 6, max: 3}
+          parts:
+            - {from: 1, to: 2}
+            - {from: 3, to: 6}
+  messages:
+    catalog:
+      "0210": {name: Response, flow: response, pairs_with: "0200"}
+  fields:
+    54:
+      name: Amounts
+      messages:
+        - {mti: "0210", usage: optional}
+      subfields:
+        layout: positional
+        parts:
+          - name: Account type
+            validValues:
+              closed: true
+              values:
+                "10": {name: Savings}
+                "20": {name: Checking}
+          - name: Amount
+`))
+	require.NoError(t, err)
+	v, err := NewValidator(spec)
+	require.NoError(t, err)
+
+	require.Empty(t, v.Validate(msg("0210", "54", "100001200002")))
+
+	got := v.Validate(msg("0210", "54", "100001990002203"))
+	require.Len(t, got, 1, "%s", reasons(got))
+	require.Equal(t, "54.1", got[0].Path)
+	require.Contains(t, got[0].Reason, "group 2")
+}
+
+// The first rule whose condition holds decides the field. The rules after it
+// are the cases that did not happen, so they do not judge the message too.
+func TestTheFirstRuleThatHoldsDecidesTheField(t *testing.T) {
+	spec, err := ParseSemantic([]byte(`
+spec:
+  id: acme
+  name: Acme
+  version: "1.0.0"
+  protocol: iso8583
+  wire:
+    format: moov
+    source: "moov:spec87ascii"
+  messages:
+    catalog:
+      "0200": {name: Request, flow: request, pairs_with: "0210"}
+      "0210": {name: Response, flow: response, pairs_with: "0200"}
+  fields:
+    22:
+      name: Entry Mode
+    55:
+      name: ICC Data
+      messages:
+        - {mti: "0200", usage: mandatory, when: "field(22) == '05'"}
+        - {mti: "0200", usage: forbidden}
+`))
+	require.NoError(t, err)
+	v, err := NewValidator(spec)
+	require.NoError(t, err)
+
+	got := v.Validate(msg("0200", "22", "05", "55", "x"))
+	require.Empty(t, got, "the default after a rule that held judged the field too:\n  %s", reasons(got))
+
+	got = v.Validate(msg("0200", "22", "90", "55", "x"))
+	require.True(t, Rejects(got), "the default did not apply where the condition failed")
+	require.Contains(t, reasons(got), "must not be present")
+}
+
+// The reference spec's generator writes values its own rules accept. A choice
+// written as a list carries whole values, so each one is checked as a message
+// would be: by the closed sets of the element's parts.
+func TestTheReferenceGeneratorWritesValuesItsSpecAccepts(t *testing.T) {
+	raw, err := os.ReadFile(refSpec)
+	require.NoError(t, err)
+	spec, err := ParseSemantic(raw)
+	require.NoError(t, err)
+	v, err := NewValidator(spec)
+	require.NoError(t, err)
+
+	checked := 0
+	for mti, tmpl := range spec.Simulation.Templates {
+		for de, sv := range tmpl {
+			require.NotEqual(t, "a shape this loader does not read", sv.Text(),
+				"template %s, field %d", mti, de)
+			if _, parted := v.parts[de]; !parted {
+				continue
+			}
+			for _, o := range sv.Options {
+				for _, x := range v.partViolations(compiledRule{de: de, path: fmt.Sprint(de)}, o.Value, msg(mti)) {
+					t.Errorf("template %s writes %q in DE %d: %s", mti, o.Value, de, x)
+				}
+				checked++
+			}
+		}
+	}
+	// DE 3 on the 0100 (five values), and DE 22 on the 0100 and the 0200 (three each).
+	require.Equal(t, 11, checked, "the generator's whole values were not all checked")
 }

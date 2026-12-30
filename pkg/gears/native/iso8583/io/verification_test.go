@@ -140,3 +140,29 @@ func TestVisaHeader(t *testing.T) {
 	assert.Equal(t, "112233", fmt.Sprintf("%02X%02X%02X", header[5], header[6], header[7]))
 	assert.Equal(t, "445566", fmt.Sprintf("%02X%02X%02X", header[8], header[9], header[10]))
 }
+
+// The header the gear removes is in the metadata: a TPDU with its parts, or
+// else a protocol header, in hex.
+func TestExtractHeaderGivesTheTPDUAndTheProtocolHeader(t *testing.T) {
+	body := []byte("0800" + "8220000000000000")
+
+	tpdu := &Config{TPDUEnabled: true, TPDULength: 5, ProtocolHeaderSize: 2}
+	meta := ExtractHeader(append([]byte{0x60, 0x00, 0x03, 0x80, 0x00}, body...), tpdu)
+	assert.Equal(t, "6000038000", meta["iso8583.tpdu"])
+	assert.Equal(t, "60", meta["iso8583.tpdu.id"])
+	assert.Equal(t, "0003", meta["iso8583.tpdu.destination"])
+	assert.Equal(t, "8000", meta["iso8583.tpdu.source"])
+	assert.NotContains(t, meta, "iso8583.protocol_header", "the TPDU is the header the gear removes")
+
+	long := &Config{TPDUEnabled: true, TPDULength: 7}
+	meta = ExtractHeader(append([]byte{1, 2, 3, 4, 5, 6, 0xAB}, body...), long)
+	assert.Equal(t, "010203040506AB", meta["iso8583.tpdu"])
+	assert.NotContains(t, meta, "iso8583.tpdu.id", "only a 5 byte TPDU has known parts")
+
+	proto := &Config{ProtocolHeaderSize: 4}
+	meta = ExtractHeader(append([]byte{0xF0, 0x01, 0x00, 0x2A}, body...), proto)
+	assert.Equal(t, "F001002A", meta["iso8583.protocol_header"])
+	assert.NotContains(t, meta, "iso8583.tpdu")
+
+	assert.Empty(t, ExtractHeader(body, &Config{}), "no header, no metadata")
+}

@@ -19,7 +19,7 @@ func TestMetricExporter_Export(t *testing.T) {
 	mockBus := bus.NewMockBus()
 	gen, _ := idgen.New(uuid.New())
 	writer := telemetry.NewNatsWriter(mockBus, uuid.New(), "test-machine", "flux.telemetry", gen, 1) // 1s flush
-	exporter := telemetry.NewMetricExporter(writer)
+	exporter := telemetry.NewMetricExporter(writer, 0)
 
 	// Helper to create dummy metrics
 	metrics := &metricdata.ResourceMetrics{

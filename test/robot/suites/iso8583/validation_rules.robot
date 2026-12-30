@@ -21,10 +21,12 @@ Suite Setup       Initialize Validation Suite    ${CURDIR}
 Suite Teardown    Teardown Validation Suite
 
 *** Variables ***
-${MIXER_PORT}     8090
-${PORT_OFF}       8601
-${PORT_WARN}      8602
-${PORT_ENFORCE}   8603
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${MIXER_PORT}     ${{ str(8090 + int($PORT_OFFSET)) }}
+${PORT_OFF}       ${{ str(8601 + int($PORT_OFFSET)) }}
+${PORT_WARN}      ${{ str(8602 + int($PORT_OFFSET)) }}
+${PORT_ENFORCE}   ${{ str(8603 + int($PORT_OFFSET)) }}
 ${WORK_DIR}       ${EMPTY}
 # How long silence has to last to count as "no reply". A dropped message leaves
 # the connection open and quiet, so proving the non-event needs a bound.

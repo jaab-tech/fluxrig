@@ -22,6 +22,8 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/manager/cas"
 )
 
+var _ Retirer = (*DefaultManager)(nil)
+
 type DefaultManager struct {
 	store   cas.Store
 	rootDir string
@@ -41,6 +43,11 @@ type Index struct {
 	// those entries simply have no attributes, which the listing reports as
 	// unknown instead of inventing a date from a file timestamp.
 	Attrs map[string]ArtifactAttrs `json:"attrs,omitempty"`
+
+	// Retired holds the versions an operator withdrew, keyed as Attrs is. A
+	// restore deletes the entry, so this map is never merged with an older copy:
+	// the one on disk is the record.
+	Retired map[string]Retirement `json:"retired,omitempty"`
 }
 
 // ArtifactAttrs is what was recorded at import time.
@@ -119,15 +126,24 @@ func (m *DefaultManager) updateIndex(change func(idx *Index) error) error {
 		Scenarios: make(map[string]map[string]string),
 	}
 	path := filepath.Join(m.rootDir, "index.json")
+	onDisk := false
 	if data, readErr := os.ReadFile(filepath.Clean(path)); readErr == nil {
 		if unmarshalErr := json.Unmarshal(data, disk); unmarshalErr != nil {
 			return fmt.Errorf("manager: corrupt index.json: %w", unmarshalErr)
 		}
+		onDisk = true
 	} else if !os.IsNotExist(readErr) {
 		return fmt.Errorf("manager: read the spec index: %w", readErr)
 	}
 	// The disk copy wins on a collision: it is the newer of the two.
 	current := mergeIndex(m.index, disk)
+	// A restore removes a mark, which a union would bring back from this
+	// process's older copy.
+	if onDisk {
+		current.Retired = disk.Retired
+	} else {
+		current.Retired = m.index.Retired
+	}
 	// Adopt it whatever the change decides, so later reads in this process
 	// see what other writers added.
 	m.index = current
@@ -318,6 +334,42 @@ func (m *DefaultManager) ImportScenario(ctx context.Context, filePath, nameOverr
 		return "", "", "", fmt.Errorf("failed to read file: %w", err)
 	}
 	return m.importArtifact(content, fallbackName(filePath), nameOverride, tagOverride, "scenario")
+}
+
+// ListScenarios lists every version of every scenario, in the order of List.
+func (m *DefaultManager) ListScenarios(ctx context.Context) ([]ArtifactInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := m.collect(KindScenario, m.index.Scenarios)
+	sortArtifacts(out)
+	return out, nil
+}
+
+// LoadScenario returns the bytes of a scenario by name and tag, or by "latest".
+func (m *DefaultManager) LoadScenario(ctx context.Context, name, tag string) ([]byte, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	tags, ok := m.index.Scenarios[name]
+	if !ok {
+		return nil, fmt.Errorf("scenario %q: %w", name, ErrNotFound)
+	}
+	if tag == "latest" {
+		tag = m.resolveLatest(tags)
+		if tag == "" {
+			return nil, fmt.Errorf("no versions of scenario %q: %w", name, ErrNotFound)
+		}
+	}
+	hash, ok := tags[tag]
+	if !ok {
+		return nil, fmt.Errorf("scenario %s:%s: %w", name, tag, ErrNotFound)
+	}
+	return m.store.Get(hash)
+}
+
+// ImportScenarioContent stores a scenario that arrived as bytes, as an upload
+// does. A document that declares no name has no filename to fall back on.
+func (m *DefaultManager) ImportScenarioContent(ctx context.Context, content []byte, nameOverride, tagOverride string) (string, string, string, error) {
+	return m.importArtifact(content, "", nameOverride, tagOverride, "scenario")
 }
 
 // importArtifact is the shared import logic for specs and scenarios.
@@ -517,7 +569,7 @@ func (m *DefaultManager) History(ctx context.Context, kind Kind, name string) ([
 	}
 	tags, ok := index[name]
 	if !ok {
-		return nil, fmt.Errorf("no %s named %q in the store", kind, name)
+		return nil, fmt.Errorf("no %s named %q in the store: %w", kind, name, ErrNotFound)
 	}
 	out := m.collect(kind, map[string]map[string]string{name: tags})
 	// Newest first, and newest means the highest version -- not the last
@@ -553,10 +605,43 @@ func (m *DefaultManager) collect(kind Kind, index map[string]map[string]string) 
 				info.ImportedAt, info.Size = a.ImportedAt, a.Size
 				info.Title, info.Protocol = a.Title, a.Protocol
 			}
+			if r, ok := m.index.Retired[attrKey(kind, name, tag)]; ok {
+				mark := r
+				info.Retired = &mark
+			}
 			out = append(out, info)
 		}
 	}
 	return out
+}
+
+// SetRetired marks one version retired, or restores it when mark is nil. The
+// version must exist; its bytes and the "latest" alias are left as they are.
+func (m *DefaultManager) SetRetired(ctx context.Context, kind Kind, name, tag string, mark *Retirement) error {
+	if kind != KindSpec && kind != KindScenario {
+		return fmt.Errorf("manager: the store holds specs and scenarios, not %s", kind)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.updateIndex(func(idx *Index) error {
+		index := idx.Specs
+		if kind == KindScenario {
+			index = idx.Scenarios
+		}
+		if _, ok := index[name][tag]; !ok || tag == "latest" {
+			return fmt.Errorf("%s %s:%s: %w", kind, name, tag, ErrNotFound)
+		}
+		key := attrKey(kind, name, tag)
+		if mark == nil {
+			delete(idx.Retired, key)
+			return nil
+		}
+		if idx.Retired == nil {
+			idx.Retired = make(map[string]Retirement)
+		}
+		idx.Retired[key] = *mark
+		return nil
+	})
 }
 
 // sortArtifacts gives a listing a stable order: by kind, then name, then
