@@ -1,7 +1,7 @@
 spec:
   kind: "translation"
   id: "billpay-rtp"
-  version: "1.0.0"
+  version: "1.0.1"
 
   # The protocol specs that this translation connects.
   specs:

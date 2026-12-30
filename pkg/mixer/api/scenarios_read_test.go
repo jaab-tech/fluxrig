@@ -85,7 +85,7 @@ func TestScenarioCalmDescribesAStoredVersionThatIsNotActive(t *testing.T) {
 	up := uploadScenario(t, h, "", example(t, "scenarios/payment_switch_two_regions.yaml"))
 	require.Equal(t, http.StatusCreated, up.Code, up.Body.String())
 
-	for _, tag := range []string{"v1.0.0", "latest"} {
+	for _, tag := range []string{"v1.0.1", "latest"} {
 		rec := readScenario(t, h, "/api/v1/scenarios/payment_switch_two_regions/"+tag+"/calm")
 		require.Equal(t, http.StatusOK, rec.Code, tag+": "+rec.Body.String())
 		require.Equal(t, "application/json", rec.Header().Get("Content-Type"))

@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Version | Date | Status | Summary |
 | :--- | :--- | :--- | :--- |
+| [v0.20.2](#v0202) | 2026-12-29 | Delivered | Four examples that changed under their old version get a new one, and a test refuses an example that changes without a new version |
 | [v0.20.1](#v0201) | 2026-12-23 | Delivered | The changelog gives every release its summary, and fluxrig-ent v0.4.1 ships with it |
 | [v0.20.0](#v0200) | 2026-12-23 | Delivered | An ISO 8583 frame can be read with a spec outside any scenario, a part's value set and the first rule that holds are enforced, EMV data in DE 55 reads as BER-TLV with the reference spec v3.1.2, and a read session cannot fill the audit trail |
 | [v0.19.1](#v0191) | 2026-12-22 | Delivered | The refusals of a read session's request limit are logged, a read session gets 404 outside the API, and a tap to a Rack that is not connected logs at debug |
@@ -39,6 +40,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | [v0.7.1](#v071) | 2026-08-10 | Delivered | ISO 8583 TLV length hardening |
 | [v0.7.0](#v070) | 2026-08-01 | Delivered | Payment switch: Conductor gear, gear manifests, ISO 8583 TLS |
 
+
+## [v0.20.2] - 2026-12-29 {#v0202}
+
+### Added
+
+- **A changed example needs a new version.** `examples/versions.lock`
+  records the version and the hash of each example spec, scenario and
+  lookup, and a test fails when an example changes and its version does
+  not. A store refuses other bytes under a version it already holds, so
+  such an example stopped every deploy that loads the examples into a
+  store that already had them.
+
+### Fixed
+
+- **Four examples changed under their old version.** In v0.20.0 the
+  translation spec `billpay-rtp` and the scenario `billpay_rtp` moved to
+  the reference spec v3.1.2 and kept version 1.0.0. In v0.19.0,
+  `roaming_enrichment` and `payment_switch_two_regions` changed and kept
+  1.0.0 too. A store that held the earlier 1.0.0 refused the new bytes
+  with 409. All four are now 1.0.1, and the scenario `billpay_rtp` names
+  `billpay-rtp:v1.0.1`.
 
 ## [v0.20.1] - 2026-12-23 {#v0201}
 
@@ -1558,7 +1580,8 @@ The payment-switch release: the **Conductor** transaction switch, a manifest sys
 - **Snake Protocol**: Secure tunneling implementation for Rack-to-Mixer connectivity.
 - **FluxMsg**: Canonical JSON schema for inter-gear communication.
 
-[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.20.1...HEAD
+[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.20.2...HEAD
+[v0.20.2]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.2
 [v0.20.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.1
 [v0.20.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.0
 [v0.19.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.19.1
