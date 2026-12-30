@@ -4,8 +4,10 @@
 package io
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/jaab-tech/fluxrig/pkg/events"
@@ -137,7 +139,11 @@ type Config struct {
 	WriteTimeout Duration `json:"write_timeout" mapstructure:"write_timeout"`
 	// ConnectTimeout: Max time for TCP dial. Default: 5s.
 	ConnectTimeout Duration `json:"connect_timeout" mapstructure:"connect_timeout"`
-	// IdleTimeout: Max time for idle connection before closing. Default: 15s.
+	// IdleTimeout: Max time a connection may go without receiving a frame
+	// before it is closed. Default: 15s. Every inbound frame restarts the
+	// timer; frames this gear writes do not, so a link that only sends (for
+	// example a generated echo) but never hears back is closed after this
+	// time. Keep any periodic echo interval well below it.
 	IdleTimeout Duration `json:"idle_timeout" mapstructure:"idle_timeout"`
 	// StopTimeout: Max time the gear waits, when it stops, for its connection
 	// handlers to finish after their sockets are closed, and for their closed
@@ -150,6 +156,17 @@ type Config struct {
 	// EventQueueSize: Connection events that wait for the publisher. A full
 	// queue drops the event with a Warn, and the connection goes on. Default: 1024.
 	EventQueueSize int `json:"event_queue_size" mapstructure:"event_queue_size"`
+
+	// TCPKeepAlive enables TCP keep-alive probes on the socket (server
+	// connections it accepts and the client connection it dials). The probes
+	// are answered by the peer's kernel, so they keep NAT/firewall state alive
+	// and detect a dead peer, but they are not seen by IdleTimeout: only a
+	// received ISO8583 frame resets that. Default: true.
+	TCPKeepAlive bool `json:"tcp_keepalive" mapstructure:"tcp_keepalive"`
+	// TCPKeepAlivePeriod: how long the socket is quiet before the first
+	// keep-alive probe, and the time between probes. 0 selects the default.
+	// Default: 15s.
+	TCPKeepAlivePeriod Duration `json:"tcp_keepalive_period" mapstructure:"tcp_keepalive_period"`
 }
 
 const (
@@ -192,6 +209,8 @@ const (
 	DefaultIdleTimeout    = 15 * time.Second
 	DefaultStopTimeout    = 5 * time.Second
 
+	DefaultTCPKeepAlivePeriod = 15 * time.Second
+
 	DefaultEncoding = EncodingASCII
 	DefaultVariant  = VariantGeneric
 	DefaultEndian   = EndianBig
@@ -221,6 +240,8 @@ func DefaultConfig() Config {
 		StopTimeout:             Duration(DefaultStopTimeout),
 		PublishEvents:           true,
 		EventQueueSize:          events.DefaultQueueSize,
+		TCPKeepAlive:            true,
+		TCPKeepAlivePeriod:      Duration(DefaultTCPKeepAlivePeriod),
 	}
 }
 
@@ -287,6 +308,9 @@ func (c *Config) ApplyDefaults() {
 	if c.FrameLengthEndian == "" {
 		c.FrameLengthEndian = DefaultEndian
 	}
+	if c.TCPKeepAlivePeriod == 0 {
+		c.TCPKeepAlivePeriod = Duration(DefaultTCPKeepAlivePeriod)
+	}
 	// The documented default applies to every variant, not only Visa.
 	if c.FrameLengthSize == 0 {
 		if c.FrameLengthEncoding == FrameEncodingASCIIDecimal {
@@ -347,7 +371,31 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid on_missing_connection: %s (must be 'drop', 'same_remote_ip' or 'same_listener')", c.OnMissingConnection)
 	}
 
+	if c.TCPKeepAlivePeriod < 0 {
+		return fmt.Errorf("tcp_keepalive_period must not be negative, got %s", time.Duration(c.TCPKeepAlivePeriod))
+	}
+
 	return nil
+}
+
+// applyKeepAlive applies the TCP keep-alive settings to conn. A TLS conn is
+// unwrapped to the TCP socket underneath. Failure is returned for the caller
+// to log; a connection without keep-alive is still usable.
+func (c *Config) applyKeepAlive(conn net.Conn) error {
+	if tc, ok := conn.(*tls.Conn); ok {
+		conn = tc.NetConn()
+	}
+	tcp, ok := conn.(*net.TCPConn)
+	if !ok {
+		return nil
+	}
+	if !c.TCPKeepAlive {
+		return tcp.SetKeepAlive(false)
+	}
+	// The period is both the wait before the first probe and the time between
+	// probes: SetKeepAlivePeriod alone sets only the first.
+	period := time.Duration(c.TCPKeepAlivePeriod)
+	return tcp.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: period, Interval: period})
 }
 
 // SchemaJSON returns the JSON Schema for validation.
@@ -397,7 +445,9 @@ func SchemaJSON() string {
     "read_timeout": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "5s", "description": "max time to read the body of a frame already in progress, e.g. '5s'." },
     "write_timeout": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "2s", "description": "max time for a single socket write." },
     "connect_timeout": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "5s", "description": "client mode: max time for the TCP dial." },
-    "idle_timeout": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "15s", "description": "max time a connection may sit idle between frames before it is closed." }
+    "idle_timeout": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "15s", "description": "max time a connection may go without receiving a frame before it is closed. Every inbound frame restarts the timer; frames this gear writes do not, so a generated echo needs a reply (or an interval well below this value) to hold the link open." },
+    "tcp_keepalive": { "type": "boolean", "default": true, "description": "enable TCP keep-alive probes on accepted (server) and dialed (client) sockets. Probes keep NAT/firewall state alive and detect a dead peer; they do not reset idle_timeout." },
+    "tcp_keepalive_period": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "15s", "description": "how long the socket is quiet before the first TCP keep-alive probe, and the time between probes, e.g. '15s'. '0s' selects the default." }
   },
   "required": ["mode"]
 }`
