@@ -30,6 +30,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/jaab-tech/fluxrig/pkg/gears/native/iso8583/codec/sdl"
+	isoio "github.com/jaab-tech/fluxrig/pkg/gears/native/iso8583/io"
 )
 
 var (
@@ -40,7 +41,7 @@ var (
 	encodingFlag     = flag.String("encoding", "bcd", "Encoding: ascii or bcd")
 	endian           = flag.String("endian", "big", "Endianness: big or little")
 	framingBytes     = flag.Int("framing-bytes", 2, "Length prefix size: bytes (2 or 4), or digits (1-9, default 4) with -framing-ascii")
-	framingASCII     = flag.Bool("framing-ascii", false, "Use an ASCII decimal length prefix (e.g. \"0123\", jPOS ASCIIChannel) instead of binary; -endian is ignored")
+	framingASCII     = flag.Bool("framing-ascii", false, "Write and read the length prefix as zero-padded ASCII decimal digits, e.g. \"0123\", and not as binary; -endian is ignored")
 	correlationBytes = flag.Int("header-len", 12, "Correlation header length in bytes (min 8 for timestamp, 0 to disable)")
 	staticHeaderVal  = flag.String("header-val", "", "Static header hex value (overrides -header-len, disables RTT)")
 	warmupDuration   = flag.Duration("warmup", 0, "Warmup duration before measurement (e.g. 2s)")
@@ -591,7 +592,13 @@ func (w *Worker) writeLoop(ctx context.Context) {
 		// Copy Packed ISO Message
 		copy(fullPayload[*correlationBytes:], packed)
 
-		frame := buildFrame(fullPayload)
+		frame, err := buildFrame(fullPayload)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Worker %d: %v\n", w.id, err)
+			w.localReqFailed.Add(1)
+			w.globalReqFailed.Add(1)
+			return
+		}
 		if _, err := w.conn.Write(frame); err != nil {
 			fmt.Fprintf(os.Stderr, "Worker %d: Write error: %v\n", w.id, err)
 			w.localReqFailed.Add(1)
@@ -743,8 +750,20 @@ func applyFramingFlags() error {
 }
 
 // parseLengthPrefix decodes a length prefix (len(hdr) bytes, or digits when
-// ascii is set) into the body length.
+// ascii is set) into the body length. It refuses a length above the limit of the
+// gear, so a wrong prefix cannot ask for a body of up to 4 GB.
 func parseLengthPrefix(hdr []byte, ascii bool, endian string) (int, error) {
+	length, err := decodeLengthPrefix(hdr, ascii, endian)
+	if err != nil {
+		return 0, err
+	}
+	if length > isoio.MaxFrameLength {
+		return 0, fmt.Errorf("frame length %d is above the limit of %d bytes", length, isoio.MaxFrameLength)
+	}
+	return length, nil
+}
+
+func decodeLengthPrefix(hdr []byte, ascii bool, endian string) (int, error) {
 	if ascii {
 		length := 0
 		for _, b := range hdr {
@@ -765,8 +784,19 @@ func parseLengthPrefix(hdr []byte, ascii bool, endian string) (int, error) {
 	return int(order.Uint32(hdr)), nil //nolint:gosec // 32-bit length fits int
 }
 
-// encodeFrame prefixes payload with a size-sized length prefix.
-func encodeFrame(payload []byte, size int, ascii bool, endian string) []byte {
+// encodeFrame prefixes payload with a size-sized length prefix. It refuses a
+// payload whose length does not fit in the prefix.
+func encodeFrame(payload []byte, size int, ascii bool, endian string) ([]byte, error) {
+	limit := uint64(1) << (8 * size)
+	if ascii {
+		limit = 1
+		for range size {
+			limit *= 10
+		}
+	}
+	if uint64(len(payload)) >= limit {
+		return nil, fmt.Errorf("payload of %d bytes does not fit in a length prefix of size %d", len(payload), size)
+	}
 	buf := make([]byte, size+len(payload))
 	if ascii {
 		n := len(payload)
@@ -780,15 +810,15 @@ func encodeFrame(payload []byte, size int, ascii bool, endian string) []byte {
 			order = binary.LittleEndian
 		}
 		if size == 2 {
-			order.PutUint16(buf[0:], uint16(len(payload))) //nolint:gosec // payload len fits
+			order.PutUint16(buf[0:], uint16(len(payload))) //nolint:gosec // checked above
 		} else {
-			order.PutUint32(buf[0:], uint32(len(payload))) //nolint:gosec // payload len fits
+			order.PutUint32(buf[0:], uint32(len(payload))) //nolint:gosec // checked above
 		}
 	}
 	copy(buf[size:], payload)
-	return buf
+	return buf, nil
 }
 
-func buildFrame(payload []byte) []byte {
+func buildFrame(payload []byte) ([]byte, error) {
 	return encodeFrame(payload, *framingBytes, *framingASCII, *endian)
 }
