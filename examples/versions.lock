@@ -9,5 +9,5 @@ scenarios/roaming_enrichment.yaml 1.0.1 bceaf8728c2087d526ffc5fcc481061bd9400376
 specs/acme-auth.yaml 1.0.0 e745c503bde7482575fa2a37195994dabe92fb0e8d3f217103d470b007241409
 specs/billpay-rtp.translation.yaml 1.0.1 b8ad9ccfc54ec12670209d18e7189bf1f44d8e7e9cb4738eb941a7e7d2aad8b8
 specs/iso20022-rtp.yaml 1.0.0 48f1756e87d3b474ab37a9a7e1c253ff623dead387cda4122d7448d00d33eaad
-specs/iso8583-v87-ascii.yaml 3.1.2 5d62448d0cea59cf3c678d96e22de9286979f946d6b775027c6ac1912e94264f
+specs/iso8583-v87-ascii.yaml 3.1.2 4eab921ceb6f6ba1c09b53ade12612d7bae26b6bdd199dc4bb12e3a5d53d677d
 specs/rail-sim.translation.yaml 1.0.0 634fb15c6416871f799b2588dd15e51b23f84572273e8d59c72fe90c8e5561bb

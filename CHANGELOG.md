@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Version | Date | Status | Summary |
 | :--- | :--- | :--- | :--- |
+| [v0.20.3](#v0203) | 2026-12-30 | Delivered | The reference spec v3.1.2 is back to the bytes it was released with |
 | [v0.20.2](#v0202) | 2026-12-29 | Delivered | Four examples that changed under their old version get a new one, and a test refuses an example that changes without a new version |
 | [v0.20.1](#v0201) | 2026-12-23 | Delivered | The changelog gives every release its summary, and fluxrig-ent v0.4.1 ships with it |
 | [v0.20.0](#v0200) | 2026-12-23 | Delivered | An ISO 8583 frame can be read with a spec outside any scenario, a part's value set and the first rule that holds are enforced, EMV data in DE 55 reads as BER-TLV with the reference spec v3.1.2, and a read session cannot fill the audit trail |
@@ -40,6 +41,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | [v0.7.1](#v071) | 2026-08-10 | Delivered | ISO 8583 TLV length hardening |
 | [v0.7.0](#v070) | 2026-08-01 | Delivered | Payment switch: Conductor gear, gear manifests, ISO 8583 TLS |
 
+
+## [v0.20.3] - 2026-12-30 {#v0203}
+
+### Fixed
+
+- **The reference spec v3.1.2 changed after its release.** In v0.20.2
+  `examples/specs/iso8583-v87-ascii.yaml` carried tidied comments and kept
+  version 3.1.2. A store that held the 3.1.2 of v0.20.0 or v0.20.1 refused
+  the new bytes with 409, and a bootstrap that loads the examples stopped
+  there. The file is back to the bytes of v0.20.0 and v0.20.1. A store
+  that first loaded the examples of v0.20.2 holds the other 3.1.2 and
+  refuses this one: retiring the spec does not free the tag, so such a
+  store keeps the 3.1.2 it has.
 
 ## [v0.20.2] - 2026-12-29 {#v0202}
 
@@ -1580,7 +1594,8 @@ The payment-switch release: the **Conductor** transaction switch, a manifest sys
 - **Snake Protocol**: Secure tunneling implementation for Rack-to-Mixer connectivity.
 - **FluxMsg**: Canonical JSON schema for inter-gear communication.
 
-[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.20.2...HEAD
+[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.20.3...HEAD
+[v0.20.3]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.3
 [v0.20.2]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.2
 [v0.20.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.1
 [v0.20.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.0
