@@ -41,7 +41,7 @@ GO_LIB := $(shell find pkg -name "*.go" -not -path "pkg/mixer/api/docs/*")
 bin/fluxrig: catalog $(shell find cmd/fluxrig -name "*.go") $(GO_LIB)
 	@echo "Building fluxrig..."
 	@mkdir -p bin
-	go build $(GO_FLAGS) -ldflags "$(LDFLAGS)" -o bin/fluxrig ./cmd/fluxrig
+	CGO_ENABLED=0 go build $(GO_FLAGS) -ldflags "$(LDFLAGS)" -o bin/fluxrig ./cmd/fluxrig
 
 bin/fluxrig-mixer: catalog openapi $(shell find cmd/fluxrig-mixer -name "*.go") $(GO_LIB)
 	@echo "Building fluxrig-mixer..."
@@ -54,14 +54,14 @@ bin/iso8583-tool: $(shell find cmd/iso8583-tool -name "*.go") $(GO_LIB)
 	go build -o bin/iso8583-tool ./cmd/iso8583-tool
 
 # ── Lean variant (-tags nobento) ─────────────────────────────────────────────
-# The Bento gear is ~18MB of the ~32MB stripped Rack binary (~57%) and pulls
-# protobuf, cue, avro and gojq transitively. Deployments that do not use the
+# The Bento gear is ~15 MiB of the ~39 MiB stripped Rack binary (~39%, linux/amd64)
+# and pulls protobuf, cue, avro and gojq transitively. Deployments that do not use the
 # `bento` gear can ship these instead. A scenario declaring `type: bento` fails
 # loudly ("unknown gear type: bento") on a lean binary rather than misbehaving.
 bin/fluxrig-lite: catalog $(shell find cmd/fluxrig -name "*.go")
 	@echo "Building fluxrig-lite (no bento)..."
 	@mkdir -p bin
-	go build $(GO_FLAGS) -tags nobento -ldflags "$(LDFLAGS)" -o bin/fluxrig-lite ./cmd/fluxrig
+	CGO_ENABLED=0 go build $(GO_FLAGS) -tags nobento -ldflags "$(LDFLAGS)" -o bin/fluxrig-lite ./cmd/fluxrig
 
 # Only the Rack has a lean variant. The Mixer links pkg/gears too, for the gear
 # catalog it serves, so it carries Bento as well and a `nobento` Mixer is a
@@ -103,7 +103,7 @@ gear-docs: build-bin ## Refresh AUTOGEN manifest sections in the gear reference 
 		echo "Skipping gear docs (GEAR_DOCS_DIR not set — configure .env.local)"; \
 	else \
 		echo "Refreshing gear manifest docs in $(GEAR_DOCS_DIR)..."; \
-		./bin/fluxrig gears doc --write "$(GEAR_DOCS_DIR)" --skip-types sim_source,sim_responder; \
+		./bin/fluxrig gears doc --write "$(GEAR_DOCS_DIR)" --skip-types sim_source,sim_responder,sim_load; \
 	fi
 
 catalog: ## Generate log message catalog
@@ -130,7 +130,18 @@ check-no-binaries: ## Fail if a compiled executable is tracked in git
 check-no-internal-leaks: ## Fail if a mirrored file names internal-only infrastructure
 	@./scripts/check_no_internal_leaks.sh
 
-lint: check-no-binaries check-no-internal-leaks ## Run golangci-lint
+# The Rack is built with CGO_ENABLED=0 so it runs from a scratch container and
+# on any Linux. One import of the DuckDB store, however indirect, breaks that and
+# triples its size, and nothing else fails: the guard names the chain instead.
+check-rack-no-cgo: ## Fail if the Rack binary links a package that needs cgo
+	@if go list -deps ./cmd/fluxrig | grep -q 'duckdb'; then \
+		echo "check-rack-no-cgo: cmd/fluxrig links DuckDB. Find the import with:"; \
+		echo "  go list -deps -f '{{.ImportPath}}: {{join .Imports \" \"}}' ./cmd/fluxrig | grep store/duckdb"; \
+		exit 1; \
+	fi
+	@CGO_ENABLED=0 go build -o /dev/null ./cmd/fluxrig
+
+lint: check-no-binaries check-no-internal-leaks check-rack-no-cgo ## Run golangci-lint
 	@echo "Linting..."
 	@if command -v golangci-lint >/dev/null; then \
 		golangci-lint run ./...; \
@@ -149,13 +160,15 @@ verify: build ## Run quick E2E verification script
 
 regression: build ## Run full E2E regression suite (Consolidated Runner)
 	@echo "--------------------------------------------------"
-# The suites shell out to three tools. Without them they fail on their own terms:
+# The suites shell out to a few tools. Without them they fail on their own terms:
 # a missing duckdb reports "Rack not found in DB snapshot", which reads as a Rack
 # that never registered rather than as a missing tool. Say what is absent first.
 	@missing=""; \
 	command -v duckdb  >/dev/null || missing="$$missing\n  duckdb   reads the Mixer store        (group_a, group_b, segments)                       https://duckdb.org/docs/installation/"; \
 	command -v zig     >/dev/null || missing="$$missing\n  zig      builds the Wasm payload      (12_wasm_polyglot)                                https://ziglang.org/download/"; \
 	command -v tshark  >/dev/null || missing="$$missing\n  tshark   replays the PCAP samples     (group_a's ISO 8583 phases)                        apt install tshark"; \
+	command -v nc      >/dev/null || missing="$$missing\n  nc       talks to a gear's TCP port   (coatcheck, io_tcp)                                apt install netcat-openbsd"; \
+	command -v lsof    >/dev/null || missing="$$missing\n  lsof     clears the test ports        (every segment)                                    apt install lsof"; \
 	if [ -n "$$missing" ]; then \
 		echo "Missing prerequisites for the regression suite:"; \
 		printf "$$missing\n"; \
@@ -168,7 +181,8 @@ clean: ## Remove local build artifacts (Fast)
 	@echo "Cleaning local artifacts..."
 	rm -rf bin/
 	rm -rf test/test_logs/
-	rm -rf /tmp/fluxrig*
+	@# /tmp/fluxrig is left alone: it holds the runs, and the evidence, of every
+	@# checkout and session on the host.
 	# Clean E2E test artifacts (recursive data/logs)
 	find test/e2e -name "data" -type d -exec rm -rf {} +
 	find test/e2e -name "logs" -type d -exec rm -rf {} +
@@ -237,16 +251,22 @@ test-scenarios: $(VENV) build ## Run Robot Framework Scenarios (Multi-Rack)
 	@mkdir -p test/robot/scenarios
 	$(ROBOT) --outputdir test/robot/scenarios test/robot/scenarios/setup_scenarios.robot
 
-robot-prep: ## Kill lingering Mixer/Rack/NATS/ISO processes (Hardening)
-	@echo "--------------------------------------------------"
-	@echo "Locking down environment for Robot execution..."
-	-@pkill -9 fluxrig 2>/dev/null || true
-	-@pkill -9 fluxrig-mixer 2>/dev/null || true
-	-@pkill -9 iso8583-tool 2>/dev/null || true
-	-@lsof -ti:8080,4222,8583,54321,9120 2>/dev/null | xargs kill -9 2>/dev/null || true
-	@echo "Environment Secured."
-	@echo "--------------------------------------------------"
-	@sleep 1
+# Each Robot target checks the ports its own suite binds, just before it runs:
+# a suite that finds one taken would talk to somebody else's service.
+# The ports are written unmoved; FLUXRIG_TEST_PORT_OFFSET moves them, as it moves
+# the suite's own (test/robot/README.md).
+PORTS_FREE := bash test/robot/ports_free.sh
+
+robot-prep: ## Check that the ports the Robot suites share are free (kills nothing)
+	@$(PORTS_FREE) 4222 8090 8583 8590 54321
+
+ROBOT_VENV := test/robot/.venv
+
+.PHONY: test-robot-events
+
+test-robot-events: ## Check the Robot run events listener (no binaries, no ports)
+	@test -d $(ROBOT_VENV) || (python3 -m venv $(ROBOT_VENV) && $(ROBOT_VENV)/bin/python3 -m pip install -q -r test/robot/requirements.txt)
+	@$(ROBOT_VENV)/bin/python3 test/robot/lib/run_events_check.py
 
 help: ## Display this help screen
 	@grep -h -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
@@ -319,36 +339,74 @@ test-robot-perf: build-bin iso8583-tool ## Run Robot Performance Suite
 	@./test/robot/run.sh test/robot/suites/iso8583/server_staged_load.robot
 
 test-robot-iso: build-bin iso8583-tool ## Run Robot ISO8583 Suite
+	@$(PORTS_FREE) 4222 8090 8583
 	@echo "Running Robot ISO8583 Suite (Validation)..."
 	@./test/robot/run.sh test/robot/suites/iso8583/server_validation.robot
 
 test-robot-validation-rules: robot-prep build-bin ## Run Robot Spec Validation Suite (what a spec's rules do to real traffic)
+	@$(PORTS_FREE) 4222 8090 8601 8602 8603
 	@echo "Running Spec Validation Rules Suite..."
 	@cd test/robot && ./run.sh suites/iso8583/validation_rules.robot
 
 test-robot-tlv: build-bin iso8583-tool ## Run Robot ISO8583 TLV Fidelity Suite
+	@$(PORTS_FREE) 4222 8090 8583
 	@echo "Running Robot ISO8583 TLV Fidelity Suite..."
 	@./test/robot/run.sh test/robot/suites/iso8583/tlv_fidelity.robot
 
 test-robot-coatcheck: build-bin ## Run Robot Coatcheck Suite
+	@$(PORTS_FREE) 4222 8090 8583 54321
 	@echo "Running Robot Coatcheck Suite..."
 	@./test/robot/run.sh test/robot/suites/iso8583/coatcheck_loop.robot
 
 test-robot-topology: robot-prep build-bin ## Run Robot Topology Suite
+	@$(PORTS_FREE) 4222 8090 9110
 	@echo "Running Topology Test..."
 	@cd test/robot && ./run.sh suites/topology/cross_rack.robot
 
+test-robot-reload: robot-prep build-bin ## Run Robot Reload Suite (a scenario reload loses no message on a guaranteed wire)
+	@$(PORTS_FREE) 4222 8090
+	@echo "Running Reload Test..."
+	@cd test/robot && ./run.sh suites/reload/reload.robot
+
+test-robot-operator-actions: robot-prep build-bin ## Run Robot Operator Actions Suite (pause, resume, restart, inject, tap viewers, retire, Rack log level and shutdown)
+	@$(PORTS_FREE) 4222 8090
+	@echo "Running Operator Actions Test..."
+	@cd test/robot && ./run.sh suites/operator_actions/operator_actions.robot
+
 test-robot-specs: robot-prep build-bin ## Run Robot Spec Suite (the contract a spec states, and the documents derived from it)
+	@$(PORTS_FREE) 4222 4232 4233 8090 8095 8096
 	@echo "Running Spec Suite..."
 	@cd test/robot && ./run.sh suites/specs
 
+# The HA testbed: three stock NATS servers, three Mixers in external mode and
+# two Racks in Docker, at the cross-site latency profile, with TLS and the
+# permissions of each Rack. It runs on its own, like the load and chaos
+# suites: it is sized for a quiet machine. Needs Docker with NET_ADMIN.
+.PHONY: test-ha
+test-ha: ## Run the Mixer HA testbed (Docker): Mixer and NATS faults, cut-offs, events, permissions
+	@PROFILE=$${PROFILE:-latam} test/ha/mixers/run.sh
+
+# The NATS chaos testbed: stock JetStream nodes in Docker, faults between
+# them, the failover tool measuring write unavailability and lost writes per
+# scenario. Needs Docker with NET_ADMIN. Runs on its own like test-ha.
+.PHONY: test-ha-failover
+test-ha-failover: ## Run the NATS HA chaos testbed (Docker): partitions, loss, write unavailability
+	@test/ha/testbed/run.sh
+
 test-robot-telemetry: robot-prep build-bin ## Run Robot Telemetry Suite
+	@$(PORTS_FREE) 4222 8090
 	@echo "Running Telemetry Coverage Test..."
 	@cd test/robot && ./run.sh suites/telemetry/force_log_coverage.robot
 
 test-robot-billpay: robot-prep build-bin iso8583-tool ## Run Robot ISO 8583 to ISO 20022 bridge suite (the tutorial, run as written)
+	@$(PORTS_FREE) 4222 7020 8090 8583
 	@echo "Running the ISO 8583 to ISO 20022 bridge suite..."
 	@cd test/robot && ./run.sh suites/billpay_rtp
+
+test-robot-conn-events: robot-prep build-bin ## Run Robot Connection Events Suite
+	@$(PORTS_FREE) 4222 8090 8888 18891
+	@echo "Running Connection Events Suite..."
+	@cd test/robot && ./run.sh suites/conn_events
 
 test-robot-conductor: robot-prep build-bin iso8583-tool ## Run Robot Conductor Suite (payment switch: stress + chaos)
 	@echo "Running Conductor Stress + Chaos Suite (chaos needs toxiproxy-server on PATH)..."
@@ -378,14 +436,16 @@ robot-publish: ## Pin the latest Robot run into the docs site (usage: make robot
 	fi
 
 test-robot-roaming: robot-prep build-bin ## Run Robot Roaming Enrichment Suite (network signal, with a CAMARA simulator)
+	@$(PORTS_FREE) 4222 8090 8586 18590 19500
 	@echo "Running Roaming Enrichment Suite..."
 	@cd test/robot && ./run.sh suites/roaming/roaming.robot
 
 test-robot-roaming-stress: robot-prep build-bin ## Run Robot Roaming Stress Suite (correlation under load; runs on its own, not in test-robot)
+	@$(PORTS_FREE) 4222 8090 8586 18590 19500
 	@echo "Running Roaming Stress Suite..."
 	@cd test/robot && ./run.sh suites/roaming/stress_load.robot
 
-test-robot: test-robot-iso test-robot-tlv test-robot-coatcheck test-robot-topology test-robot-telemetry test-robot-roaming test-robot-specs test-robot-validation-rules test-robot-billpay ## Run the functional Robot suites (the performance and chaos suites run on their own)
+test-robot: test-robot-iso test-robot-tlv test-robot-coatcheck test-robot-topology test-robot-reload test-robot-operator-actions test-robot-telemetry test-robot-roaming test-robot-specs test-robot-validation-rules test-robot-billpay test-robot-conn-events ## Run the functional Robot suites (the performance and chaos suites run on their own)
 
 # The hermetic subset: fast suites with hermetic dependencies only (pip
 # packages, no zig, no toxiproxy, no duckdb CLI, no external simulator).

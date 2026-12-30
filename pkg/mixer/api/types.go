@@ -21,6 +21,26 @@ type HealthResponse struct {
 	MachineID uuid.UUID `json:"machine_id" example:"019de49b-0000-7000-8000-000000000000"`
 	// EntityID is the unique fluxEntityID of this Mixer.
 	EntityID uuid.UUID `json:"entity_id" example:"019de49b-0000-7000-8000-000000000000"`
+	// Lease reports the write lease of a Mixer cluster. Absent when the lease
+	// is off (a single Mixer).
+	Lease *LeaseStatus `json:"lease,omitempty"`
+}
+
+// LeaseStatus reports which Mixer holds the write lease, as this Mixer reads
+// it from the cluster.
+type LeaseStatus struct {
+	// Holder is the machine_id of the Mixer that holds the lease. Absent when
+	// no Mixer holds it: control writes answer 503 until one does.
+	Holder *uuid.UUID `json:"holder,omitempty" example:"019de49b-0000-7000-8000-000000000000"`
+	// HolderSince is when the holder took the lease.
+	HolderSince *time.Time `json:"holder_since,omitempty"`
+	// Renewed is the holder's last successful renew.
+	Renewed *time.Time `json:"renewed,omitempty"`
+	// Held is true when this Mixer holds the lease and may write.
+	Held bool `json:"held" example:"false"`
+	// Error is "unavailable" when the lease could not be read. The raw cause
+	// is not returned because /health does not require authentication.
+	Error string `json:"error,omitempty"`
 }
 
 // RackResponse represents a Rack in the registry.
@@ -31,6 +51,16 @@ type RackResponse struct {
 	Name string `json:"name" example:"rack-01"`
 	// Status of the rack (active, inactive, pending).
 	Status string `json:"status" example:"active"`
+	// Kind is absent for a Rack. robot-runner is a node that runs the Robot
+	// suites: it enrolls and is approved like a Rack, and is never sent a
+	// scenario.
+	Kind string `json:"kind,omitempty" example:"robot-runner"`
+	// Online reports whether a heartbeat arrived within registry.liveness_ttl.
+	// It is presence, separate from Status: a suspended Rack can be online and
+	// an active one offline.
+	Online bool `json:"online" example:"true"`
+	// Version of the Rack's binary.
+	Version string `json:"version" example:"v0.17.1"`
 	// IP address of the Rack.
 	IP string `json:"ip" example:"192.168.1.50"`
 	// Port the Rack listens on.

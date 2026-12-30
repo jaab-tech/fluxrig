@@ -10,9 +10,11 @@ Suite Setup       Setup Stress Suite
 Suite Teardown    Teardown Stress Suite
 
 *** Variables ***
-${SCHEME_A_PORT}    10001
-${SCHEME_B_PORT}    10002
-${SCHEME_C_PORT}    10003
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${SCHEME_A_PORT}    ${{ str(10001 + int($PORT_OFFSET)) }}
+${SCHEME_B_PORT}    ${{ str(10002 + int($PORT_OFFSET)) }}
+${SCHEME_C_PORT}    ${{ str(10003 + int($PORT_OFFSET)) }}
 
 *** Keywords ***
 Setup Stress Suite

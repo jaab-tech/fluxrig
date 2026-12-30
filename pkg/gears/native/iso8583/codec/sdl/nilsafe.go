@@ -14,11 +14,11 @@ import (
 
 // MakeNilSafe patches a compiled spec so that every field, and every part of
 // a composite, has an encoding, a prefix and a packer that tolerate what a
-// spec leaves unset. A spec compiles fields that Moov cannot pack or unpack
-// as they are: a base field that a spec gives positional parts keeps the
-// base's type with no encoding (DE 3 of the reference v87 spec is one), and
-// Moov's default packer dereferences the missing encoder. Anything that packs
-// or unpacks with a compiled spec calls this first.
+// spec leaves unset. A wire layer can leave a field with no encoding or
+// prefix, and Moov's default packer dereferences the missing encoder. A field
+// with positional parts is no longer one of them: the compiler keeps its
+// encoding. Anything that packs or unpacks with a compiled spec calls this
+// first.
 //
 // It never assigns spec.Pad: Moov unpads on unpack whenever Pad is set, so a
 // default Pad would strip leading zeros from every decoded value ("0110" to

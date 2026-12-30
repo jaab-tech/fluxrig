@@ -17,7 +17,9 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
+	"github.com/jaab-tech/fluxrig/pkg/idgen"
 	"github.com/jaab-tech/fluxrig/pkg/pki"
+	"github.com/jaab-tech/fluxrig/pkg/record"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/router"
 	"github.com/jaab-tech/fluxrig/pkg/version"
@@ -30,12 +32,18 @@ type ScenarioProvider interface {
 
 // EnrollmentController handles Rack registration and heartbeats.
 type EnrollmentController struct {
-	reg             registry.Registry
-	publisher       message.Publisher
-	signer          *pki.ClusterKey
-	scenario        ScenarioProvider
-	mixerID         uuid.UUID // Mixer's fluxEntityID
-	pushDelay       time.Duration
+	reg       registry.Registry
+	publisher message.Publisher
+	signer    *pki.ClusterKey
+	scenario  ScenarioProvider
+	mixerID   uuid.UUID // Mixer's fluxEntityID
+	pushDelay time.Duration
+	// registerTimeout bounds one registry call (register, get, heartbeat).
+	registerTimeout time.Duration
+	// pushCtx is the lifetime of the pushes that follow an enrollment. It
+	// ends when the Mixer stops. pushTimeout bounds one push.
+	pushCtx         context.Context
+	pushTimeout     time.Duration
 	processedHellos sync.Map // Deduplication cache: name|MachineID -> time.Time
 	// lastSweep is the unix-nano time of the last pass that removed expired
 	// dedup entries. The keys come from the Hello, so without the sweep a
@@ -43,22 +51,71 @@ type EnrollmentController struct {
 	lastSweep atomic.Int64
 	now       func() time.Time
 	logger    *slog.Logger
+	audit     func(context.Context, record.Event) error
 }
 
 // helloThrottle is how long a Hello from the same name and MachineID is
 // ignored after one is processed.
 const helloThrottle = 1 * time.Second
 
+// defaultRegisterTimeout bounds one registry call of the enrollment
+// controller (register, get, heartbeat) when the controller was built
+// without one. The registry is a network wait and must not hang a handler
+// forever.
+const defaultRegisterTimeout = 10 * time.Second
+
+// defaultPushTimeout bounds the push of the active scenario that follows an
+// enrollment when the controller was built without one.
+const defaultPushTimeout = 10 * time.Second
+
 func NewEnrollmentController(log *slog.Logger, reg registry.Registry, pub message.Publisher, signer *pki.ClusterKey, mixerID uuid.UUID, pushDelay time.Duration) *EnrollmentController {
 	return &EnrollmentController{
-		reg:       reg,
-		publisher: pub,
-		signer:    signer,
-		mixerID:   mixerID,
-		pushDelay: pushDelay,
-		now:       time.Now,
-		logger:    log,
+		reg:             reg,
+		publisher:       pub,
+		signer:          signer,
+		mixerID:         mixerID,
+		pushDelay:       pushDelay,
+		registerTimeout: defaultRegisterTimeout,
+		pushCtx:         context.Background(),
+		pushTimeout:     defaultPushTimeout,
+		now:             time.Now,
+		logger:          log,
 	}
+}
+
+// SetRegisterTimeout bounds one registry call (register, get, heartbeat).
+// Zero or less restores the default.
+func (c *EnrollmentController) SetRegisterTimeout(d time.Duration) {
+	if d <= 0 {
+		d = defaultRegisterTimeout
+	}
+	c.registerTimeout = d
+}
+
+// SetPushContext sets the lifetime of the pushes that follow an enrollment.
+// When ctx ends, a push that still waits for its delay is dropped and a push
+// in flight is cancelled. Pass the context that ends when the Mixer stops.
+func (c *EnrollmentController) SetPushContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.pushCtx = ctx
+}
+
+// SetAuditRecorder records successful enrollment changes in the Mixer's audit
+// trail. It is nil when [record] is off. A failed publish is reported by the
+// audit emitter and does not reject a Rack that has already registered.
+func (c *EnrollmentController) SetAuditRecorder(emit func(context.Context, record.Event) error) {
+	c.audit = emit
+}
+
+// SetPushTimeout bounds one push of the active scenario after an enrollment.
+// Zero or less restores the default.
+func (c *EnrollmentController) SetPushTimeout(d time.Duration) {
+	if d <= 0 {
+		d = defaultPushTimeout
+	}
+	c.pushTimeout = d
 }
 
 // throttled reports whether a Hello with this key arrived within
@@ -129,7 +186,14 @@ func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Mes
 		return nil, nil
 	}
 
-	c.logger.Info("Received Hello", "name", hello.Name, "id", hello.MachineID, "ip", hello.IP, "port", hello.Port)
+	c.logger.Info("Received Hello", "name", hello.Name, "id", hello.MachineID, "ip", hello.IP, "port", hello.Port, "kind", hello.Kind)
+
+	// A kind the Mixer does not know is refused before anything is written.
+	// It is not a denial of the identity, so the node is not told to drop it.
+	if !registry.ValidKind(hello.Kind) {
+		c.logger.Warn("Hello refused: unknown node kind", "name", hello.Name, "kind", hello.Kind)
+		return nil, nil
+	}
 
 	// Deduplication Check with TTL. This used to skip entirely whenever a
 	// secret was present ("bypassed for recovery"), but hello.Secret is
@@ -150,10 +214,14 @@ func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Mes
 	}
 
 	// 3. Register
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), c.registerTimeout)
 	defer cancel()
 
-	rack, err := c.reg.Register(ctx, hello.MachineID, hello.Name, hello.Secret, hello.IP, hello.Port, hello.Version, hello.Config, c.mixerID)
+	var attrs map[string]any
+	if hello.Kind != "" {
+		attrs = map[string]any{registry.AttrKind: hello.Kind}
+	}
+	rack, err := c.reg.RegisterEntity(ctx, uint8(idgen.EntityRack), hello.MachineID, hello.Name, hello.Secret, hello.IP, hello.Port, hello.Version, hello.Config, attrs, c.mixerID)
 	if err != nil {
 		c.logger.Error("failed to register rack", "error", err)
 		if err == registry.ErrNameConflict {
@@ -176,6 +244,20 @@ func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Mes
 	}
 
 	c.logger.Info("Rack Registered", "id", rack.MachineID, "name", rack.Name, "status", rack.Status)
+	if c.audit != nil {
+		action := "rack.hello"
+		if hello.MachineID == uuid.Nil {
+			action = "rack.enroll"
+		}
+		auditAttrs := map[string]string{"rack_id": rack.MachineID.String(), "status": rack.Status}
+		if rack.Kind != "" {
+			auditAttrs["kind"] = rack.Kind
+		}
+		auditErr := c.audit(ctx, record.Event{Action: action, Actor: "rack:" + rack.Name, Object: rack.Name, Attrs: auditAttrs})
+		if auditErr != nil {
+			c.logger.Warn("audit trail did not take the enrollment record", "rack", rack.Name, "error", auditErr)
+		}
+	}
 
 	// 4. Issue Passport (StateEnvelope)
 	// Construct Rack State with lifecycle metadata. rack.Secret is set only
@@ -240,17 +322,34 @@ func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Mes
 
 	c.logger.Info("Issued Passport", "name", rack.Name, "topic", topic)
 
-	// 5. If there is an active scenario, push it to the rack immediately
-	if c.scenario != nil {
-		// An activation between now and the push reaches the Rack already
-		// (it is active from here on), so the push skips it then.
-		enrolledAt := time.Now()
+	// 5. If there is an active scenario, push it to the rack immediately. A
+	// node of another kind runs no scenario.
+	if c.scenario != nil && rack.Kind == "" {
+		// The Rack subscribes to its scenario topic only after it receives
+		// its Passport, and pushDelay is the time this push gives it for
+		// that. An activation delivered before then can be lost, so only a
+		// delivery after the Rack listens lets the push skip.
+		listening := time.Now().Add(c.pushDelay)
+		// The push outlives the Hello. The subscriber cancels the message
+		// context as soon as this handler returns, so the push waits on
+		// the lifetime of the Mixer instead, and pushTimeout bounds it.
+		lifetime := c.pushCtx
 		go func() {
-			// Delay to ensure Rack has subscribed to its scenario topic
+			// Delay to ensure Rack has subscribed to its scenario topic.
 			if c.pushDelay > 0 {
-				time.Sleep(c.pushDelay)
+				timer := time.NewTimer(c.pushDelay)
+				defer timer.Stop()
+				select {
+				case <-lifetime.Done():
+					return
+				case <-timer.C:
+				}
+			} else if lifetime.Err() != nil {
+				return
 			}
-			if err := c.scenario.PushActiveToRackSince(context.Background(), rack.Name, enrolledAt); err != nil {
+			pushCtx, cancel := context.WithTimeout(lifetime, c.pushTimeout)
+			defer cancel()
+			if err := c.scenario.PushActiveToRackSince(pushCtx, rack.Name, listening); err != nil {
 				c.logger.Warn("Failed to push active scenario to new rack", "rack", rack.Name, "error", err)
 			}
 		}()
@@ -311,7 +410,9 @@ func (c *EnrollmentController) HandleHeartbeat(msg *message.Message) ([]*message
 	// learned a MachineID (formerly disclosed by the unauthenticated /racks
 	// endpoint) could forge liveness and overwrite that Rack's stats and
 	// config with none of its own.
-	rack, err := c.reg.Get(context.Background(), hb.MachineID)
+	ctx, cancel := context.WithTimeout(context.Background(), c.registerTimeout)
+	defer cancel()
+	rack, err := c.reg.Get(ctx, hb.MachineID)
 	if err != nil {
 		c.logger.Warn("Heartbeat dropped: the Rack is not readable in the registry", "id", hb.MachineID, "error", err)
 		return nil, nil
@@ -323,7 +424,7 @@ func (c *EnrollmentController) HandleHeartbeat(msg *message.Message) ([]*message
 
 	// Update LastSeen
 	c.logger.Debug("Heartbeat", "id", hb.MachineID)
-	if errHB := c.reg.Heartbeat(context.Background(), hb.MachineID, hb.Stats, hb.Config); errHB != nil {
+	if errHB := c.reg.Heartbeat(ctx, hb.MachineID, hb.Stats, hb.Config); errHB != nil {
 		c.logger.Warn("Heartbeat dropped: presence was not recorded", "id", hb.MachineID, "error", errHB)
 		return nil, nil
 	}
@@ -349,8 +450,8 @@ func (c *EnrollmentController) HandleHeartbeat(msg *message.Message) ([]*message
 	}
 
 	// Reply with Status Update via Notification Topic
-	// Racks listen to 'fluxrig.agent.notify.<ID>' for status changes.
-	topic := fmt.Sprintf("flux.agent.notify.%s", hb.MachineID)
+	// Racks listen to their notify subject for status changes.
+	topic := fluxmsg.NotifySubject(rack.Name, hb.MachineID)
 
 	pubMsg := message.NewMessage(watermill.NewUUID(), respBytes)
 	if err := c.publisher.Publish(topic, pubMsg); err != nil {

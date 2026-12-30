@@ -29,6 +29,9 @@ type LateControlPlane struct {
 	mu   sync.Mutex
 	nc   *nats.Conn
 	subs []*lateSub
+	// queueSize is how many commands each subscription holds
+	// (rack.control_queue_size); 0 takes DefaultQueueSize.
+	queueSize int
 }
 
 type lateSub struct {
@@ -39,6 +42,14 @@ type lateSub struct {
 
 // NewLateControlPlane returns a control plane with no connection.
 func NewLateControlPlane() *LateControlPlane { return &LateControlPlane{} }
+
+// SetQueueSize sets how many commands each subscription made from now on holds.
+// A value that is not positive selects DefaultQueueSize.
+func (cp *LateControlPlane) SetQueueSize(n int) {
+	cp.mu.Lock()
+	cp.queueSize = n
+	cp.mu.Unlock()
+}
 
 // Bind gives the control plane its connection and attaches every subscription made
 // so far to it. Binding the connection it already has attaches only what is not
@@ -148,9 +159,13 @@ func (cp *LateControlPlane) Publish(targetGearID string, cmd Command) error {
 // connection bound, it fails if the subscription cannot be made, so that a gear that
 // waits for a command does not wait for one it cannot hear.
 func (cp *LateControlPlane) Subscribe(myGearID string) (<-chan Command, error) {
-	s := &lateSub{gearID: myGearID, out: make(chan Command, 100)}
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
+	size := cp.queueSize
+	if size <= 0 {
+		size = DefaultQueueSize
+	}
+	s := &lateSub{gearID: myGearID, out: make(chan Command, size)}
 	if cp.nc != nil {
 		if err := cp.attach(s); err != nil {
 			return nil, err

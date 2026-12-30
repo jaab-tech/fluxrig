@@ -9,6 +9,7 @@ import (
 
 	"github.com/jaab-tech/fluxrig/pkg/gears"
 	"github.com/jaab-tech/fluxrig/pkg/sdk"
+	"github.com/jaab-tech/fluxrig/pkg/viz/topology"
 )
 
 // testManifests is the manifest lookup used by the generator tests, backed by
@@ -55,9 +56,9 @@ wires:
     to: switch-west.in
 `
 
-func loadScenario(t *testing.T, y string) *Scenario {
+func loadScenario(t *testing.T, y string) *topology.Scenario {
 	t.Helper()
-	sc, notes, err := ParseScenario([]byte(y))
+	sc, notes, err := topology.ParseScenario([]byte(y))
 	if err != nil {
 		t.Fatalf("fixture parse: %v", err)
 	}
@@ -153,51 +154,6 @@ func TestGenerateEdgeCases(t *testing.T) {
 	t.Run("nil scenario", func(t *testing.T) {
 		if _, _, err := Generate(nil, nil, testManifests); err == nil {
 			t.Fatal("expected error")
-		}
-	})
-
-	t.Run("named port", func(t *testing.T) {
-		g, p, ok := splitPortRef("conductor-east.in_reply")
-		if !ok || g != "conductor-east" || p != "in_reply" {
-			t.Fatalf("got %q %q %v", g, p, ok)
-		}
-	})
-
-	t.Run("rack-qualified endpoint", func(t *testing.T) {
-		g, p, ok := splitPortRef("worker-a.restore.out")
-		if !ok || g != "restore" || p != "out" {
-			t.Fatalf("got %q %q %v", g, p, ok)
-		}
-	})
-
-	t.Run("malformed ref rejected", func(t *testing.T) {
-		for _, ref := range []string{"", "noport", ".port", "gear."} {
-			if _, _, ok := splitPortRef(ref); ok {
-				t.Errorf("ref %q should be rejected", ref)
-			}
-		}
-	})
-
-	t.Run("id sanitization", func(t *testing.T) {
-		for in, want := range map[string]string{
-			"rack-east":  "rack_east",
-			"3proxy":     "n3proxy",
-			"a.b c":      "a_b_c",
-			"":           "unnamed",
-			"already_ok": "already_ok",
-		} {
-			if got := sanitizeID(in); got != want {
-				t.Errorf("sanitizeID(%q) = %q, want %q", in, got, want)
-			}
-		}
-	})
-
-	t.Run("duplicate ids disambiguated", func(t *testing.T) {
-		s := newIDSet()
-		a := s.claim("gear-a")
-		b := s.claim("gear.a") // sanitizes to the same id
-		if a == b {
-			t.Fatalf("collision not resolved: %q vs %q", a, b)
 		}
 	})
 
@@ -383,7 +339,7 @@ func TestParseScenarioLenient(t *testing.T) {
 	// Conductor-style gear schema: ports as {inputs, outputs}, named ports in
 	// wires. Must parse without error (this is the cross-version case that
 	// strict runtime structs reject).
-	sc, notes, err := ParseScenario([]byte(`
+	sc, notes, err := topology.ParseScenario([]byte(`
 meta: { name: lenient, version: "1" }
 racks: [ { name: rack-east } ]
 gears:
@@ -440,7 +396,7 @@ gears:
     type: io_iso8583
     deploy: rack-east
     config: { mode: server, bind: ":8583" }
-    labels: { pci: "true" }
+    labels: { pci: "true", region: east }
   - name: gw-west
     type: bento
     deploy: rack-west
@@ -472,7 +428,7 @@ wires:
 		// Zone-qualified paths in wires.
 		"zone_region__east.rack_east.gw_east -[wire]-> zone_region__west.rack_west.gw_west 'out -> in' {",
 		"#cross_region",
-		// External endpoint nests inside its gear's zone.
+		// The external endpoint nests inside the zone its gear's labels name.
 		"zone_region__east.ext_gw_east",
 		// Zone drill-down views exist; index expands zones into groups but
 		// keeps racks collapsed.
@@ -498,8 +454,8 @@ func TestMixerAndSnake(t *testing.T) {
 	for _, want := range []string{
 		"mixer = mixer 'Mixer (control plane + Snake)'",
 		"relationship snake {",
-		"rack_east -[snake]-> mixer 'Snake (outbound mTLS)'",
-		"rack_west -[snake]-> mixer 'Snake (outbound mTLS)'",
+		"rack_east -[snake]-> mixer 'Snake (outbound TLS)'",
+		"rack_west -[snake]-> mixer 'Snake (outbound TLS)'",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q", want)
@@ -557,7 +513,7 @@ wires:
 	if !strings.Contains(out, "\n    mixer = mixer 'Mixer (control plane + Snake)'") {
 		t.Errorf("expected Mixer nested inside its region zone (4-space indent):\n%s", out)
 	}
-	if !strings.Contains(out, "-[snake]-> mixer 'Snake (outbound mTLS)'") {
+	if !strings.Contains(out, "-[snake]-> mixer 'Snake (outbound TLS)'") {
 		t.Errorf("snake relationships to the Mixer must remain")
 	}
 

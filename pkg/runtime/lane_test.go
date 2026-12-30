@@ -182,11 +182,8 @@ func TestLane_FullQueueFailsTheEmitterAfterTheTimeout(t *testing.T) {
 // that was unsubscribed while the send was still in flight was never actually
 // delivered, but was reported as if it had been.
 func TestLaneSub_EnqueueReturnsErrLaneClosedNotNilWhenTornDownMidSend(t *testing.T) {
-	original := unsubscribeWait
-	unsubscribeWait = 50 * time.Millisecond // the handler below never returns on its own
-	defer func() { unsubscribeWait = original }()
-
 	l := testLane(1, time.Minute)
+	l.setUnsubscribeWait(50 * time.Millisecond) // the handler below never returns on its own
 	block := make(chan struct{})
 	entered := make(chan struct{}, 1)
 	sub := l.subscribe("s", func(context.Context, *fluxmsg.FluxMsg) error {
@@ -387,11 +384,8 @@ func TestLane_PublishReachesHealthySubscribersDespiteOneStuckOne(t *testing.T) {
 // unbounded wait here would deadlock every future ApplyScenario/Drain/
 // Shutdown on the Rack over one stuck gear.
 func TestLane_UnsubscribeGivesUpAfterTheWaitInsteadOfBlockingForever(t *testing.T) {
-	original := unsubscribeWait
-	unsubscribeWait = 50 * time.Millisecond
-	defer func() { unsubscribeWait = original }()
-
 	l := testLane(1, time.Second)
+	l.setUnsubscribeWait(50 * time.Millisecond)
 	entered := make(chan struct{}, 1)
 	neverReturns := make(chan struct{}) // deliberately never closed
 	sub := l.subscribe("s", func(context.Context, *fluxmsg.FluxMsg) error {
@@ -414,7 +408,7 @@ func TestLane_UnsubscribeGivesUpAfterTheWaitInsteadOfBlockingForever(t *testing.
 	case err := <-done:
 		require.NoError(t, err)
 	case <-time.After(time.Second):
-		t.Fatal("Unsubscribe blocked well past unsubscribeWait: a stuck handler would deadlock stopAll")
+		t.Fatal("Unsubscribe blocked well past rack.handler_stop_wait: a stuck handler would deadlock stopAll")
 	}
 }
 

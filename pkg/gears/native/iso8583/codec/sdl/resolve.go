@@ -6,7 +6,9 @@ package sdl
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -58,7 +60,27 @@ func ParseSemantic(data []byte) (*Spec, error) {
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("parse semantic layer: %w", err)
 	}
+	doc.Spec.adoptWireParts()
 	return &doc.Spec, nil
+}
+
+// adoptWireParts gives each composite field the part ranges that the spec-level
+// wire section declares for it. A spec can write the ranges in the field's own
+// wire subsection or in wire.fields; the codec reads both, so a reader of the
+// semantic layer sees both. A field that has its own ranges keeps them.
+func (s *Spec) adoptWireParts() {
+	for key, wf := range s.Wire.Fields {
+		de, err := strconv.Atoi(key)
+		if err != nil {
+			continue
+		}
+		f, ok := s.Fields[de]
+		if !ok || len(f.Wire.Subfields.Parts) > 0 || len(wf.Subfields.Parts) == 0 {
+			continue
+		}
+		f.Wire.Subfields = wf.Subfields
+		s.Fields[de] = f
+	}
 }
 
 // Reference is one document a spec was written from.
@@ -81,6 +103,7 @@ type Message struct {
 
 type Part struct {
 	Tag         string    `yaml:"tag"`
+	Alias       string    `yaml:"alias"`
 	Name        string    `yaml:"name"`
 	Meaning     string    `yaml:"meaning"`
 	ValuesRef   string    `yaml:"values_ref"`
@@ -128,6 +151,46 @@ type MessageRule struct {
 	Note          string    `yaml:"note"`
 }
 
+// DefaultUsage is what a rule means when it does not say. The field may be
+// present and nothing requires it. The loader fills it in, so every reader of
+// the rule (the validator, the reference) sees the same answer, and a rule that
+// omits usage is not an empty cell in a matrix.
+const DefaultUsage = "optional"
+
+// usageValues is the closed vocabulary of usage, the same one the schema lists.
+var usageValues = map[string]bool{"mandatory": true, "optional": true, "forbidden": true}
+
+// UnmarshalYAML applies DefaultUsage when the rule omits usage. The value a
+// spec does write is checked separately (checkMessageRules): a misspelling is
+// an error, not a silent fall back to the default.
+func (r *MessageRule) UnmarshalYAML(node *yaml.Node) error {
+	type plain MessageRule
+	var p plain
+	if err := node.Decode(&p); err != nil {
+		return err
+	}
+	*r = MessageRule(p)
+	if r.Usage == "" {
+		r.Usage = DefaultUsage
+	}
+	return nil
+}
+
+// checkMessageRules refuses a usage outside the vocabulary. With a default in
+// place, a typo such as `mandatry` would otherwise read as optional and pass
+// unnoticed, which is exactly the silence this layer exists to prevent.
+func checkMessageRules(s *Spec, errs *resolveErrors) {
+	for _, id := range sortedFieldIDs(s.Fields) {
+		for i, rule := range s.Fields[id].Messages {
+			if !usageValues[rule.Usage] {
+				*errs = append(*errs, fmt.Sprintf(
+					"field %d message rule %d: usage %q is not mandatory, optional or forbidden",
+					id, i+1, rule.Usage))
+			}
+		}
+	}
+}
+
 // Codes lists the messages a rule applies to, however the document wrote them:
 // one MTI or several.
 func (r MessageRule) Codes() []string { return mtiCodes(r.MTI) }
@@ -136,10 +199,37 @@ func (r MessageRule) Codes() []string { return mtiCodes(r.MTI) }
 // defaults to public, so a field is private only by saying so.
 func (f Field) IsPublic() bool { return f.Scope != "private" }
 
+// WirePart is one part of a composite as the wire lays it out: where its digits
+// or bytes sit in the field, 1-based and inclusive, and how they are encoded.
+// WireSubfields is what the semantic layer reads of a composite's wire layout:
+// where each part sits and, for a layout that repeats, how long one group is.
+type WireSubfields struct {
+	Parts []WirePart `yaml:"parts"`
+	// Repeat is set when the parts describe one group of a field that carries
+	// several: the parts repeat every Length characters, up to Max groups.
+	Repeat struct {
+		Length int `yaml:"length"`
+		Max    int `yaml:"max"`
+	} `yaml:"repeat"`
+}
+
+type WirePart struct {
+	From int    `yaml:"from"`
+	To   int    `yaml:"to"`
+	Enc  string `yaml:"enc"`
+}
+
 type Field struct {
 	Name    string `yaml:"name"`
 	Alias   string `yaml:"alias"`
 	Meaning string `yaml:"meaning"`
+	// Wire is the field's wire subsection. Only a composite's part ranges are read
+	// here, so a reader can see where each part sits; the wire builder owns the
+	// rest of the wire layer.
+	Wire struct {
+		Length    int           `yaml:"length"`
+		Subfields WireSubfields `yaml:"subfields"`
+	} `yaml:"wire"`
 	// Note is what a reader has to know that is not the definition: a caveat, a
 	// consequence, a mistake that gets made. Meaning says what the element is;
 	// a note says what will bite you about it.
@@ -210,6 +300,12 @@ type Spec struct {
 	// derived from this file" is being told half the truth.
 	Wire struct {
 		Source string `yaml:"source"`
+		// Fields is read only for the part ranges of a composite, as Field.Wire is.
+		// Its keys stay strings so a key that is not a field number does not stop
+		// the parse.
+		Fields map[string]struct {
+			Subfields WireSubfields `yaml:"subfields"`
+		} `yaml:"fields"`
 	} `yaml:"wire"`
 	// References are the documents this spec was written from. A protocol
 	// reference that cannot be traced to a normative source is an assertion; and
@@ -218,6 +314,9 @@ type Spec struct {
 	References []Reference `yaml:"references"`
 	Messages   struct {
 		Catalog map[string]Message `yaml:"catalog"`
+		// CorrelateOn names, by alias, the fields that pair a response with its
+		// request. Each one is echoed in the response.
+		CorrelateOn []string `yaml:"correlate_on"`
 	} `yaml:"messages"`
 	Enums         map[string]*ValueSet `yaml:"enums"`
 	Fields        map[int]Field        `yaml:"fields"`
@@ -243,6 +342,34 @@ type simulation struct {
 	}
 	Defaults  map[int]simValue
 	Templates map[string]map[int]simValue
+	// ResponderDefaults are the values a scheme responder answers with when its
+	// gear configuration does not set them. They live in the spec so the answer a
+	// scheme gives is a property of the protocol, not of each scenario that runs it.
+	ResponderDefaults map[int]simValue
+	// ResponderRules are the cases a scheme answers differently, in order: the
+	// first whose condition holds on the request sets its fields over the
+	// defaults. A responder whose gear configuration writes rules uses those
+	// instead, as a whole.
+	ResponderRules []ResponderRule
+}
+
+// ResponderRule is one case of a scheme's answer: a condition on the request,
+// the fields it sets in the response, and optionally its own delay.
+type ResponderRule struct {
+	Name  string           `yaml:"name"`
+	When  string           `yaml:"when"`
+	Set   map[int]simValue `yaml:"set"`
+	Delay string           `yaml:"delay"`
+}
+
+// SetText is the rule's response fields as text, keyed by field number: a
+// literal or a macro, as the responder takes them.
+func (r ResponderRule) SetText() map[string]string {
+	out := make(map[string]string, len(r.Set))
+	for de, v := range r.Set {
+		out[strconv.Itoa(de)] = v.Raw
+	}
+	return out
 }
 
 func (s *simulation) UnmarshalYAML(node *yaml.Node) error {
@@ -257,6 +384,15 @@ func (s *simulation) UnmarshalYAML(node *yaml.Node) error {
 			_ = val.Decode(&s.Mix)
 		case key == "defaults":
 			_ = val.Decode(&s.Defaults)
+		case key == "responder":
+			var r struct {
+				Default map[int]simValue `yaml:"default"`
+				Rules   []ResponderRule  `yaml:"rules"`
+			}
+			if err := val.Decode(&r); err == nil {
+				s.ResponderDefaults = r.Default
+				s.ResponderRules = r.Rules
+			}
 		case len(key) == 4 && isAllDigits(key):
 			tmpl := map[int]simValue{}
 			if err := val.Decode(&tmpl); err == nil {
@@ -267,6 +403,39 @@ func (s *simulation) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+// Text is the value as a reader sees it: the literal or macro as written, or the
+// value set a choice is drawn from. A shape this loader does not read says so,
+// rather than printing nothing.
+func (v simValue) Text() string {
+	switch {
+	case v.Raw != "":
+		return v.Raw
+	case len(v.Options) > 0:
+		parts := make([]string, 0, len(v.Options))
+		for _, o := range v.Options {
+			parts = append(parts, fmt.Sprintf("%s weight %d", o.Value, o.weight()))
+		}
+		return "one of " + strings.Join(parts, ", ")
+	case v.Choose.From != "":
+		text := "drawn from " + v.Choose.From
+		if len(v.Choose.Weights) > 0 {
+			keys := make([]string, 0, len(v.Choose.Weights))
+			for k := range v.Choose.Weights {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			parts := make([]string, 0, len(keys))
+			for _, k := range keys {
+				parts = append(parts, fmt.Sprintf("%s %d", k, v.Choose.Weights[k]))
+			}
+			text += ", weighted " + strings.Join(parts, ", ")
+		}
+		return text
+	default:
+		return "a shape this loader does not read"
+	}
+}
+
 // simValue is what a generator puts in a field: a literal, a macro, or a choice.
 // Only a choice can name something else, and naming something else is what has
 // to be checked.
@@ -275,6 +444,11 @@ type simValue struct {
 		From    string         `yaml:"from"`
 		Weights map[string]int `yaml:"weights"`
 	} `yaml:"choose"`
+	// Options is a choice written as a list: `choose:` followed by entries of
+	// value, weight and note. Each value is a literal or a macro. It is how a
+	// generator writes whole values of a field whose value set names only a
+	// part of it, such as a processing code or an entry mode.
+	Options []SimOption `yaml:"-"`
 	// Raw carries a scalar literal or macro verbatim ("000000", "$SEQ(1)").
 	// Without it the loader silently drops every non-choice value and the
 	// generator emits sparse traffic missing STANs, dates and literals.
@@ -291,6 +465,16 @@ func (v *simValue) UnmarshalYAML(node *yaml.Node) error {
 		}
 		return nil
 	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == "choose" && node.Content[i+1].Kind == yaml.SequenceNode {
+			var opts []SimOption
+			if err := node.Content[i+1].Decode(&opts); err != nil {
+				return nil // a shape this checker does not read is not a failure to load
+			}
+			v.Options = opts
+			return nil
+		}
+	}
 	type raw simValue
 	var out raw
 	if err := node.Decode(&out); err != nil {
@@ -300,6 +484,24 @@ func (v *simValue) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
+// SimOption is one entry of a choice written as a list.
+type SimOption struct {
+	// Value is a literal or a macro, as a scalar simulation value is.
+	Value string `yaml:"value"`
+	// Weight is how often the entry is drawn against the others. An entry with
+	// no weight counts as 1.
+	Weight int `yaml:"weight"`
+	// Note says what the entry stands for, for a reader.
+	Note string `yaml:"note"`
+}
+
+func (o SimOption) weight() int {
+	if o.Weight == 0 {
+		return 1
+	}
+	return o.Weight
+}
+
 // currencyEnum is the value set a `format.currency_field` must point into. A
 // currency binding that names a field carrying something else makes every
 // amount comparison and every generated histogram wrong in a way no test at the
@@ -307,9 +509,64 @@ func (v *simValue) UnmarshalYAML(node *yaml.Node) error {
 const currencyEnum = "currency_iso4217"
 
 // resolveReferences checks every cross-reference in the semantic layer.
+// rawKeyPrefix is the namespace of the keys a message is read into when an
+// element has no alias (iso8583.field.N, iso8583.mti, ...). An alias inside it
+// would collide with one of those keys.
+const rawKeyPrefix = "iso8583."
+
+// checkAliases requires every alias to name one element, field or subfield, and
+// to stay out of the raw key namespace.
+//
+// A shared alias is silent corruption. Decode writes each element's value under
+// the alias, so the last one wins; encode then reads that one value back for
+// every element that shares the alias, and writes it into each of them. The
+// message goes out with the wrong fields and nothing reports it.
+func checkAliases(s *Spec, errs *resolveErrors) {
+	owner := make(map[string]string)
+	claim := func(alias, where string) {
+		if alias == "" {
+			return
+		}
+		if strings.HasPrefix(alias, rawKeyPrefix) {
+			*errs = append(*errs, fmt.Sprintf(
+				"%s: alias %q is inside the reserved raw key namespace %q", where, alias, rawKeyPrefix))
+			return
+		}
+		if prev, taken := owner[alias]; taken {
+			*errs = append(*errs, fmt.Sprintf(
+				"alias %q is declared by %s and by %s; each alias must name one element", alias, prev, where))
+			return
+		}
+		owner[alias] = where
+	}
+	for _, id := range sortedFieldIDs(s.Fields) {
+		f := s.Fields[id]
+		claim(f.Alias, fmt.Sprintf("field %d", id))
+		tags := make(map[string]bool)
+		for i, part := range f.Subfields.Parts {
+			label := fmt.Sprintf("field %d part %d", id, i+1)
+			if part.Tag != "" {
+				label = fmt.Sprintf("field %d tag %s", id, part.Tag)
+				// A TLV tag names one subfield: a second part with the same tag
+				// would decode into the first and shadow it.
+				if tags[part.Tag] {
+					*errs = append(*errs, fmt.Sprintf("field %d declares tag %s twice", id, part.Tag))
+				}
+				tags[part.Tag] = true
+			}
+			claim(part.Alias, label)
+		}
+	}
+}
+
 func resolveReferences(doc *specDoc) error {
 	var errs resolveErrors
 	s := &doc.Spec
+
+	checkCompositeLengths(s, &errs)
+
+	checkAliases(s, &errs)
+	checkMessageRules(s, &errs)
 
 	fieldExists := func(de int) bool { _, ok := s.Fields[de]; return ok }
 	subExists := func(de int, subs []string) bool {
@@ -497,6 +754,14 @@ func resolveReferences(doc *specDoc) error {
 	// to nothing generates nothing — which shows up as a suite that passes over
 	// traffic it never produced.
 	checkDraw := func(where string, v simValue) {
+		for i, o := range v.Options {
+			if o.Value == "" {
+				errs = append(errs, fmt.Sprintf("%s: choice %d has no value", where, i+1))
+			}
+			if o.Weight < 0 {
+				errs = append(errs, fmt.Sprintf("%s: choice %d has the weight %d, which is below zero", where, i+1, o.Weight))
+			}
+		}
 		if v.Choose.From == "" {
 			return
 		}
@@ -515,6 +780,38 @@ func resolveReferences(doc *specDoc) error {
 	}
 	for _, de := range sortedInts(keysOfSim(s.Simulation.Defaults)) {
 		checkDraw(fmt.Sprintf("simulation default for field %d", de), s.Simulation.Defaults[de])
+	}
+	// A responder answers with one value per field, so it cannot draw from a set,
+	// and it can only answer fields the spec declares.
+	for _, de := range sortedInts(keysOfSim(s.Simulation.ResponderDefaults)) {
+		if !fieldExists(de) {
+			errs = append(errs, fmt.Sprintf("responder default names field %d, which this spec does not declare", de))
+			continue
+		}
+		if r := s.Simulation.ResponderDefaults[de]; r.Choose.From != "" || len(r.Options) > 0 {
+			errs = append(errs, fmt.Sprintf("responder default for field %d draws from a set; a responder answers with one value", de))
+		}
+	}
+	for i, rule := range s.Simulation.ResponderRules {
+		where := fmt.Sprintf("responder rule %d (%q)", i+1, rule.Name)
+		if strings.TrimSpace(rule.Name) == "" || strings.TrimSpace(rule.When) == "" || len(rule.Set) == 0 {
+			errs = append(errs, fmt.Sprintf("%s needs a name, a when and a set", where))
+		}
+		checkWhen(&errs, where, rule.When, fieldExists, subExists)
+		for _, de := range sortedInts(keysOfSim(rule.Set)) {
+			if !fieldExists(de) {
+				errs = append(errs, fmt.Sprintf("%s sets field %d, which this spec does not declare", where, de))
+				continue
+			}
+			if v := rule.Set[de]; v.Choose.From != "" || len(v.Options) > 0 {
+				errs = append(errs, fmt.Sprintf("%s draws field %d from a set; a responder answers with one value", where, de))
+			}
+		}
+		if rule.Delay != "" {
+			if d, err := time.ParseDuration(rule.Delay); err != nil || d < 0 {
+				errs = append(errs, fmt.Sprintf("%s has the delay %q, which is not a duration such as 50ms", where, rule.Delay))
+			}
+		}
 	}
 	for _, mti := range sortedKeysOfTemplates(s.Simulation.Templates) {
 		for _, de := range sortedInts(keysOfSim(s.Simulation.Templates[mti])) {
@@ -784,4 +1081,44 @@ func sortedKeysOfTemplates(m map[string]map[int]simValue) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// checkCompositeLengths requires a composite's wire length to cover its parts. The
+// length is in bytes and the parts are in digits or characters: BCD packs two digits
+// to a byte, so a BCD composite's parts must end at twice its length, and any other
+// composite's at its length. A mismatch is the kind of error a reader cannot see, so
+// it fails at load.
+func checkCompositeLengths(s *Spec, errs *resolveErrors) {
+	for _, id := range sortedFieldIDs(s.Fields) {
+		f := s.Fields[id]
+		parts := f.Wire.Subfields.Parts
+		if len(parts) == 0 || f.Wire.Length == 0 {
+			continue
+		}
+		enc := parts[0].Enc
+		last := 0
+		uniform := true
+		for _, p := range parts {
+			if p.To > last {
+				last = p.To
+			}
+			if p.Enc != enc {
+				uniform = false
+			}
+		}
+		if !uniform || enc == "" {
+			continue
+		}
+		want := f.Wire.Length
+		unit := "characters"
+		if enc == "BCD" {
+			want = 2 * f.Wire.Length
+			unit = "digits"
+		}
+		if last != want {
+			*errs = append(*errs, fmt.Sprintf(
+				"field %d: its parts end at position %d, but its wire length is %d bytes, which holds %d %s (%s); make the length match the parts",
+				id, last, f.Wire.Length, want, unit, enc))
+		}
+	}
 }

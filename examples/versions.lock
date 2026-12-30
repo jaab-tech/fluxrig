@@ -1,0 +1,13 @@
+# The version and the sha256 of each example the store can hold.
+# Written by: go test ./examples -run TestExampleVersions -update
+lookups/billers.yaml - f2f1adc0d71e7e79b597469637435c041dec0af5de1ed1fa0c7b4d361e883d50
+scenarios/billpay_rtp.yaml 1.0.1 0e4cdafde26657d561c31e5a50b40de45655d3466c354c00841ad97b2a1a7d1b
+scenarios/getting_started.yaml v1.0.0 ec171646b9f1e609853d039cec0984f91836aa06c52d1a91d58f032d00b096b7
+scenarios/iso8583_server_logon.yaml 1.0.0 c4bd8c6d8d9aba940aa9e66ba97b6598614ab993235bc249bcf8f1cb8787a8c9
+scenarios/payment_switch_two_regions.yaml 1.0.1 3c59a558e98b4ea0e1aa84c7340d4ef9a10cc2354efe6a3bff9a1c9292b46099
+scenarios/roaming_enrichment.yaml 1.0.1 bceaf8728c2087d526ffc5fcc481061bd94003764f4737aa8fb11a3eaa5bdd67
+specs/acme-auth.yaml 1.0.0 e745c503bde7482575fa2a37195994dabe92fb0e8d3f217103d470b007241409
+specs/billpay-rtp.translation.yaml 1.0.1 b8ad9ccfc54ec12670209d18e7189bf1f44d8e7e9cb4738eb941a7e7d2aad8b8
+specs/iso20022-rtp.yaml 1.0.0 48f1756e87d3b474ab37a9a7e1c253ff623dead387cda4122d7448d00d33eaad
+specs/iso8583-v87-ascii.yaml 3.1.2 4eab921ceb6f6ba1c09b53ade12612d7bae26b6bdd199dc4bb12e3a5d53d677d
+specs/rail-sim.translation.yaml 1.0.0 634fb15c6416871f799b2588dd15e51b23f84572273e8d59c72fe90c8e5561bb

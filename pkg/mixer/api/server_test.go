@@ -18,10 +18,12 @@ import (
 
 	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 
 	"github.com/jaab-tech/fluxrig/pkg/config"
 	"github.com/jaab-tech/fluxrig/pkg/controller"
 	"github.com/jaab-tech/fluxrig/pkg/pki"
+	"github.com/jaab-tech/fluxrig/pkg/record"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 )
@@ -31,6 +33,7 @@ type MockRegistry struct {
 	ListFunc         func(ctx context.Context, status string) ([]*registry.Rack, error)
 	ApproveFunc      func(ctx context.Context, machineID uuid.UUID, name string) (*registry.Rack, error)
 	QueryLogsFunc    func(ctx context.Context, query registry.LogQuery) ([]registry.LogEntry, error)
+	LogStatsFunc     func(ctx context.Context, query registry.LogQuery) ([]registry.LogCount, error)
 	QueryMetricsFunc func(ctx context.Context, query registry.MetricQuery) ([]registry.MetricEntry, error)
 	CalledHeartbeat  bool
 	// Add helpers for extended tests
@@ -102,6 +105,13 @@ func (m *MockRegistry) UpdateStatus(ctx context.Context, machineID uuid.UUID, st
 }
 func (m *MockRegistry) UpdateStatusEntity(ctx context.Context, typeID uint8, machineID uuid.UUID, status string) error {
 	return nil
+}
+
+func (m *MockRegistry) LogStats(ctx context.Context, query registry.LogQuery) ([]registry.LogCount, error) {
+	if m.LogStatsFunc != nil {
+		return m.LogStatsFunc(ctx, query)
+	}
+	return nil, nil
 }
 
 func (m *MockRegistry) QueryLogs(ctx context.Context, query registry.LogQuery) ([]registry.LogEntry, error) {
@@ -366,8 +376,9 @@ func TestHandleRackAction_WithPublisher(t *testing.T) {
 		t.Errorf("Expected 200, got %d", w.Result().StatusCode)
 	}
 
-	// Verify publishStatus was called
-	if mockPub.PublishedTopic != "flux.agent.notify."+id1 {
+	// The approval renames rack-1 to pub-test, and reaches it under the name
+	// it listens on until it takes the new one.
+	if mockPub.PublishedTopic != "flux.agent.notify.rack-1."+id1 {
 		t.Errorf("Wrong topic: %s", mockPub.PublishedTopic)
 	}
 }
@@ -395,7 +406,7 @@ func TestHandleRackAction_SuspendWithPublisher(t *testing.T) {
 	}
 
 	// Verify publishStatus was called
-	if mockPub.PublishedTopic != "flux.agent.notify."+id1 {
+	if mockPub.PublishedTopic != "flux.agent.notify.rack-1."+id1 {
 		t.Errorf("Wrong topic: %s", mockPub.PublishedTopic)
 	}
 }
@@ -422,7 +433,7 @@ func TestHandleRackAction_ActivateWithPublisher(t *testing.T) {
 		t.Errorf("Expected 200, got %d", w.Result().StatusCode)
 	}
 
-	if mockPub.PublishedTopic != "flux.agent.notify."+id1 {
+	if mockPub.PublishedTopic != "flux.agent.notify.rack-1."+id1 {
 		t.Errorf("Wrong topic: %s", mockPub.PublishedTopic)
 	}
 }
@@ -467,10 +478,11 @@ func TestHandleTopology(t *testing.T) {
 	}
 }
 
+// A shutdown answers once, and the audit trail records it.
 func TestHandleRackAction_Shutdown(t *testing.T) {
-	mockReg := &MockRegistry{}
-	signer := &pki.ClusterKey{} // Mock signer
-	s := NewServer(mockReg, nil, signer, nil, nil, uuid.Nil, uuid.Nil, nil, nil, nil)
+	events := &capturePub{}
+	s := NewServer(&MockRegistry{}, &MockPublisher{}, nil, nil, nil, uuid.Nil, uuid.Nil, nil, nil, nil)
+	s.records = &record.Emitter{Pub: events, Subject: "flux.record.mixer"}
 
 	id1 := "00000000-0000-0000-0000-000000000001"
 	req := httptest.NewRequest("POST", "/api/v1/racks/"+id1+"/shutdown", nil)
@@ -479,10 +491,10 @@ func TestHandleRackAction_Shutdown(t *testing.T) {
 	w := httptest.NewRecorder()
 	s.handleRackAction(w, req)
 
-	// Will fail if rack not found in Get
-	if w.Result().StatusCode != http.StatusOK {
-		t.Logf("Shutdown failed as expected (no rack in mock): %d", w.Result().StatusCode)
-	}
+	require.Equal(t, http.StatusOK, w.Code)
+	require.JSONEq(t, `{"status":"shutdown_command_sent"}`, w.Body.String(), "the answer is the command sent, and nothing after it")
+	require.Len(t, events.events, 1)
+	require.Equal(t, "rack.shutdown", events.events[0].Action)
 }
 
 func TestHandleRackAction_LogLevel(t *testing.T) {
@@ -530,6 +542,10 @@ type MockScenarioController struct {
 	ActivateFunc func(ctx context.Context, name string) error
 	// PushActiveToRackSinceFunc, when set, replaces the push.
 	PushActiveToRackSinceFunc func(ctx context.Context, rack string, since time.Time) error
+	// Name and Version are what CurrentName and CurrentVersion answer, when set.
+	Name, Version string
+	// ActiveScenario is what GetActiveScenario answers; nil means none is active.
+	ActiveScenario *registry.Scenario
 }
 
 func (m *MockScenarioController) Import(ctx context.Context, data []byte, dryRun bool) (string, error) {
@@ -545,13 +561,19 @@ func (m *MockScenarioController) Activate(ctx context.Context, name string) erro
 	return nil
 }
 func (m *MockScenarioController) CurrentVersion() string {
+	if m.Version != "" {
+		return m.Version
+	}
 	return "1.0"
 }
 func (m *MockScenarioController) CurrentName() string {
+	if m.Name != "" {
+		return m.Name
+	}
 	return "test-scenario"
 }
 func (m *MockScenarioController) GetActiveScenario() *registry.Scenario {
-	return nil
+	return m.ActiveScenario
 }
 func (m *MockScenarioController) PushActiveToRackSince(ctx context.Context, rack string, since time.Time) error {
 	if m.PushActiveToRackSinceFunc != nil {
@@ -737,5 +759,47 @@ func TestHandleGears(t *testing.T) {
 	s.handleGearManifest(w, req)
 	if w.Result().StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown gear: status %d, want 404", w.Result().StatusCode)
+	}
+}
+
+// A scenario whose gear config has a key the gear does not declare is refused
+// on the import, with a 400 that names the gear and the key, and nothing is
+// stored. A dry run is refused the same way. A scenario with only declared keys
+// goes through.
+func TestHandleScenarioImport_RefusesUnknownGearConfigKey(t *testing.T) {
+	imported := 0
+	mockSC := &MockScenarioController{ImportFunc: func(context.Context, []byte, bool) (string, error) {
+		imported++
+		return "ok", nil
+	}}
+	s := NewServer(&MockRegistry{}, nil, nil, mockSC, nil, uuid.Nil, uuid.Nil, nil, nil, nil)
+
+	scenario := func(extra string) string {
+		return "meta:\n  name: t\n  version: \"1\"\ngears:\n  - name: srv\n    type: io_iso8583\n    config:\n      mode: server\n      bind: \":8583\"\n" + extra
+	}
+	for _, q := range []string{"?dry_run=true", "?activate=true", ""} {
+		imported = 0
+		req := httptest.NewRequest("POST", "/api/v1/scenario/import"+q, strings.NewReader(scenario("      stric_connection_routing: false\n")))
+		w := httptest.NewRecorder()
+		s.handleScenarioImport(w, req)
+		body := w.Body.String()
+		if w.Result().StatusCode != http.StatusBadRequest {
+			t.Errorf("%q: status = %d, want 400 (%s)", q, w.Result().StatusCode, body)
+		}
+		for _, want := range []string{"invalid gear config", `gear "srv"`, "io_iso8583", "stric_connection_routing"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%q: the answer lacks %q: %s", q, want, body)
+			}
+		}
+		if imported != 0 {
+			t.Errorf("%q: the controller was called %d time(s) for a refused scenario", q, imported)
+		}
+	}
+
+	req := httptest.NewRequest("POST", "/api/v1/scenario/import?dry_run=true", strings.NewReader(scenario("")))
+	w := httptest.NewRecorder()
+	s.handleScenarioImport(w, req)
+	if w.Result().StatusCode != http.StatusOK {
+		t.Errorf("a scenario with declared keys only: status = %d, want 200 (%s)", w.Result().StatusCode, w.Body.String())
 	}
 }

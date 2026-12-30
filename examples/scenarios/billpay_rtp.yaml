@@ -1,7 +1,7 @@
 # The scenario of the tutorial "Bridge ISO 8583 and ISO 20022".
 meta:
   name: "billpay_rtp"
-  version: "1.0.0"
+  version: "1.0.1"
 
 racks:
   - name: "rack-switch"
@@ -17,8 +17,8 @@ gears:
     type: "io_iso8583"
     deploy: "rack-switch"
     labels:
-      peer: "Payment terminals"
-      peer_played_by: "iso8583-tool"
+      name: "Payment terminals"
+      played_by: "iso8583-tool"
     config:
       mode: "server"
       bind: ":8583"
@@ -30,7 +30,7 @@ gears:
     type: "codec_iso8583"
     deploy: "rack-switch"
     config:
-      spec_path: "iso8583-v87-ascii:v3.0.0"
+      spec_path: "iso8583-v87-ascii:v3.1.2"
       direction: "decode"
       on_error: "reject"
 
@@ -38,7 +38,7 @@ gears:
     type: "translate"
     deploy: "rack-switch"
     config:
-      spec_path: "billpay-rtp:v1.0.0"
+      spec_path: "billpay-rtp:v1.0.1"
       translation: "payment_request"
       validation: "enforce"
       on_error: "reject"
@@ -89,7 +89,7 @@ gears:
     type: "translate"
     deploy: "rack-switch"
     config:
-      spec_path: "billpay-rtp:v1.0.0"
+      spec_path: "billpay-rtp:v1.0.1"
       translation: "payment_status"
       validation: "enforce"
       on_error: "reject"
@@ -122,7 +122,7 @@ gears:
     type: "codec_iso8583"
     deploy: "rack-switch"
     config:
-      spec_path: "iso8583-v87-ascii:v3.0.0"
+      spec_path: "iso8583-v87-ascii:v3.1.2"
       direction: "encode"
       on_error: "reject"
 

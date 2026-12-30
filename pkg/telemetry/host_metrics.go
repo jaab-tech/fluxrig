@@ -25,7 +25,7 @@ func InitHostMetrics(ctx context.Context, cfg MetricsConfig) error {
 	if cfg.RuntimeEnabled {
 		// runtime.Start() initializes Go runtime metrics.
 		// It uses the global MeterProvider.
-		if err := runtime.Start(runtime.WithMinimumReadMemStatsInterval(time.Second)); err != nil {
+		if err := runtime.Start(runtime.WithMinimumRefreshInterval(time.Second)); err != nil {
 			return fmt.Errorf("failed to start runtime metrics: %w", err)
 		}
 	}

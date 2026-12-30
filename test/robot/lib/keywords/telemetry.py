@@ -14,6 +14,7 @@ from datetime import datetime
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from reporting.renderer import renderer
+from ports import port as shifted_port
 
 class TelemetryKeywords:
     """
@@ -1277,7 +1278,7 @@ class TelemetryKeywords:
             logger.error(f"Failed to generate detailed report: {e}")
 
     @keyword
-    def get_server_metrics(self, api_url="http://localhost:8090", metric_name="flux.gear.messages_in"):
+    def get_server_metrics(self, api_url=f"http://localhost:{shifted_port(8090)}", metric_name="flux.gear.messages_in"):
         """
         Queries Mixer API for server-side metrics.
         Returns list of points: {timestamp, value, attributes}.
@@ -1331,7 +1332,7 @@ class TelemetryKeywords:
             return []
 
     @keyword
-    def get_gear_metrics(self, api_url="http://localhost:8090"):
+    def get_gear_metrics(self, api_url=f"http://localhost:{shifted_port(8090)}"):
         """
         Fetches gear metrics and returns a dict mapping gear_id -> points.
         """

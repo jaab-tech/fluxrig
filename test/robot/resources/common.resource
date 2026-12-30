@@ -2,9 +2,11 @@ Library    ISO8583Library
 Library    fluxrigLibrary
 
 *** Variables ***
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
 ${ISO_HOST}      localhost
-${ISO_PORT}      8583
-${MOCK_PORT}     8590
+${ISO_PORT}      ${{ str(8583 + int($PORT_OFFSET)) }}
+${MOCK_PORT}     ${{ str(8590 + int($PORT_OFFSET)) }}
 ${REPORT_DIR}    ${CURDIR}/../results    # Robot Framework global results
 
 *** Keywords ***

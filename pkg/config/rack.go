@@ -4,6 +4,8 @@
 package config
 
 import (
+	"fmt"
+
 	"github.com/google/uuid"
 	"github.com/knadh/koanf/parsers/toml"
 	"github.com/knadh/koanf/providers/env"
@@ -23,7 +25,11 @@ type RackConfig struct {
 
 // RackSettings defines identity and lifecycle timeouts.
 type RackSettings struct {
-	NamePrefix         string    `koanf:"name_prefix"`
+	NamePrefix string `koanf:"name_prefix"`
+	// Kind is empty for a Rack. A node of another kind enrolls with it, runs
+	// no scenario, and runs the code this binary registers for the kind once
+	// its enrollment is active. "robot-runner" is the only other kind.
+	Kind               string    `koanf:"kind" example:"robot-runner"`
 	MachineID          uuid.UUID `koanf:"-"` // Runtime only: set via Passport or Mixer assignment
 	IP                 string    `koanf:"ip" example:"10.0.0.5"`
 	ConvergenceTimeout string    `koanf:"convergence_timeout"`
@@ -39,6 +45,14 @@ type RackSettings struct {
 	// long an emitting gear waits for room in a full queue before it gets an error.
 	LaneQueueSize   int    `koanf:"lane_queue_size" example:"1024"`
 	LaneSendTimeout string `koanf:"lane_send_timeout" example:"5s"`
+	// StopQuiesceTimeout bounds how long a scenario reload or a shutdown waits for
+	// the hot lane to empty before it stops the gears. HandlerStopWait bounds how
+	// long removing a wire waits for a handler that is still running.
+	StopQuiesceTimeout string `koanf:"stop_quiesce_timeout" example:"5s"`
+	HandlerStopWait    string `koanf:"handler_stop_wait" example:"5s"`
+	// ControlQueueSize is how many commands each gear holds before it reads them.
+	// A command that finds the queue full is dropped and logged.
+	ControlQueueSize int `koanf:"control_queue_size" example:"100"`
 	// OutboxMaxMessages caps how many bus-bound emissions wait in memory
 	// while the bus is down. When full the oldest entry is dropped and
 	// counted; the emitting gear is never blocked.
@@ -70,6 +84,30 @@ type RackSettings struct {
 	// from its Passport instead; this value only matters for that first
 	// contact. Never serialized.
 	BootstrapSecret string `koanf:"bootstrap_secret" json:"-" cbor:"-" example:"fluxrig"`
+	// Tap bounds the taps of this Rack: copies of the messages of one gear,
+	// made while somebody looks.
+	Tap TapSettings `koanf:"tap"`
+}
+
+// TapSettings bounds the taps of a Rack.
+type TapSettings struct {
+	// AllowClear lets a tap carry values that are not masked. Off by default.
+	// Turn it on only on a Rack that handles synthetic data: the Mixer can ask
+	// for a clear tap, but only this setting allows it.
+	AllowClear bool `koanf:"allow_clear" example:"false"`
+	// MaxTTL caps the time to live of a tap. A tap that nobody renews stops.
+	MaxTTL string `koanf:"max_ttl" example:"10m"`
+	// MaxRate is how many records one tap publishes per second. Over it, the
+	// Rack drops records and says how many in the next one.
+	MaxRate int `koanf:"max_rate" example:"200"`
+	// MaxRecordBytes caps the size of one record. A bigger record loses the
+	// CBOR bytes of its envelope, then its raw frame, then its envelope, then
+	// its fields.
+	MaxRecordBytes int `koanf:"max_record_bytes" example:"65536"`
+	// PairTTL is how long a tapped request waits for its reply to pair with it.
+	PairTTL string `koanf:"pair_ttl" example:"60s"`
+	// MaxPending caps the tapped requests that wait for a reply.
+	MaxPending int `koanf:"max_pending" example:"10000"`
 }
 
 // LoadRack reads configuration from a TOML file and Environment Variables.
@@ -87,6 +125,7 @@ func LoadRack(path string) (*RackConfig, error) {
 	_ = k.Set("logging.max_size_mb", 100)
 	_ = k.Set("logging.max_backups", 7)
 	_ = k.Set("logging.compress", true)
+	_ = k.Set("logging.error_grace", "30s")
 	_ = k.Set("logging.throttling.enabled", true)
 	_ = k.Set("logging.throttling.rate", 500.0)
 	_ = k.Set("logging.throttling.burst", 50)
@@ -107,6 +146,9 @@ func LoadRack(path string) (*RackConfig, error) {
 	_ = k.Set("rack.handshake_interval", "500ms")
 	_ = k.Set("rack.lane_queue_size", 1024)
 	_ = k.Set("rack.lane_send_timeout", "5s")
+	_ = k.Set("rack.stop_quiesce_timeout", "5s")
+	_ = k.Set("rack.handler_stop_wait", "5s")
+	_ = k.Set("rack.control_queue_size", 100)
 	_ = k.Set("rack.outbox_max_messages", 10000)
 	_ = k.Set("rack.outbox_drain_retries", 3)
 	_ = k.Set("rack.outbox_order", "subject")
@@ -117,6 +159,12 @@ func LoadRack(path string) (*RackConfig, error) {
 	_ = k.Set("rack.max_hops", 64)
 	_ = k.Set("rack.max_payload_size", 2*1024*1024) // 2MB
 	_ = k.Set("rack.bootstrap_secret", "fluxrig")
+	_ = k.Set("rack.tap.allow_clear", false)
+	_ = k.Set("rack.tap.max_ttl", "10m")
+	_ = k.Set("rack.tap.max_rate", 200)
+	_ = k.Set("rack.tap.max_record_bytes", 65536)
+	_ = k.Set("rack.tap.pair_ttl", "60s")
+	_ = k.Set("rack.tap.max_pending", 10000)
 
 	_ = k.Set("snake.url", "nats://localhost:4222")
 	_ = k.Set("snake.domain", "flux")
@@ -124,10 +172,14 @@ func LoadRack(path string) (*RackConfig, error) {
 	_ = k.Set("snake.stream_name", "flux-msg")
 	_ = k.Set("snake.connect_timeout", "10s")
 	_ = k.Set("snake.reconnect_wait", "1s")
+	_ = k.Set("snake.ping_interval", DefaultPingInterval)
+	_ = k.Set("snake.max_pings_out", DefaultMaxPingsOut)
+	_ = k.Set("snake.ack_wait", DefaultAckWait)
 	_ = k.Set("snake.operation_timeout", "5s")
 	_ = k.Set("snake.subscription_retry_wait", "200ms")
 	_ = k.Set("snake.subscription_retry_attempts", 5)
 	_ = k.Set("snake.inactive_threshold", "30s")
+	_ = k.Set("snake.wire_consumer_inactive_threshold", "0s")
 	_ = k.Set("snake.convergence_delay", "100ms")
 	_ = k.Set("snake.initial_retry_wait", "500ms")
 	_ = k.Set("snake.initial_retry_attempts", 10)
@@ -136,6 +188,9 @@ func LoadRack(path string) (*RackConfig, error) {
 	_ = k.Set("snake.dlq_enabled", true)
 	_ = k.Set("snake.dlq_subject", "flux.dlq")
 	_ = k.Set("snake.dlq_publish_timeout", "5s")
+	_ = k.Set("snake.failover_after", 2)
+	_ = k.Set("snake.consumer_replicas", 0)
+	_ = k.Set("snake.consumer_missed_heartbeats", 2)
 
 	// 2. Load from File
 	if path != "" {
@@ -199,6 +254,22 @@ func LoadRack(path string) (*RackConfig, error) {
 	// consumer that discards the parse error and treats zero as real.
 	if err := validateDurations(&cfg); err != nil {
 		return nil, err
+	}
+
+	if err := cfg.Snake.validatePings(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Snake.validateAckWait(); err != nil {
+		return nil, err
+	}
+	if cfg.Snake.ConsumerReplicas < 0 {
+		return nil, fmt.Errorf("snake.consumer_replicas must not be negative, got %d", cfg.Snake.ConsumerReplicas)
+	}
+	if cfg.Snake.ConsumerMissedHeartbeats < 1 {
+		return nil, fmt.Errorf("snake.consumer_missed_heartbeats must be at least 1, got %d", cfg.Snake.ConsumerMissedHeartbeats)
+	}
+	if cfg.Snake.FailoverAfter < 0 {
+		return nil, fmt.Errorf("snake.failover_after must not be negative, got %d", cfg.Snake.FailoverAfter)
 	}
 
 	// 5. Final fallback for fields that don't map perfectly via koanf tags

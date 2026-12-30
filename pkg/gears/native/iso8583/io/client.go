@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/jaab-tech/fluxrig/pkg/events"
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
 	"github.com/jaab-tech/fluxrig/pkg/idgen"
 	loggerPkg "github.com/jaab-tech/fluxrig/pkg/logger"
@@ -37,6 +39,17 @@ type Client struct {
 	// (true on connect, false on disconnect). A client owns exactly one
 	// connection, so this is the gear's link state.
 	linkState func(up bool, connID string)
+	// connEvent, when set, observes each connection that opens and closes.
+	connEvent connEventFunc
+	// loopDone is closed when the dial loop has returned.
+	loopDone chan struct{}
+	stopOnce sync.Once
+	// firstUp is closed when the first connection is up, and startedAt is when
+	// the gear started: a send before the first connection waits for it until
+	// start_wait after startedAt.
+	firstUp     chan struct{}
+	firstUpOnce sync.Once
+	startedAt   time.Time
 
 	// Metrics
 	meter       metric.Meter
@@ -69,6 +82,8 @@ func NewClient(cfg *Config, log *slog.Logger, emit func(*fluxmsg.FluxMsg), idGen
 		emit:        emit,
 		idGen:       idGen,
 		done:        make(chan struct{}),
+		loopDone:    make(chan struct{}),
+		firstUp:     make(chan struct{}),
 		meter:       meter,
 		msgsIn:      msgsIn,
 		msgsOut:     msgsOut,
@@ -77,6 +92,16 @@ func NewClient(cfg *Config, log *slog.Logger, emit func(*fluxmsg.FluxMsg), idGen
 		latency:     latency,
 		connsActive: connsActive,
 		connsTotal:  connsTotal,
+	}
+}
+
+// OnConnEvent registers an observer for each connection that opens and closes.
+// Must be called before Start.
+func (c *Client) OnConnEvent(fn connEventFunc) { c.connEvent = fn }
+
+func (c *Client) notifyConn(event string, connection *Connection, reason string) {
+	if c.connEvent != nil {
+		c.connEvent(event, connection.id, connection.conn.RemoteAddr(), reason)
 	}
 }
 
@@ -94,15 +119,21 @@ func (c *Client) Start(_ context.Context) error {
 		c.tlsConf = conf
 	}
 	c.log.Info("starting client", "target", c.config.Connect, "tls", c.config.TLS.Enabled)
+	c.startedAt = time.Now()
 	go c.runLoop()
 	return nil
 }
 
 func (c *Client) runLoop() {
+	defer close(c.loopDone)
+	// The process settles while this connection is down: a send that fails
+	// meanwhile is a warning until logging.error_grace after it is up.
+	defer loggerPkg.Drop(c.settleKey())
 	for {
 		if !isActive(c.done) {
 			return
 		}
+		loggerPkg.Hold(c.settleKey())
 
 		d := net.Dialer{Timeout: time.Duration(c.config.ConnectTimeout)}
 		var conn net.Conn
@@ -140,6 +171,8 @@ func (c *Client) handleConn(conn net.Conn) {
 	connection := &Connection{id: connID, conn: conn}
 
 	c.connPtr.Store(connection)
+	c.firstUpOnce.Do(func() { close(c.firstUp) })
+	loggerPkg.Release(c.settleKey())
 
 	ctx := context.Background()
 	c.connsTotal.Add(ctx, 1)
@@ -148,6 +181,7 @@ func (c *Client) handleConn(conn net.Conn) {
 		c.linkState(true, connID)
 	}
 
+	reason := events.ReasonStopped
 	defer func() {
 		c.connsActive.Add(ctx, -1)
 		c.connPtr.Store(nil)
@@ -155,9 +189,14 @@ func (c *Client) handleConn(conn net.Conn) {
 		if c.linkState != nil {
 			c.linkState(false, connID)
 		}
+		if connection.byCommand.Load() {
+			reason = events.ReasonClosedByCommand
+		}
+		c.notifyConn(events.Closed, connection, reason)
 	}()
 
 	c.log.Info("connected", "target", c.config.Connect, "conn_id", connID)
+	c.notifyConn(events.Opened, connection, "")
 
 	for {
 		if !isActive(c.done) {
@@ -170,6 +209,7 @@ func (c *Client) handleConn(conn net.Conn) {
 		// requests. readFrame then bounds the body read by ReadTimeout.
 		if err := setReadDeadline(conn, time.Duration(c.config.IdleTimeout)); err != nil {
 			c.log.Warn("failed to set read deadline", "error", err)
+			reason = closeReason(err, c.done)
 			return
 		}
 
@@ -181,6 +221,7 @@ func (c *Client) handleConn(conn net.Conn) {
 			} else {
 				c.log.Warn("read error", "target", c.config.Connect, "conn_id", connID, "error", err)
 			}
+			reason = closeReason(err, c.done)
 			return
 		}
 
@@ -228,7 +269,7 @@ func (c *Client) handleConn(conn net.Conn) {
 		// TRACE logging
 		if c.log.Enabled(ctx, loggerPkg.LevelTrace) {
 			args := []any{
-				"flux_id", fmt.Sprintf("0x%x", msg.FluxID),
+				"flux_id", msg.FluxID.String(),
 				"conn_id", connID,
 				"mti", frameInfo.MTI,
 				"variant", c.config.Variant,
@@ -292,6 +333,9 @@ func (c *Client) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Fl
 	start := time.Now()
 	conn := c.connPtr.Load()
 	if conn == nil {
+		conn = c.awaitFirstConnection(ctx)
+	}
+	if conn == nil {
 		return nil, fmt.Errorf("client not connected")
 	}
 
@@ -332,7 +376,7 @@ func (c *Client) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Fl
 		// Layer 1.5 inspection to provide MTI/Fields in trace even on egress
 		info := c.inspect(msg.RawPayload, msg.Metadata)
 		args := []any{
-			"flux_id", fmt.Sprintf("0x%x", msg.FluxID),
+			"flux_id", msg.FluxID.String(),
 			"target", c.config.Connect,
 			"variant", c.config.Variant,
 			"mti", info.MTI,
@@ -383,6 +427,30 @@ func (c *Client) Process(ctx context.Context, msg *fluxmsg.FluxMsg) (*fluxmsg.Fl
 	return nil, nil
 }
 
+// awaitFirstConnection waits for the first connection while the start window
+// is open, and returns it, or nil when the window closes, the client stops or
+// ctx ends first. Once the first connection has been up, it returns at once: a
+// connection that dropped later is an outage, and a send that waited through
+// one would hold every message behind it.
+func (c *Client) awaitFirstConnection(ctx context.Context) *Connection {
+	if c.config.StartWait <= 0 || c.startedAt.IsZero() {
+		return nil
+	}
+	left := time.Until(c.startedAt.Add(time.Duration(c.config.StartWait)))
+	if left <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(left)
+	defer timer.Stop()
+	select {
+	case <-c.firstUp:
+	case <-timer.C:
+	case <-c.done:
+	case <-ctx.Done():
+	}
+	return c.connPtr.Load()
+}
+
 func (c *Client) buildFrame(payload []byte) ([]byte, error) {
 	return c.config.encodeFrame(payload)
 }
@@ -399,17 +467,33 @@ func (c *Client) Disconnect(connID string) error {
 		return fmt.Errorf("connection id mismatch: target %s, current %s", connID, conn.id)
 	}
 	c.log.Warn("Forcefully closing connection via Control Plane", "conn_id", conn.id)
+	conn.byCommand.Store(true)
 	return conn.conn.Close()
 }
 
 // Stop closes the client connection.
 func (c *Client) Stop() error {
-	close(c.done)
+	c.stopOnce.Do(func() { close(c.done) })
 	conn := c.connPtr.Load()
-	if conn != nil {
-		_ = conn.conn.Close()
+	if conn == nil {
+		return nil
 	}
-	return nil
+	_ = conn.conn.Close()
+
+	// The handler reports the closed connection after the socket closes. With
+	// nothing connected there is nothing to wait for.
+	timeout := time.Duration(c.config.StopTimeout)
+	if timeout <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-c.loopDone:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("io_iso8583: the connection handler is still running %s after stop", timeout)
+	}
 }
 
 // Drain signals the client to stop accepting new work.
@@ -471,3 +555,6 @@ func (c *Client) inspect(payload []byte, meta map[string]string) FrameInfo {
 
 	return info
 }
+
+// settleKey names the hold of this client on the settling of the process.
+func (c *Client) settleKey() string { return fmt.Sprintf("tcp client %s %p", c.config.Connect, c) }

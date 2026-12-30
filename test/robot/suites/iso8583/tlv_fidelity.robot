@@ -19,7 +19,9 @@ Suite Setup       Initialize TLV Suite    ${CURDIR}
 Suite Teardown    Teardown TLV Suite
 
 *** Variables ***
-${MIXER_PORT}       8090
+# Every port below is moved by FLUXRIG_TEST_PORT_OFFSET (lib/ports.py).
+${PORT_OFFSET}    %{FLUXRIG_TEST_PORT_OFFSET=0}
+${MIXER_PORT}       ${{ str(8090 + int($PORT_OFFSET)) }}
 ${WORK_DIR}         ${EMPTY}
 
 # A 0100 carrying PAN, STAN, terminal ID and DE 55 with four EMV tags.

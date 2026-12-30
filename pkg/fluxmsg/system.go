@@ -5,6 +5,8 @@ package fluxmsg
 
 import (
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/google/uuid"
@@ -20,6 +22,35 @@ const (
 	SubjectScenarioSuffix = ".scenario"
 )
 
+// SubjectToken makes a name one NATS subject token: letters, digits, "-" and
+// "_", with anything else replaced by "_" and the ends trimmed. The Mixer and
+// the Rack build the subjects of a Rack from its name with it, so both arrive
+// at the same subject, and neither a separator nor a wildcard survives.
+func SubjectToken(name string) string {
+	safe := strings.ReplaceAll(name, "..", "")
+	safe = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			return r
+		default:
+			return '_'
+		}
+	}, safe)
+	safe = strings.Trim(safe, "_-")
+	if safe == "" {
+		safe = "unnamed"
+	}
+	return safe
+}
+
+// NotifySubject is where the Mixer sends a Rack its status, commands and
+// passport. The Rack's name comes first, so a NATS that limits each Rack to
+// its own subjects can keep a Rack from reading another Rack's passport, which
+// carries that Rack's secret.
+func NotifySubject(rack string, machineID uuid.UUID) string {
+	return fmt.Sprintf("flux.agent.notify.%s.%s", SubjectToken(rack), machineID)
+}
+
 // HelloPayload is sent by the Rack Agent on startup.
 type HelloPayload struct {
 	Name      string         `cbor:"name"`
@@ -30,6 +61,10 @@ type HelloPayload struct {
 	Port      int            `cbor:"port"`
 	Version   string         `cbor:"version"`
 	Config    map[string]any `cbor:"config"`
+	// Kind says what the node is: empty for a Rack, registry.KindRobotRunner
+	// for a runner of the Robot suites. The Mixer keeps the kind of the
+	// first registration.
+	Kind string `cbor:"kind,omitempty"`
 }
 
 // HeartbeatPayload is sent periodically by the Rack.
@@ -145,6 +180,22 @@ type ScenarioPayload struct {
 	Scenario  []byte    `cbor:"scenario"`   // YAML-encoded scenario (projected for this rack)
 	Timestamp int64     `cbor:"timestamp"`  // Unix timestamp
 
+	// Reapply is set by an activation, and not by the push a Rack gets when
+	// it connects. A Rack applies such a scenario even when its gears
+	// already run it, which restarts them: that is how an operator restarts
+	// a gear that stopped. A Rack applies one activation once, however
+	// often the push is delivered (Timestamp tells them apart).
+	Reapply bool `cbor:"reapply,omitempty"`
+
+	// ActivatedAt is when the Mixer activated the scenario, in Unix
+	// nanoseconds, sent with every push. A Rack that creates the consumer of
+	// a wire on the bus starts it at this time, not at new messages: what
+	// another Rack sent before this one subscribed is then delivered. The
+	// bus stamps messages with the clock of its server, so the Mixer and
+	// the bus servers keep one time (NTP). Zero when the Mixer does not know
+	// it: such a consumer starts at new messages.
+	ActivatedAt int64 `cbor:"activated_at,omitempty"`
+
 	// Specs are the spec artefacts this scenario names, carried with it.
 	//
 	// They travel in the same message rather than in one of their own so that a
@@ -171,6 +222,15 @@ func (s *ScenarioPayload) ToData() (map[string]any, error) {
 }
 
 // ParseScenarioPayload extracts ScenarioPayload from FluxMsg.Data
+// ActivatedTime is ActivatedAt as a time, zero when it is not set. It is
+// safe on a nil payload.
+func (p *ScenarioPayload) ActivatedTime() time.Time {
+	if p == nil || p.ActivatedAt <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, p.ActivatedAt)
+}
+
 func ParseScenarioPayload(data map[string]any) (*ScenarioPayload, error) {
 	var s ScenarioPayload
 	if err := fromMap(data, &s); err != nil {

@@ -26,6 +26,12 @@ type Protocol interface {
 	HasMessage(message string) bool
 	PairsWith(message string) string
 	HasAlias(message, alias string) bool
+	// Locate says where an alias is on the wire of a message, for a reader:
+	// "DE 4" in ISO 8583, the element path in ISO 20022. It is empty when the
+	// message has no such alias.
+	Locate(message, alias string) string
+	// MessageName is the name the catalog gives a message, or empty.
+	MessageName(message string) string
 	// CurrencyAlias returns the alias of the currency that goes with an
 	// amount alias, when the spec binds one.
 	CurrencyAlias(message, amountAlias string) (string, bool)
@@ -88,6 +94,11 @@ func (p iso20022Protocol) HasAlias(m, a string) bool {
 	_, ok := p.s.AliasPath(m, a)
 	return ok
 }
+func (p iso20022Protocol) MessageName(m string) string { return p.s.Catalog[m].Name }
+func (p iso20022Protocol) Locate(m, a string) string {
+	path, _ := p.s.AliasPath(m, a)
+	return path
+}
 func (p iso20022Protocol) CurrencyAlias(m, amount string) (string, bool) {
 	path, ok := p.s.AliasPath(m, amount)
 	if !ok {
@@ -146,6 +157,14 @@ func (p iso8583Protocol) PairsWith(m string) string { return p.sem.Messages.Cata
 func (p iso8583Protocol) HasAlias(_, a string) bool {
 	_, ok := p.meta.IDByAlias[a]
 	return ok
+}
+func (p iso8583Protocol) MessageName(m string) string { return p.sem.Messages.Catalog[m].Name }
+func (p iso8583Protocol) Locate(_, a string) string {
+	de, ok := p.meta.IDByAlias[a]
+	if !ok {
+		return ""
+	}
+	return "DE " + strconv.Itoa(de)
 }
 func (p iso8583Protocol) CurrencyAlias(_, amount string) (string, bool) {
 	de, ok := p.meta.IDByAlias[amount]

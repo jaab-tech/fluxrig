@@ -28,6 +28,18 @@ type FieldMeta struct {
 	SubAliases  map[int]map[string]string // Field ID -> SubKey -> Alias
 	IDByAlias   map[string]int
 	SecureIDs   map[int]bool
+	// CorrelateOn names, by alias, the fields that pair a response with its
+	// request, in the order the spec lists them.
+	CorrelateOn []string
+	// Flows holds, for each MTI of the spec's message catalog, its flow
+	// (request or response) and the MTI it pairs with.
+	Flows map[string]MessageFlow
+}
+
+// MessageFlow is what the message catalog says about one MTI.
+type MessageFlow struct {
+	Flow      string
+	PairsWith string
 }
 
 // LoadSpec reads a spec file and returns the Moov MessageSpec it describes,

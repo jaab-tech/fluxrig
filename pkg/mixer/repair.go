@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/jaab-tech/fluxrig/pkg/config"
+	"github.com/jaab-tech/fluxrig/pkg/events"
 	"github.com/jaab-tech/fluxrig/pkg/pki"
 	"github.com/jaab-tech/fluxrig/pkg/snake"
 )
@@ -52,15 +52,37 @@ func messageSubjects(cfg *config.SnakeConfig) []string {
 	return subjects
 }
 
+// eventSubjects is the subject set of the stream of durable events.
+func eventSubjects(cfg *config.SnakeConfig) []string {
+	subjects := []string{events.SubjectRoot + ".>"}
+	if cfg.Domain != "flux" && cfg.Domain != "" {
+		subjects = append(subjects, fmt.Sprintf("%s.evt.>", cfg.Domain))
+	}
+	return subjects
+}
+
+// eventsMaxAge is the age limit of the stream of durable events. A value that
+// does not parse selects the default: zero would mean no limit.
+func eventsMaxAge(cfg *config.SnakeConfig) time.Duration {
+	age, err := time.ParseDuration(cfg.EventsMaxAge)
+	if err != nil || age <= 0 {
+		return events.DefaultStreamMaxAge
+	}
+	return age
+}
+
 // expectedStreams returns the streams the Mixer manages, each with the
 // subjects and retention it would provision. Repair diagnoses exactly these.
 func expectedStreams(cfg *config.MixerConfig) []snake.ExpectedStream {
 	var expected []snake.ExpectedStream
+	streamMaxAge, _ := time.ParseDuration(cfg.Snake.StreamMaxAge)
 
 	if cfg.Snake.StreamName != "" {
 		expected = append(expected, snake.ExpectedStream{
 			Name:     cfg.Snake.StreamName,
 			Subjects: messageSubjects(&cfg.Snake),
+			MaxAge:   streamMaxAge,
+			MaxBytes: cfg.Snake.StreamMaxBytes,
 		})
 	}
 
@@ -68,6 +90,8 @@ func expectedStreams(cfg *config.MixerConfig) []snake.ExpectedStream {
 		expected = append(expected, snake.ExpectedStream{
 			Name:     cfg.Telemetry.StreamName,
 			Subjects: []string{cfg.Telemetry.BaseSubject + ".>"},
+			MaxAge:   streamMaxAge,
+			MaxBytes: cfg.Snake.StreamMaxBytes,
 		})
 	}
 
@@ -86,8 +110,40 @@ func expectedStreams(cfg *config.MixerConfig) []snake.ExpectedStream {
 			Name:     "flux-dlq",
 			Subjects: []string{strings.TrimSuffix(prefix, ".") + ".>"},
 			MaxAge:   maxAge,
+			MaxBytes: cfg.Snake.StreamMaxBytes,
 		})
 	}
+
+	if cfg.Record.Enabled && cfg.Record.Stream != "" {
+		var rawAge time.Duration
+		if cfg.Record.MaxAge != "" {
+			rawAge, _ = time.ParseDuration(cfg.Record.MaxAge)
+		}
+		expected = append(expected, snake.ExpectedStream{
+			Name:        cfg.Record.Stream,
+			Subjects:    cfg.Record.Subjects,
+			MaxAge:      rawAge,
+			MaxBytes:    cfg.Record.MaxBytes,
+			CheckLimits: true,
+		})
+	}
+	if cfg.Record.Enabled && cfg.Record.SealStream != "" {
+		expected = append(expected, snake.ExpectedStream{
+			Name:        cfg.Record.SealStream,
+			Subjects:    []string{cfg.Record.SealSubject},
+			MaxAge:      0,
+			DenyDelete:  true,
+			DenyPurge:   true,
+			CheckLimits: true,
+		})
+	}
+
+	expected = append(expected, snake.ExpectedStream{
+		Name:     events.StreamName,
+		Subjects: eventSubjects(&cfg.Snake),
+		MaxAge:   eventsMaxAge(&cfg.Snake),
+		MaxBytes: cfg.Snake.EventsMaxBytes,
+	})
 
 	return expected
 }
@@ -99,6 +155,10 @@ func expectedStreams(cfg *config.MixerConfig) []snake.ExpectedStream {
 // an identity: a repair runs against the existing store, read-only on who the
 // Mixer is.
 func Repair(ctx context.Context, cfg *config.MixerConfig, log *slog.Logger, force bool) int {
+	if cfg.Snake.External {
+		fmt.Println("repair works on the embedded store. An external NATS belongs to its operator: use the NATS tools.")
+		return RepairFailed
+	}
 	// Identity is loaded, never generated. A repair on a store whose key is
 	// missing fails here with the same actionable error a normal boot gives,
 	// instead of silently re-rooting authority mid-repair.
@@ -142,7 +202,7 @@ func Repair(ctx context.Context, cfg *config.MixerConfig, log *slog.Logger, forc
 	}
 	defer srv.Shutdown()
 
-	nc, err := nats.Connect(srv.ClientURL())
+	nc, err := srv.InProcessConn()
 	if err != nil {
 		log.Error("repair cannot connect to the embedded server", "error", err)
 		return RepairFailed

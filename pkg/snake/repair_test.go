@@ -39,6 +39,36 @@ func startRepairServer(t *testing.T) (jetstream.JetStream, func()) {
 	}
 }
 
+func TestProvisionAppendOnlyStreamDeniesDeleteAndPurge(t *testing.T) {
+	ctx := context.Background()
+	srv, err := snake.NewServer(ctx, snake.Config{
+		Port: -1, ClusterName: t.Name(), StoreDir: t.TempDir(), StreamName: "",
+	})
+	require.NoError(t, err)
+	defer srv.Shutdown()
+	require.NoError(t, srv.ProvisionAppendOnlyStream(ctx, "flux-record-seals", []string{"flux.record-seal"}, 0, 0, 1))
+
+	nc, err := nats.Connect(srv.ClientURL())
+	require.NoError(t, err)
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	require.NoError(t, err)
+	stream, err := js.Stream(ctx, "flux-record-seals")
+	require.NoError(t, err)
+	info, err := stream.Info(ctx)
+	require.NoError(t, err)
+	assert.True(t, info.Config.DenyDelete)
+	assert.True(t, info.Config.DenyPurge)
+
+	_, err = js.Publish(ctx, "flux.record-seal", []byte(`{"seal":1}`))
+	require.NoError(t, err)
+	state, err := stream.Info(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, state.State.Msgs)
+	assert.Error(t, stream.DeleteMsg(ctx, state.State.FirstSeq), "an API client must not delete a seal")
+	assert.Error(t, stream.Purge(ctx), "an API client must not purge the seal stream")
+}
+
 func wantedStreams() []snake.ExpectedStream {
 	return []snake.ExpectedStream{
 		{Name: "flux-msg", Subjects: []string{"flux.msg.>"}},

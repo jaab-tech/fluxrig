@@ -32,6 +32,12 @@ trap 'cleanup_all_quiet' EXIT INT TERM
 # the port table in the internal e2e-consolidation design notes)
 MIXER_API_PORT=8106
 SNAKE_PORT=4307
+# The proxy the scenarios bind, and the echo server they connect to. The
+# scenarios name 9180 and 9000; import_scenario puts these in their place. The
+# echo port is not 9000 by default because other software often holds it (a
+# ClickHouse server, for one). Set either variable to move a port.
+PROXY_PORT="${COATCHECK_PROXY_PORT:-9180}"
+ECHO_PORT="${COATCHECK_ECHO_PORT:-19000}"
 FLUXRIG_API_URL="http://127.0.0.1:${MIXER_API_PORT}"
 
 # PIDs
@@ -50,14 +56,13 @@ RESULT_TC54=""
 # ==============================================================================
 
 start_echo_server() {
-    local port="${1:-9000}"
+    local port="${1:-$ECHO_PORT}"
     log_info "Starting TCP Echo Server on port $port..."
     cp "$BASE_DIR/tcp_echo_server.py" "$WORK_DIR/tcp_echo_server.py"
     
     python3 "$WORK_DIR/tcp_echo_server.py" "$port" > "$WORK_DIR/rack/logs/echo_server.log" 2>&1 &
     ECHO_PID=$!
-    sleep 1
-    if ! kill -0 $ECHO_PID 2>/dev/null; then
+    if ! wait_for_port "$port" 10 || ! kill -0 $ECHO_PID 2>/dev/null; then
         log_error "TCP Echo Server failed to start"
         cat "$WORK_DIR/rack/logs/echo_server.log"
         return 1
@@ -128,10 +133,14 @@ import_scenario() {
     local scenario_file="$1"
     log_info "Importing scenario: $(basename $scenario_file)"
     
+    # The scenario names the template ports; this run's ports go in their place.
+    local rendered="$WORK_DIR/$(basename "$scenario_file")"
+    sed -e "s/:9180\"/:${PROXY_PORT}\"/" -e "s/localhost:9000\"/localhost:${ECHO_PORT}\"/" "$scenario_file" > "$rendered"
+
     local response
     response=$(curl -s -w "\n%{http_code}" -X POST "${FLUXRIG_API_URL}/api/v1/scenario/import?activate=true" \
         -H "Content-Type: application/x-yaml" \
-        --data-binary @"$scenario_file" 2>/dev/null)
+        --data-binary @"$rendered" 2>/dev/null)
     
     local http_code=$(echo "$response" | tail -n1)
     local body=$(echo "$response" | sed '$d')
@@ -173,8 +182,10 @@ cleanup_all_quiet() {
     [[ -n "$RACK_PID" ]] && kill -9 $RACK_PID 2>/dev/null || true
     [[ -n "$MIXER_PID" ]] && kill -9 $MIXER_PID 2>/dev/null || true
 
-    # Final sweep of ports (quietly)
-    lsof -ti :$MIXER_API_PORT -ti :$SNAKE_PORT -ti :9180 -ti :9000 2>/dev/null | xargs kill -9 2>/dev/null || true
+    # The next case uses the same ports: return once these are gone.
+    for pid in $ECHO_PID $RACK_PID $MIXER_PID; do
+        wait "$pid" 2>/dev/null || true
+    done
     
     # ISOLATION HARDENING: Clean data directories between tests
     if [[ -d "$WORK_DIR" ]]; then
@@ -196,7 +207,7 @@ test_TC01_basic_store_restore() {
     
     start_mixer_local || return 1
     start_rack_local "proxy-rack" || return 1
-    start_echo_server 9000 || return 1
+    start_echo_server "$ECHO_PORT" || return 1
     
     import_scenario "$BASE_DIR/scenarios/tc01_basic.yaml" || log_warn "Scenario import issue"
     
@@ -205,7 +216,7 @@ test_TC01_basic_store_restore() {
     # Send request to trigger store/restore (Custom Protocol: Payload=Key)
     log_info "Sending Custom TCP Request (tx001)..."
     # Send "tx001". io_tcp ScanLines splits it. Payload="tx001".
-    response=$(echo "tx001" | nc -w 2 127.0.0.1 9180)
+    response=$(echo "tx001" | nc -w 2 127.0.0.1 "$PROXY_PORT")
     log_info "Response: $response"
     sleep 2
 
@@ -227,7 +238,7 @@ test_TC03_daemon_ttl() {
     
     start_mixer_local || return 1
     start_rack_local "proxy-rack" || return 1
-    start_echo_server 9000 || return 1
+    start_echo_server "$ECHO_PORT" || return 1
     
     import_scenario "$BASE_DIR/scenarios/tc03_ttl.yaml" || log_warn "Scenario import issue"
     
@@ -250,7 +261,7 @@ test_TC20_on_missing_error() {
     
     start_mixer_local || return 1
     start_rack_local "proxy-rack" || return 1
-    start_echo_server 9000 || return 1
+    start_echo_server "$ECHO_PORT" || return 1
     
     import_scenario "$BASE_DIR/scenarios/tc20_on_missing_error.yaml" || log_warn "Scenario import issue"
     
@@ -273,7 +284,7 @@ test_TC54_restore_after_ttl() {
     
     start_mixer_local || return 1
     start_rack_local "proxy-rack" || return 1
-    start_echo_server 9000 || return 1
+    start_echo_server "$ECHO_PORT" || return 1
     
     import_scenario "$BASE_DIR/scenarios/tc54_ttl_expiry.yaml" || log_warn "Scenario import issue"
     
@@ -281,7 +292,7 @@ test_TC54_restore_after_ttl() {
     
     # 1. Test SHORT TTL (3s) -> Should Expire (Delay 4s)
     log_info "TEST 1: Sending 'delay:4:short' (TTL 3s)..."
-    (echo -n "delay:4:short|"; sleep 5) | nc -w 6 127.0.0.1 9180
+    (echo -n "delay:4:short|"; sleep 5) | nc -w 6 127.0.0.1 "$PROXY_PORT"
     
     sleep 15 # Flush logs (High latency safe)
     if grep -E -q "missing context|coat missing" "$WORK_DIR/rack/logs/rack.log" 2>/dev/null; then
@@ -293,7 +304,10 @@ test_TC54_restore_after_ttl() {
     fi
 
     log_info "TEST 2: Sending 'delay:10:long' (TTL 10s)..."
-    (echo -n "delay:10:long|"; sleep 12) | nc -w 15 127.0.0.1 9180 &
+    # Lines logged before the send cannot hold this key's expiry: skip them
+    # so only the expiry of this send counts.
+    SKIP_LINES=$(wc -l < "$WORK_DIR/rack/logs/rack.log")
+    (echo -n "delay:10:long|"; sleep 12) | nc -w 15 127.0.0.1 "$PROXY_PORT" &
     PID_NC=$!
     
     # Key "delay:10:long" -> Base64 "ZGVsYXk6MTA6bG9uZw" (Standard, but URL-safe might differ slightly? No, alphanum is same)
@@ -312,11 +326,15 @@ test_TC54_restore_after_ttl() {
         log_info "TEST 2 CHECK 1 PASS: Key still alive at 5s"
     fi
 
-    # Check at 12s (Should be EXPIRED)
+    # The key expires 10s after the store processes the message. Poll for the
+    # expiry line instead of a fixed sleep: on a loaded runner the timer and
+    # the log flush can land past a fixed deadline. That failed this check
+    # intermittently since 2026-11-09 and on every scheduled run since
+    # 2026-11-14, with no code change in between. Lines logged so far are
+    # skipped so only this key's expiry counts.
     wait $PID_NC
-    sleep 2 # Extra buffer
-    
-    if grep "coat expired" "$WORK_DIR/rack/logs/rack.log" | grep -q "$KEY_B64"; then
+
+    if wait_for_log "$WORK_DIR/rack/logs/rack.log" "coat expired.*$KEY_B64" 30 "$SKIP_LINES"; then
          log_info "TEST 2 CHECK 2 PASS: Key expired eventually"
     else
          log_error "TEST 2 FAIL: Key never expired"
@@ -397,15 +415,8 @@ main() {
     # Setup workspace (creates /tmp/fluxrig/work_coatcheck_* and symlinks to ./work)
     setup_workspace "coatcheck" "$BASE_DIR"
     
-    # Cleanup old processes
-    # Cleanup old processes (Safe Mode)
-    log_info "Cleaning up old processes..."
-    
-    # Kill by port only (this segment's own ports — never by process name:
-    # "pkill fluxrig" matches every fluxrig process on the machine by bare
-    # name, which would kill other segments running concurrently).
-    lsof -ti :$MIXER_API_PORT -ti :$SNAKE_PORT -ti :9180 -ti :9000 2>/dev/null | xargs kill -9 2>/dev/null || true
-    sleep 1 # Allow graceful exit
+    # The ports of this segment must be free.
+    require_free_ports "$MIXER_API_PORT" "$SNAKE_PORT" "$PROXY_PORT" "$ECHO_PORT"
 
     # Build if needed
     if [[ ! -f "$ROOT_DIR/bin/fluxrig" ]]; then

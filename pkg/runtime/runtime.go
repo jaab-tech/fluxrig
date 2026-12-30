@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,17 +31,15 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/manager"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/sdk"
+	"github.com/jaab-tech/fluxrig/pkg/tap"
 	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 )
 
-// stopAllQuiesceTimeout bounds how long stopAll waits for the hot lane to drain
-// before it unsubscribes and stops every gear, the same trade-off Drain's own
-// quiesce already makes against its caller-supplied deadline; past this,
-// stopAll proceeds anyway rather than wedging ApplyScenario or Shutdown over
-// gears that never stop producing. A var, not a rack.* config field yet, the
-// same treatment lane.go's unsubscribeWait already gets for the same reason:
-// making it operator-configurable is a reasonable follow-up, not done here.
-var stopAllQuiesceTimeout = 5 * time.Second
+// defaultStopQuiesce is the default of rack.stop_quiesce_timeout: how long
+// stopAll waits for the hot lane to drain before it unsubscribes and stops
+// every gear. Past it, stopAll proceeds anyway rather than wedging
+// ApplyScenario or Shutdown over gears that never stop producing.
+const defaultStopQuiesce = 5 * time.Second
 
 // Manager orchestrates the lifecycle of Gears on a Rack.
 type Manager struct {
@@ -54,12 +54,16 @@ type Manager struct {
 	timeout            time.Duration
 	convergenceTimeout time.Duration
 	handshakeInterval  time.Duration
+	stopQuiesce        time.Duration // rack.stop_quiesce_timeout; 0 takes defaultStopQuiesce
 
-	activeGears   map[string]sdk.NativeGear
-	gearPorts     map[string]map[string]uuid.UUID // gear -> port -> entityID
-	gearIDs       map[string]uuid.UUID            // gear -> entityID
-	activeSubs    []bus.Subscription
-	hotSubjects   map[string]chan struct{}
+	activeGears map[string]sdk.NativeGear
+	gearPorts   map[string]map[string]uuid.UUID // gear -> port -> entityID
+	gearIDs     map[string]uuid.UUID            // gear -> entityID
+	activeSubs  []bus.Subscription
+	// hotWires are the bus wires of the scenario being applied that have
+	// not delivered anything yet, by consumer name.
+	hotWires      map[string]*hotSignal
+	eventAckWait  time.Duration
 	lane          *localLane      // the hot lane: wires inside this Rack, through memory
 	busSubjects   map[string]bool // subjects that are also published to the bus; guarded by portsMu
 	trace         bool
@@ -68,6 +72,29 @@ type Manager struct {
 	mu            sync.Mutex
 	portsMu       sync.RWMutex // guards lazy port-ID assignment in gearPorts (emit hot path)
 	outbox        *outbox      // bus-bound emissions parked while the bus is down
+
+	// taps copy the messages of a gear while somebody looks (rack.tap). tapSub
+	// answers the tap requests; tapMu guards it across bus replacements.
+	taps   atomic.Pointer[tap.Rack]
+	tapMu  sync.Mutex
+	tapSub *nats.Subscription
+
+	eventRetrying atomic.Bool   // a loop retries the parked events
+	closing       chan struct{} // closed by Shutdown, ends that loop
+	closeOnce     sync.Once
+
+	// gate holds what the bus wires of the running scenario receive before
+	// its gears start.
+	gate *startGate
+
+	// slots hold each gear of the running scenario for an operator to pause,
+	// resume, restart or inject into (gearctl). runCtx is what its gears
+	// started with. ctlSub answers the gear requests; ctlMu guards it across
+	// bus replacements.
+	slots  map[string]*gearSlot
+	runCtx context.Context
+	ctlMu  sync.Mutex
+	ctlSub *nats.Subscription
 }
 
 func NewManager(machineID uuid.UUID, name string, b bus.Bus, ig *idgen.IDGenerator, specMgr manager.Manager, opTimeout, convTimeout, handshakeInterval time.Duration, trace, debug bool, clusterPubKey []byte) *Manager {
@@ -88,12 +115,18 @@ func NewManager(machineID uuid.UUID, name string, b bus.Bus, ig *idgen.IDGenerat
 		debug:              debug,
 		clusterPubKey:      clusterPubKey,
 		activeGears:        make(map[string]sdk.NativeGear),
+		slots:              make(map[string]*gearSlot),
 		gearPorts:          make(map[string]map[string]uuid.UUID),
 		gearIDs:            make(map[string]uuid.UUID),
-		hotSubjects:        make(map[string]chan struct{}),
+		hotWires:           make(map[string]*hotSignal),
 		busSubjects:        make(map[string]bool),
 		outbox:             newOutbox(0, 0),
 	}
+	m.outbox.sendEvent = m.bus.PublishRaw
+	m.outbox.sendEvents = func(ctx context.Context, subject string, msgs []bus.RawMessage) (int, error) {
+		return bus.PublishRawBatch(ctx, m.bus, subject, msgs)
+	}
+	m.closing = make(chan struct{})
 	m.lane = newLocalLane(0, 0, m.logger)
 	return m
 }
@@ -176,6 +209,16 @@ func (m *Manager) bindControlPlane() {
 	if conn, ok := m.bus.Core().(*nats.Conn); ok && conn != nil {
 		m.control.Bind(conn)
 	}
+	m.bindTaps()
+	m.bindGearCtl()
+}
+
+// SetEventAckWait sets the ack wait of the event readers of the gears it
+// starts from now on (snake.ack_wait).
+func (m *Manager) SetEventAckWait(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.eventAckWait = d
 }
 
 // SetLaneConfig sets the queue size of each hot lane wire and how long a gear that
@@ -183,6 +226,23 @@ func (m *Manager) bindControlPlane() {
 // default. It applies to the wires made by the next ApplyScenario.
 func (m *Manager) SetLaneConfig(queueSize int, sendTimeout time.Duration) {
 	m.lane.configure(queueSize, sendTimeout)
+}
+
+// SetStopConfig sets how long a reload or a shutdown waits for the hot lane to
+// empty (rack.stop_quiesce_timeout) and how long removing a wire waits for a
+// handler that is still running (rack.handler_stop_wait). A value that is not
+// positive selects the default.
+func (m *Manager) SetStopConfig(quiesce, handlerWait time.Duration) {
+	m.mu.Lock()
+	m.stopQuiesce = quiesce
+	m.mu.Unlock()
+	m.lane.setUnsubscribeWait(handlerWait)
+}
+
+// SetControlQueueSize sets how many commands each gear holds before it reads
+// them (rack.control_queue_size), for the gears started from now on.
+func (m *Manager) SetControlQueueSize(n int) {
+	m.control.SetQueueSize(n)
 }
 
 // Start initiates the active lifecycle of the data-plane.
@@ -297,6 +357,7 @@ func (m *Manager) publishPort(ctx context.Context, gearName, port string, msg *f
 			msg.FluxID = id
 		}
 	}
+	m.observeTap(gearName, port, tap.Out, msg)
 
 	subject := fmt.Sprintf("flux.msg.%s.%s.%s", m.rackName, gearName, port)
 	msg.Path = append(msg.Path, &fluxmsg.Hop{
@@ -314,6 +375,13 @@ func (m *Manager) publishPort(ctx context.Context, gearName, port string, msg *f
 			attribute.String("gear", gearName),
 			attribute.String("flux.id", m.gearID(gearName).String()),
 			attribute.String("flux.name", gearName),
+		))
+		// The same emission, on the port it leaves by.
+		tm.PortMessagesOut.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("gear", gearName),
+			attribute.String("port", port),
+			attribute.String("flux.id", m.portID(gearName, port).String()),
+			attribute.String("flux.name", registry.PortEntityName(gearName, port)),
 		))
 	}
 
@@ -386,6 +454,120 @@ func (m *Manager) publishPort(ctx context.Context, gearName, port string, msg *f
 	return nil
 }
 
+// publishEvent sends a durable event to the bus, or parks it when the bus does
+// not take it. Unlike a message it parks with no bus at all: a Rack that started
+// without the Mixer still owes the event, and it leaves on the next SetBus. It
+// returns an error only when the event is lost, because the outbox has no room.
+func (m *Manager) publishEvent(ctx context.Context, subject string, data []byte, id uuid.UUID) error {
+	ev := &outboxEvent{data: data, id: id}
+	m.outbox.waitClear(ctx, subject)
+	if held, parked := m.outbox.parkEventIfHeld(subject, ev); held {
+		m.kickDrain(true)
+		if !parked {
+			return errOutboxFull
+		}
+		return nil
+	}
+	if err := m.bus.PublishRaw(ctx, subject, data, id); err != nil {
+		if !m.outbox.parkEvent(subject, ev) {
+			return fmt.Errorf("%w: %w", errOutboxFull, err)
+		}
+		m.logger().Warn("bus publish failed, parking event for forward on rejoin",
+			"subject", subject, "error", err)
+		m.retryParkedEvents()
+		return nil
+	}
+	if m.outbox.len() > 0 {
+		m.kickDrain(true)
+	}
+	return nil
+}
+
+// publishEvents sends events of one subject in one batch, or parks them when
+// the bus does not take them, as publishEvent does for one. What the bus did
+// not take is parked in order, behind nothing it took after it: a resend of a
+// stored event is harmless, as each carries its ID.
+func (m *Manager) publishEvents(ctx context.Context, subject string, evs []sdk.RawEvent) error {
+	if len(evs) == 0 {
+		return nil
+	}
+	m.outbox.waitClear(ctx, subject)
+	items := make([]*outboxEvent, len(evs))
+	for i, e := range evs {
+		items[i] = &outboxEvent{data: e.Data, id: e.ID}
+	}
+	// One decision: either everything queues behind the backlog (or a batch
+	// already in flight on this subject), or this batch reserves the direct
+	// send. A concurrent live emission then parks behind the reservation
+	// instead of publishing direct and overtaking the suffix parked below.
+	if !m.outbox.tryDirect(subject) {
+		lost := 0
+		for _, ev := range items {
+			if !m.outbox.parkEvent(subject, ev) {
+				lost++
+			}
+		}
+		m.kickDrain(true)
+		if lost > 0 {
+			return fmt.Errorf("%w: %d event(s)", errOutboxFull, lost)
+		}
+		return nil
+	}
+	msgs := make([]bus.RawMessage, len(evs))
+	for i, e := range evs {
+		msgs[i] = bus.RawMessage{Data: e.Data, ID: e.ID}
+	}
+	sent, err := bus.PublishRawBatch(ctx, m.bus, subject, msgs)
+	m.outbox.endDirect(subject)
+	if err != nil {
+		lost := 0
+		for _, ev := range items[sent:] {
+			if !m.outbox.parkEvent(subject, ev) {
+				lost++
+			}
+		}
+		m.logger().Warn("bus publish failed, parking events for forward on rejoin",
+			"subject", subject, "parked", len(items)-sent-lost, "error", err)
+		m.retryParkedEvents()
+		if lost > 0 {
+			return fmt.Errorf("%w: %d event(s): %w", errOutboxFull, lost, err)
+		}
+		return nil
+	}
+	if m.outbox.len() > 0 {
+		m.kickDrain(true)
+	}
+	return nil
+}
+
+// errOutboxFull reports an event that found no room in the outbox.
+var errOutboxFull = errors.New("outbox full")
+
+// retryParkedEvents starts the loop that retries parked events, unless it runs.
+// The loop ends when no event is parked, or at Shutdown, which makes its own
+// bounded attempt.
+func (m *Manager) retryParkedEvents() {
+	if !m.eventRetrying.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer m.eventRetrying.Store(false)
+		ticker := time.NewTicker(outboxEventRetry)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-m.closing:
+				return
+			case <-ticker.C:
+			}
+			if !m.outbox.hasEvents() {
+				return
+			}
+			m.kickDrain(true)
+		}
+	}()
+}
+
 // publishesToBus reports whether an emission on subject must also go to the bus.
 func (m *Manager) publishesToBus(subject string) bool {
 	m.portsMu.RLock()
@@ -407,6 +589,11 @@ type GearContextImpl struct {
 	clusterPubKey []byte
 	emitter       sdk.PortEmitter
 	bindings      map[string]sdk.PortBinding
+	rackName      string
+	gearDeploy    map[string]string
+	events        func(ctx context.Context, subject string, data []byte, id uuid.UUID) error
+	eventAckWait  time.Duration
+	eventsBatch   func(ctx context.Context, subject string, evs []sdk.RawEvent) error
 }
 
 func (g *GearContextImpl) Context() context.Context { return g.ctx }
@@ -425,8 +612,45 @@ func (g *GearContextImpl) Manager() manager.Manager             { return g.mgr }
 func (g *GearContextImpl) ControlPlane() any                    { return g.ctrl }
 func (g *GearContextImpl) ClusterPublicKey() []byte             { return g.clusterPubKey }
 
+// PublishEvents implements sdk.EventBatchPublisher.
+func (g *GearContextImpl) PublishEvents(ctx context.Context, subject string, evs []sdk.RawEvent) error {
+	if g.eventsBatch == nil {
+		return errors.New("runtime: this context cannot publish events")
+	}
+	return g.eventsBatch(ctx, subject, evs)
+}
+
+// EventAckWait implements sdk.EventAckWaiter.
+func (g *GearContextImpl) EventAckWait() time.Duration { return g.eventAckWait }
+
+// RackName implements sdk.EventProvider.
+func (g *GearContextImpl) RackName() string { return g.rackName }
+
+// GearRack implements sdk.EventProvider.
+func (g *GearContextImpl) GearRack(gear string) string {
+	if rack := g.gearDeploy[gear]; rack != "" {
+		return rack
+	}
+	return g.rackName
+}
+
+// PublishEvent implements sdk.EventProvider.
+func (g *GearContextImpl) PublishEvent(ctx context.Context, subject string, data []byte, id uuid.UUID) error {
+	return g.events(ctx, subject, data, id)
+}
+
 // ApplyScenario diffs and applies the scenario.
-func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err error) {
+func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) error {
+	return m.ApplyScenarioAt(ctx, sc, time.Time{})
+}
+
+// ApplyScenarioAt applies sc as an activation made at activatedAt. Each wire
+// on the bus reads through a durable consumer of its own, which keeps its
+// place while the Rack reloads or restarts. A wire whose consumer does not
+// exist yet starts at activatedAt, so what a gear on another Rack sent after
+// the activation and before this Rack subscribed is delivered. A zero
+// activatedAt starts such a wire at new messages, as ApplyScenario does.
+func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, activatedAt time.Time) (err error) {
 	m.mu.Lock()
 	locked := true
 	defer func() {
@@ -452,28 +676,17 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 
 	// 1. Stop Existing
 	m.stopAll()
+	// The records name the scenario as the content store does, so a record
+	// leads to the bytes that ran. Set before a gear of sc starts.
+	m.taps.Load().SetScenarioURN(scenarioURN(sc))
 
 	// 1b. Build Gear Deployment Map (name -> rack) for global wire resolution
 	gearDeploy := deployMap(sc)
 
-	// Which wires stay in this Rack's memory and which subjects also go to the bus.
-	// A scenario whose wires all stay inside the Rack never touches the bus.
-	needsBus := scenarioNeedsBus(sc, m.rackName, gearDeploy)
+	// Which subjects a gear of this Rack emits on also go to the bus.
 	m.portsMu.Lock()
 	m.busSubjects = busEmitSubjects(sc, m.rackName, gearDeploy)
 	m.portsMu.Unlock()
-
-	// Purge this Rack's own stale messages so they cannot interfere with the new
-	// scenario. Scoped to flux.msg.<rack>.> : the stream is shared by every Rack
-	// connected to this Mixer, and purging without a filter wiped every other
-	// Rack's guaranteed-lane traffic along with this one's own.
-	if b := m.bus; b != nil && needsBus {
-		if n, ok := b.(interface {
-			Purge(context.Context, string) error
-		}); ok {
-			_ = n.Purge(ctx, fmt.Sprintf("flux.msg.%s.>", m.rackName))
-		}
-	}
 
 	// 1c. Resolve port termini (static walk over the wire graph) so gears can
 	// bind availability sensing to the right signal source via their context.
@@ -534,11 +747,17 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 
 		// gearPorts/gearIDs are read on the emit path and the subscribe
 		// handler without m.mu, so mutate them under portsMu (their sole guard).
-		m.portsMu.Lock()
-		m.gearPorts[gSpec.Name] = map[string]uuid.UUID{
-			"in":  inID,
-			"out": outID,
+		// Every port the Mixer assigned keeps its ID: the ports the wires use
+		// are registered with in and out, so their metrics land on the same
+		// entity on every Rack and across restarts.
+		ports := map[string]uuid.UUID{"in": inID, "out": outID}
+		for name, id := range gSpec.Ports {
+			if id != uuid.Nil {
+				ports[name] = id
+			}
 		}
+		m.portsMu.Lock()
+		m.gearPorts[gSpec.Name] = ports
 		m.gearIDs[gSpec.Name] = gearID
 		m.portsMu.Unlock()
 
@@ -555,6 +774,11 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 			clusterPubKey: m.clusterPubKey,
 			emitter:       &portEmitter{m: m, gear: gSpec.Name},
 			bindings:      portBindings[gSpec.Name],
+			rackName:      m.rackName,
+			gearDeploy:    gearDeploy,
+			events:        m.publishEvent,
+			eventAckWait:  m.eventAckWait,
+			eventsBatch:   m.publishEvents,
 		}
 
 		// Every gear holds the same control plane. It is bound to the bus connection when
@@ -568,9 +792,12 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 		}
 
 		m.activeGears[gSpec.Name] = gear
+		m.slots[gSpec.Name] = newGearSlot(gSpec.Name, gSpec.Type, gCtx, gear)
 	}
 
 	// 5. Wire Up (Subscriptions)
+	gate := &startGate{}
+	m.gate = gate
 	for _, wire := range sc.Wires {
 		toRack, toGear, toPort := parsePortRef(wire.To)
 
@@ -594,7 +821,7 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 		if inPort == "" {
 			inPort = "in"
 		}
-		ported, isPorted := targetGear.(sdk.PortedGear)
+		_, isPorted := targetGear.(sdk.PortedGear)
 		if !isPorted && strings.HasPrefix(inPort, "in_") {
 			return fmt.Errorf("wire %s -> %s: gear %q (%T) is not a multi-port gear and cannot receive on named input port %q",
 				wire.From, wire.To, toGear, targetGear, inPort)
@@ -615,10 +842,51 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 
 		subject := fmt.Sprintf("flux.msg.%s.%s.%s", sourceRack, fromGear, fromPort)
 
+		// The telemetry of the input port and of the wire. A message is counted
+		// on a wire where it is delivered, so a wire between two Racks is
+		// counted once. A wire with no ID (a scenario that did not come from a
+		// Mixer) has no entity of its own and is not counted.
+		portAttrs := metric.WithAttributes(
+			attribute.String("gear", toGear),
+			attribute.String("port", inPort),
+			attribute.String("flux.id", portID.String()),
+			attribute.String("flux.name", registry.PortEntityName(toGear, inPort)),
+		)
+		var wireAttrs metric.MeasurementOption
+		if wire.ID != uuid.Nil {
+			wireAttrs = metric.WithAttributes(
+				attribute.String("flux.id", wire.ID.String()),
+				attribute.String("flux.name", registry.WireEntityName(fromGear, fromPort, toGear, inPort)),
+			)
+		}
+
 		// Determine Wire Label (ID vs Name)
 		wireLabel := fmt.Sprintf("%s -> %s", wire.From, wire.To)
 		if wire.ID != uuid.Nil {
 			wireLabel = fmt.Sprintf("%x", wire.ID)
+		}
+
+		// deliver hands one message to the gear that runs now, and waits while
+		// an operator holds it paused.
+		process := m.processor(toGear, inPort, portID, isPorted, portAttrs, wireAttrs, wireLabel)
+		slot := m.slots[toGear]
+		slot.addInput(inPort)
+		deliver := func(ctx context.Context, msg *fluxmsg.FluxMsg) error {
+			return slot.run(ctx, func(g sdk.NativeGear) error { return process(ctx, msg, g) })
+		}
+
+		// hot is fired by the first delivery on a bus wire: the path is
+		// hot. Any message proves it, not only the probe: a consumer that
+		// resumes with a backlog delivers that first, and the probe behind
+		// it may not come while the gate holds the backlog unacknowledged.
+		lane := registry.LaneGuaranteed
+		onLane := wireOnLane(wire, sourceRack, m.rackName)
+		consumer := ""
+		var hot *hotSignal
+		if !onLane {
+			consumer = bus.WireConsumerName(m.rackName, subject, wire.To)
+			hot = newHotSignal(subject)
+			m.hotWires[consumer] = hot
 		}
 
 		handler := func(ctx context.Context, msg *fluxmsg.FluxMsg) error {
@@ -626,136 +894,41 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 				m.logger().Error("Subscribe Handler Triggered with nil msg", "subject", subject)
 				return nil
 			}
-			// PROBE HANDLING
+			if hot != nil {
+				hot.fire()
+			}
 			if msg.Flags&fluxmsg.FlagSyncProbe != 0 {
-				m.mu.Lock()
-				if ch, ok := m.hotSubjects[subject]; ok {
-					close(ch)
-					delete(m.hotSubjects, subject)
-					m.logger().Debug("subject converged (path is hot)", "subject", subject)
-				}
-				m.mu.Unlock()
 				return nil
 			}
-
-			// Append Hop (Arrival at Target Port)
-			msg.Path = append(msg.Path, &fluxmsg.Hop{
-				GearID: m.gearID(toGear),
-				PortID: portID,
-				TSNano: time.Now().UnixNano(),
-			})
-
-			// TRACE Logging: Bus Receive (Port In)
-			if m.logger().Enabled(ctx, logger.LevelTrace) || m.trace {
-				m.logger().Log(ctx, logger.LevelTrace, "Bus Receive",
-					"flux_id", msg.FluxID.String(),
-					"wire", wireLabel,
-					"gear", toGear,
-					"port_id", portID.String(),
-					"payload_hex", fmt.Sprintf("0x%x", logger.MaskPAN(msg.RawPayload)),
-					"meta", fmt.Sprintf("%v", msg.Metadata),
-					"path", formatHops(msg.Path),
-				)
-			} else if m.debug {
-				m.logger().Debug("FluxMsg received",
-					"flux_id", msg.FluxID.String(),
-					"wire", wireLabel,
-				)
+			// Before the gears start, a message waits at the gate and does
+			// not hold up the probe behind it.
+			if gate.hold(ctx, msg, deliver) {
+				return nil
 			}
-
-			// Delivery to Target Gear
-			// Pass the INCOMING CONTEXT (carrying traces) to Process.
-			timeoutCtx, cancel := context.WithTimeout(ctx, m.timeout)
-			defer cancel()
-
-			// 1. INSTRUMENTATION: Gear Process Span
-			tracer := otel.GetTracerProvider().Tracer("fluxrig/runtime")
-			spanName := fmt.Sprintf("gear_process %s", toGear)
-			processCtx, span := tracer.Start(timeoutCtx, spanName,
-				trace.WithAttributes(
-					attribute.String("gear", toGear),
-					attribute.String("flux_id", msg.FluxID.String()),
-				),
-			)
-			defer span.End()
-
-			start := time.Now()
-			// Panic Recovery Middleware (Technical Audit May 2026).
-			// A PortedGear is driven via ProcessPort with the arrival
-			// port and emits through its PortEmitter, so it produces no return
-			// value here (resp stays nil). A plain gear uses Process.
-			var resp *fluxmsg.FluxMsg
-			var pErr error
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						m.logger().Error("gear process panic recovered",
-							"gear", toGear,
-							"panic", r,
-							"flux_id", msg.FluxID.String(),
-						)
-						pErr = fmt.Errorf("gear panic: %v", r)
-					}
-				}()
-				if isPorted {
-					pErr = ported.ProcessPort(processCtx, inPort, msg)
-				} else {
-					resp, pErr = targetGear.Process(processCtx, msg)
-				}
-			}()
-			duration := float64(time.Since(start).Microseconds()) / 1000.0 // Record in ms for consistency with metric name
-
-			// INSTRUMENTATION: Gear Input
-			if tm := telemetry.GetMetrics(); tm != nil {
-				metricCtx := ctx
-				attrs := metric.WithAttributes(
-					attribute.String("gear", toGear),
-					attribute.String("flux.id", m.gearID(toGear).String()),
-					attribute.String("flux.name", toGear),
-				)
-
-				tm.GearMessagesIn.Add(metricCtx, 1, attrs)
-				tm.GearProcessingTime.Record(metricCtx, duration, attrs)
-
-				if pErr != nil {
-					tm.GearErrors.Add(metricCtx, 1, attrs)
-				}
-			}
-
-			if pErr != nil {
-				m.logger().Error("processing failed", "gear", toGear, "error", pErr)
-				return pErr
-			}
-
-			// A plain gear's Process return goes out the default "out" port.
-			// PortedGears emit their own results via the PortEmitter, so resp
-			// is nil for them.
-			if resp != nil {
-				if m.debug {
-					m.logger().Debug("FluxMsg processed", "flux_id", resp.FluxID.String())
-				}
-				_ = m.publishPort(processCtx, toGear, "out", resp)
-			}
-			return nil
+			return deliver(ctx, msg)
 		}
 
 		// A wire inside this Rack goes through memory; one that comes from another
 		// Rack, or asked for the guaranteed lane, goes over the bus and has to be
 		// confirmed hot before gears start.
-		lane := registry.LaneGuaranteed
 		var sub bus.Subscription
-		if wireOnLane(wire, sourceRack, m.rackName) {
+		if onLane {
 			lane = registry.LaneHot
 			sub = m.lane.subscribe(subject, handler)
 		} else {
-			sub, err = m.bus.Subscribe(subject, handler)
+			var busSub bus.Subscription
+			busSub, err = bus.SubscribeWire(m.bus, subject, consumer, activatedAt, handler)
 			if err != nil {
 				return fmt.Errorf("subscribe wire %s->%s error: %w", wire.From, wire.To, err)
 			}
-			m.hotSubjects[subject] = make(chan struct{})
+			// A pause of the gear lets go of the wire and a resume binds it
+			// again, under the same durable consumer.
+			ws := &wireSub{subject: subject, consumer: consumer, since: activatedAt, handler: handler, sub: busSub}
+			slot.wires = append(slot.wires, ws)
+			sub = ws
 		}
 		m.activeSubs = append(m.activeSubs, sub)
-		m.logger().Info("wired", "wire", wireLabel, "subject", subject, "lane", lane)
+		m.logger().Info("wired", "wire", wireLabel, "subject", subject, "lane", lane, "consumer", consumer)
 	}
 
 	// 4. Wait for connectivity convergence
@@ -769,30 +942,148 @@ func (m *Manager) ApplyScenario(ctx context.Context, sc *registry.Scenario) (err
 	locked = true
 
 	// 6. Start Gears
+	// A gear an operator resumes or restarts later starts with the same context.
+	m.runCtx = ctx
 	for name, g := range m.activeGears {
-		name, g := name, g // Shadow variables for closure safety
-
-		// The source-gear emit callback is sugar for emitting on the default
-		// "out" port. All emit paths (this, Process returns, and the named-port
-		// PortEmitter) funnel through publishPort, which is recover-guarded,
-		// nil-safe, hop-stamped and instrumented.
-		emitFunc := func(msg *fluxmsg.FluxMsg) {
-			_ = m.publishPort(context.Background(), name, "out", msg)
-		}
-
-		if err = g.Start(ctx, emitFunc); err != nil {
+		if err = g.Start(ctx, m.sourceEmit(name)); err != nil {
 			return fmt.Errorf("start gear %s error: %w", name, err)
 		}
 		m.logger().Info("gear started", "name", name)
 	}
 
+	// An open tap follows its gear into the new scenario, or closes with it,
+	// and the scenario's own taps open.
+	m.taps.Load().Rebind(m.tappableLocked)
+	m.applyScenarioTapsLocked(sc)
+
+	// What the wires received before the gears ran goes to them now.
+	gate.release()
 	return nil
+}
+
+// processor returns what hands one message to a gear at one input port, with
+// the hop, the tap, the trace and the metrics of a delivery. wireAttrs is nil
+// for a message that came by no wire, as an injected one.
+func (m *Manager) processor(toGear, inPort string, portID uuid.UUID, isPorted bool, portAttrs, wireAttrs metric.MeasurementOption, wireLabel string) func(ctx context.Context, msg *fluxmsg.FluxMsg, targetGear sdk.NativeGear) error {
+	return func(ctx context.Context, msg *fluxmsg.FluxMsg, targetGear sdk.NativeGear) error {
+		// Append Hop (Arrival at Target Port)
+		msg.Path = append(msg.Path, &fluxmsg.Hop{
+			GearID: m.gearID(toGear),
+			PortID: portID,
+			TSNano: time.Now().UnixNano(),
+		})
+		m.observeTap(toGear, inPort, tap.In, msg)
+
+		// TRACE Logging: Bus Receive (Port In)
+		if m.logger().Enabled(ctx, logger.LevelTrace) || m.trace {
+			m.logger().Log(ctx, logger.LevelTrace, "Bus Receive",
+				"flux_id", msg.FluxID.String(),
+				"wire", wireLabel,
+				"gear", toGear,
+				"port_id", portID.String(),
+				"payload_hex", fmt.Sprintf("0x%x", logger.MaskPAN(msg.RawPayload)),
+				"meta", fmt.Sprintf("%v", msg.Metadata),
+				"path", formatHops(msg.Path),
+			)
+		} else if m.debug {
+			m.logger().Debug("FluxMsg received",
+				"flux_id", msg.FluxID.String(),
+				"wire", wireLabel,
+			)
+		}
+
+		// Delivery to Target Gear
+		// Pass the INCOMING CONTEXT (carrying traces) to Process.
+		timeoutCtx, cancel := context.WithTimeout(ctx, m.timeout)
+		defer cancel()
+
+		// 1. INSTRUMENTATION: Gear Process Span
+		tracer := otel.GetTracerProvider().Tracer("fluxrig/runtime")
+		spanName := fmt.Sprintf("gear_process %s", toGear)
+		processCtx, span := tracer.Start(timeoutCtx, spanName,
+			trace.WithAttributes(
+				attribute.String("gear", toGear),
+				attribute.String("flux_id", msg.FluxID.String()),
+			),
+		)
+		defer span.End()
+
+		start := time.Now()
+		// Panic Recovery Middleware (Technical Audit May 2026).
+		// A PortedGear is driven via ProcessPort with the arrival
+		// port and emits through its PortEmitter, so it produces no return
+		// value here (resp stays nil). A plain gear uses Process.
+		var resp *fluxmsg.FluxMsg
+		var pErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					m.logger().Error("gear process panic recovered",
+						"gear", toGear,
+						"panic", r,
+						"flux_id", msg.FluxID.String(),
+					)
+					pErr = fmt.Errorf("gear panic: %v", r)
+				}
+			}()
+			if isPorted {
+				pErr = targetGear.(sdk.PortedGear).ProcessPort(processCtx, inPort, msg)
+			} else {
+				resp, pErr = targetGear.Process(processCtx, msg)
+			}
+		}()
+		duration := float64(time.Since(start).Microseconds()) / 1000.0 // Record in ms for consistency with metric name
+
+		// INSTRUMENTATION: Gear Input
+		if tm := telemetry.GetMetrics(); tm != nil {
+			metricCtx := ctx
+			attrs := metric.WithAttributes(
+				attribute.String("gear", toGear),
+				attribute.String("flux.id", m.gearID(toGear).String()),
+				attribute.String("flux.name", toGear),
+			)
+
+			tm.GearMessagesIn.Add(metricCtx, 1, attrs)
+			tm.GearProcessingTime.Record(metricCtx, duration, attrs)
+			tm.PortMessagesIn.Add(metricCtx, 1, portAttrs)
+			if wireAttrs != nil {
+				tm.WireMessagesReceived.Add(metricCtx, 1, wireAttrs)
+			}
+
+			if pErr != nil {
+				tm.GearErrors.Add(metricCtx, 1, attrs)
+				if wireAttrs != nil {
+					tm.WireErrors.Add(metricCtx, 1, wireAttrs)
+				}
+			}
+		}
+
+		if pErr != nil {
+			m.logger().Error("processing failed", "gear", toGear, "error", pErr)
+			return pErr
+		}
+
+		// A plain gear's Process return goes out the default "out" port.
+		// PortedGears emit their own results via the PortEmitter, so resp
+		// is nil for them.
+		if resp != nil {
+			if m.debug {
+				m.logger().Debug("FluxMsg processed", "flux_id", resp.FluxID.String())
+			}
+			_ = m.publishPort(processCtx, toGear, "out", resp)
+		}
+		return nil
+	}
 }
 
 // Shutdown stops all active gears and subscriptions.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.closeOnce.Do(func() { close(m.closing) })
+	m.unbindTaps()
+	m.unbindGearCtl()
+	m.taps.Load().CloseAll()
 	m.stopAll()
 	// A shutdown with a live bus and a non-empty outbox gets one bounded
 	// drain attempt; with no bus there is nowhere to send, so the count of
@@ -870,13 +1161,22 @@ func (m *Manager) Drain(ctx context.Context) error {
 }
 
 func (m *Manager) stopAll() {
+	// What the lane holds for a paused gear is not delivered: its gear does not
+	// run, and the quiesce below would wait for it in vain.
+	for _, slot := range m.slots {
+		slot.closeIfPaused()
+	}
 	// What is still queued between gears on the hot lane is otherwise silently
 	// dropped by Unsubscribe below (laneSub.Unsubscribe: "Whatever was queued
 	// and never handled is no longer pending") — the same loss Drain's own
 	// quiesce step exists to avoid. stopAll is Drain's sibling teardown path,
 	// used by ApplyScenario (between scenarios) and Shutdown, neither of which
 	// goes through Drain, so neither got this protection until now.
-	quiesceCtx, cancel := context.WithTimeout(context.Background(), stopAllQuiesceTimeout)
+	quiesce := m.stopQuiesce
+	if quiesce <= 0 {
+		quiesce = defaultStopQuiesce
+	}
+	quiesceCtx, cancel := context.WithTimeout(context.Background(), quiesce)
 	defer cancel()
 	if err := m.lane.quiesce(quiesceCtx); err != nil {
 		m.logger().Warn("stopAll: hot lane not empty", "error", err)
@@ -886,6 +1186,12 @@ func (m *Manager) stopAll() {
 		_ = sub.Unsubscribe()
 	}
 	m.activeSubs = nil
+	// What the gate still holds is never acknowledged: the wire's durable
+	// consumer delivers it again when the next scenario binds it.
+	if m.gate != nil {
+		m.gate.close()
+		m.gate = nil
+	}
 
 	for name, g := range m.activeGears {
 		_ = g.Stop()
@@ -894,6 +1200,10 @@ func (m *Manager) stopAll() {
 		m.logger().Debug("gear stopped", "name", name)
 	}
 	m.activeGears = make(map[string]sdk.NativeGear)
+	for _, slot := range m.slots {
+		slot.close()
+	}
+	m.slots = make(map[string]*gearSlot)
 	// gearPorts/gearIDs are read without m.mu on the emit path; reset under
 	// portsMu (their sole guard) so a concurrent emit cannot race the reload.
 	m.portsMu.Lock()
@@ -901,8 +1211,21 @@ func (m *Manager) stopAll() {
 	m.gearIDs = make(map[string]uuid.UUID)
 	m.busSubjects = make(map[string]bool)
 	m.portsMu.Unlock()
-	m.hotSubjects = make(map[string]chan struct{})
+	m.hotWires = make(map[string]*hotSignal)
 }
+
+// hotSignal is closed by the first delivery on one bus wire.
+type hotSignal struct {
+	subject string
+	ch      chan struct{}
+	once    sync.Once
+}
+
+func newHotSignal(subject string) *hotSignal {
+	return &hotSignal{subject: subject, ch: make(chan struct{})}
+}
+
+func (h *hotSignal) fire() { h.once.Do(func() { close(h.ch) }) }
 
 // parsePortRef splits a wire endpoint into (rack, gear, port). Every segment is
 // dot-free (port names may not contain dots), so the level is unambiguous by
@@ -926,16 +1249,15 @@ func parsePortRef(ref string) (rack, gear, port string) {
 }
 
 func (m *Manager) waitForConvergence(ctx context.Context) error {
-	// ApplyScenario calls this with m.mu released (see its own comment on why:
-	// handlers need to update state while this waits), and the probe handler
-	// mutates m.hotSubjects under m.mu from another goroutine as subjects
-	// converge. Snapshotting it into pending here, under the lock, is the only
-	// read of the field itself; everything after this reads pending, a local
-	// copy nothing else touches.
+	// ApplyScenario calls this with m.mu released, and a reload can replace
+	// m.hotWires meanwhile. Snapshotting it into pending here, under the lock,
+	// is the only read of the field itself; everything after this reads
+	// pending, a local copy nothing else touches. A wire's handler closes its
+	// signal without the lock.
 	m.mu.Lock()
-	pending := make(map[string]chan struct{}, len(m.hotSubjects))
-	for s, ch := range m.hotSubjects {
-		pending[s] = ch
+	pending := make(map[string]*hotSignal, len(m.hotWires))
+	for name, sig := range m.hotWires {
+		pending[name] = sig
 	}
 	m.mu.Unlock()
 
@@ -943,18 +1265,23 @@ func (m *Manager) waitForConvergence(ctx context.Context) error {
 		return nil
 	}
 
-	m.logger().Info("waiting for data-plane convergence", "subjects", len(pending))
+	m.logger().Info("waiting for data-plane convergence", "wires", len(pending))
 
 	// 2. Relentless Probe Loop
-	// We re-emit probes every 500ms to handle NATS JetStream propagation lag.
-	ticker := time.NewTicker(500 * time.Millisecond)
+	// Probes are sent again every rack.handshake_interval, to cover the
+	// propagation lag of JetStream.
+	ticker := time.NewTicker(m.probeInterval())
 	defer ticker.Stop()
 
 	timeout := time.NewTimer(m.convergenceTimeout)
 	defer timeout.Stop()
 
 	emitProbes := func() {
-		for subject := range pending {
+		subjects := make(map[string]bool, len(pending))
+		for _, sig := range pending {
+			subjects[sig.subject] = true
+		}
+		for subject := range subjects {
 			probe := fluxmsg.New()
 			probe.Flags |= fluxmsg.FlagSyncProbe
 			id, _ := m.idGen.NextFluxID()
@@ -971,43 +1298,57 @@ func (m *Manager) waitForConvergence(ctx context.Context) error {
 	emitProbes()
 
 	// 3. Parallel Collector
-	for len(pending) > 0 {
-		// We build the select cases dynamically or use a simple loop with default
-		// Since we have a ticker, we can check channels in each iteration
+	// Each subject's channel is closed by the probe handler; a forwarder per
+	// subject turns that into a case of the select below. Checking them only
+	// when no other case was ready never saw them when a probe publish took
+	// longer than a tick, as across a slow link: a tick was then always due.
+	converged := make(chan string, len(pending))
+	stop := make(chan struct{})
+	defer close(stop)
+	for name, sig := range pending {
+		go func(name string, ch chan struct{}) {
+			select {
+			case <-ch:
+				converged <- name
+			case <-stop:
+			}
+		}(name, sig.ch)
+	}
 
+	for len(pending) > 0 {
 		select {
+		case name := <-converged:
+			m.logger().Debug("wire converged (path is hot)", "consumer", name, "subject", pending[name].subject)
+			delete(pending, name)
 		case <-ticker.C:
 			// Re-emit for all still pending
 			emitProbes()
 		case <-timeout.C:
 			var remaining []string
-			for s := range pending {
-				remaining = append(remaining, s)
+			for _, sig := range pending {
+				remaining = append(remaining, sig.subject)
 			}
+			sort.Strings(remaining)
 			return fmt.Errorf("timeout waiting for subject convergence: %v", remaining)
 		case <-ctx.Done():
 			return ctx.Err()
-		default:
-			// Check if any pending subject has converged
-			for s, ch := range pending {
-				select {
-				case <-ch:
-					delete(pending, s)
-					m.logger().Debug("subject converged (path is hot)", "subject", s)
-				default:
-					// still pending
-				}
-			}
-			if len(pending) == 0 {
-				break
-			}
-			// Small sleep to avoid CPU spinning in default case
-			time.Sleep(10 * time.Millisecond)
 		}
 	}
 
 	m.logger().Info("all data-plane subjects hot. starting gears")
 	return nil
+}
+
+// defaultProbeInterval is the default of rack.handshake_interval, for a
+// Manager built without one.
+const defaultProbeInterval = 500 * time.Millisecond
+
+// probeInterval is how often waitForConvergence sends its probes again.
+func (m *Manager) probeInterval() time.Duration {
+	if m.handshakeInterval > 0 {
+		return m.handshakeInterval
+	}
+	return defaultProbeInterval
 }
 
 func formatHops(path []*fluxmsg.Hop) string {

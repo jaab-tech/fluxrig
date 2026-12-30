@@ -6,6 +6,7 @@ package snake
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -297,4 +298,21 @@ func TestServer_KeyValueBucketsAreEncrypted(t *testing.T) {
 			tc.want(t, copiesOnDisk(t, dir))
 		})
 	}
+}
+
+// A full disk on an encrypted store is reported as a full disk, not as a key
+// that changed: only a store that did not open points at the key.
+func TestProvisionFailuresAreToldApart(t *testing.T) {
+	full := fmt.Errorf("snake: failed to create stream flux-msg: %w",
+		&jetstream.APIError{Code: 500, ErrorCode: 10047, Description: "insufficient storage resources available"})
+	notOpened := fmt.Errorf("snake: failed to create stream flux-msg: %w",
+		&jetstream.APIError{Code: 500, ErrorCode: 10049, Description: "error creating store for stream"})
+	other := errors.New("snake: failed to connect for provisioning after 3 attempts")
+
+	assert.True(t, storageExhausted(full))
+	assert.False(t, storeNotOpened(full), "a full disk is not a key problem")
+	assert.True(t, storeNotOpened(notOpened))
+	assert.False(t, storageExhausted(notOpened))
+	assert.False(t, storeNotOpened(other))
+	assert.False(t, storageExhausted(other))
 }

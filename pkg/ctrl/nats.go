@@ -30,6 +30,11 @@ func NewNATSControlPlane(nc *nats.Conn) *NATSControlPlane {
 	return &NATSControlPlane{nc: nc}
 }
 
+// DefaultQueueSize is the default of rack.control_queue_size: how many commands
+// a subscription holds before its gear reads them. A command that finds the
+// queue full is dropped and logged.
+const DefaultQueueSize = 100
+
 // Publish sends a command to "flux.ctrl.{targetGearID}".
 func (cp *NATSControlPlane) Publish(targetGearID string, cmd Command) error {
 	subject := fmt.Sprintf("flux.ctrl.%s", targetGearID)
@@ -64,7 +69,7 @@ func ConfirmedPublish(ctx context.Context, nc *nats.Conn, targetGearID string, c
 
 // Subscribe listens on "flux.ctrl.{myGearID}" and returns a channel of Commands.
 func (cp *NATSControlPlane) Subscribe(myGearID string) (<-chan Command, error) {
-	ch := make(chan Command, 100) // Buffered channel
+	ch := make(chan Command, DefaultQueueSize)
 	if _, err := subscribeInto(cp.nc, myGearID, ch); err != nil {
 		return nil, err
 	}

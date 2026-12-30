@@ -42,7 +42,7 @@ func startJetStream(t *testing.T) jetstream.JetStream {
 // delete on a moved revision conflicts, keys filter by prefix.
 func TestJetStreamBucket_Semantics(t *testing.T) {
 	ctx := context.Background()
-	reg, live, err := EnsureBuckets(ctx, startJetStream(t), BucketConfig{
+	reg, live, _, err := EnsureBuckets(ctx, startJetStream(t), BucketConfig{
 		Registry: "reg_test", Liveness: "live_test", MaxValueSize: 256, LivenessTTL: time.Second,
 	})
 	require.NoError(t, err)
@@ -71,6 +71,9 @@ func TestJetStreamBucket_Semantics(t *testing.T) {
 	assert.Empty(t, none)
 
 	require.NoError(t, reg.Delete(ctx, "entity.4.a", rev2))
+	keys, err = reg.Keys(ctx, "entity.4.")
+	require.NoError(t, err)
+	assert.Empty(t, keys, "a deleted key leaves a marker in the stream, and Keys must not list it")
 	_, err = reg.Create(ctx, "entity.4.a", []byte("3"))
 	require.NoError(t, err, "a deleted key can be created again")
 
@@ -93,7 +96,7 @@ func TestJetStreamBucket_Semantics(t *testing.T) {
 // The whole store over real buckets: register, approve, heartbeat, list.
 func TestStore_OverJetStream(t *testing.T) {
 	ctx := context.Background()
-	reg, live, err := EnsureBuckets(ctx, startJetStream(t), BucketConfig{
+	reg, live, _, err := EnsureBuckets(ctx, startJetStream(t), BucketConfig{
 		Registry: "fluxrig_registry", Liveness: "fluxrig_liveness", MaxValueSize: 1 << 20, LivenessTTL: time.Minute,
 	})
 	require.NoError(t, err)
@@ -113,4 +116,37 @@ func TestStore_OverJetStream(t *testing.T) {
 	require.Len(t, racks, 1)
 	assert.Equal(t, "rack b", racks[0].Name)
 	assert.True(t, racks[0].Online)
+}
+
+// The session bucket is made with the lifetime of a session as its max age,
+// and a key that is deleted or was never written reads as not found.
+func TestEnsureSessionBucket(t *testing.T) {
+	js := startJetStream(t)
+	ctx := context.Background()
+	b, err := EnsureSessionBucket(ctx, js, SessionBucketConfig{Name: "sessions_test", TTL: time.Hour})
+	require.NoError(t, err)
+
+	kv, err := js.KeyValue(ctx, "sessions_test")
+	require.NoError(t, err)
+	st, err := kv.Status(ctx)
+	require.NoError(t, err)
+	require.Equal(t, time.Hour, st.TTL())
+
+	_, _, err = b.Get(ctx, "absent")
+	require.True(t, IsNotFound(err))
+	_, err = b.Put(ctx, "k", []byte("1"))
+	require.NoError(t, err)
+	v, _, err := b.Get(ctx, "k")
+	require.NoError(t, err)
+	require.Equal(t, "1", string(v))
+	require.NoError(t, b.Delete(ctx, "k", 0))
+	_, _, err = b.Get(ctx, "k")
+	require.True(t, IsNotFound(err))
+
+	// A second Mixer with a different session_ttl updates the max age.
+	_, err = EnsureSessionBucket(ctx, js, SessionBucketConfig{Name: "sessions_test", TTL: 2 * time.Hour})
+	require.NoError(t, err)
+	st, err = kv.Status(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2*time.Hour, st.TTL())
 }

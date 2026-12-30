@@ -71,6 +71,9 @@ func MarkdownDoc(doc *Document) string {
 			w(" %d private elements are omitted from this variant.", doc.Withheld)
 		}
 	}
+	if doc.Private > 0 {
+		w(" %s, each marked **private**.", privateCount(doc.Private))
+	}
 	w("\n\n")
 	// A reference outlives the deployment it described. The HTML has carried the
 	// version since it existed; markdown is the variant that goes into a
@@ -127,7 +130,7 @@ func MarkdownDoc(doc *Document) string {
 			// its header is not a table at all -- most renderers show the pipes.
 			w("| %s |\n| ---: |%s\n", strings.Join(cols, " | "), strings.Repeat(" :--- |", len(cols)-1))
 			for _, row := range m.Rows {
-				w("| %d | %s | %s |", row.DE, orDash(row.Name), orDash(row.Usage))
+				w("| %d | %s%s | %s |", row.DE, orDash(row.Name), privateWord(row.Private), orDash(row.Usage))
 				if m.ShowResponse {
 					w(" %s |", orDash(row.ResponseValue))
 				}
@@ -162,7 +165,7 @@ func MarkdownDoc(doc *Document) string {
 
 	w("## Data elements\n\n")
 	for _, f := range doc.FieldViews {
-		w("### DE %d — %s\n\n", f.DE, orDash(f.Name))
+		w("### DE %d — %s%s\n\n", f.DE, orDash(f.Name), privateWord(f.Private))
 		if f.Description != "" {
 			w("%s\n\n", f.Description)
 		}
@@ -178,6 +181,13 @@ func MarkdownDoc(doc *Document) string {
 				value = "`" + value + "`"
 			}
 			w("- **%s**: %s\n", kv[0], value)
+		}
+		if len(f.WireSummary) > 0 {
+			parts := make([]string, 0, len(f.WireSummary))
+			for _, kv := range f.WireSummary {
+				parts = append(parts, kv[0]+" "+kv[1])
+			}
+			w("- **Wire**: %s\n", strings.Join(parts, "; "))
 		}
 		if len(f.Facts) > 0 {
 			w("\n")
@@ -224,13 +234,16 @@ func MarkdownDoc(doc *Document) string {
 			if p.TLV {
 				key, align = "Tag", ":---"
 			}
-			w("| %s | Name | Values |\n| %s | :--- | :--- |\n", key, align)
-			for _, row := range p.Rows {
-				k := row.Key
-				if p.TLV {
-					k = "`" + k + "`"
+			if p.TLV {
+				w("| %s | Name | Values |\n| %s | :--- | :--- |\n", key, align)
+				for _, row := range p.Rows {
+					w("| `%s` | %s | %s |\n", row.Key, orDash(row.Name), codeOrDash(row.Values))
 				}
-				w("| %s | %s | %s |\n", k, orDash(row.Name), codeOrDash(row.Values))
+			} else {
+				w("| # | Digits | Name | Values |\n| ---: | :--- | :--- | :--- |\n")
+				for _, row := range p.Rows {
+					w("| %s | %s | %s | %s |\n", row.Key, orDash(partDigits(row)), orDash(row.Name), codeOrDash(row.Values))
+				}
 			}
 			w("\n")
 		}
@@ -262,7 +275,38 @@ func MarkdownDoc(doc *Document) string {
 			w("\n")
 		}
 	}
+	if sim := doc.Simulation; sim != nil {
+		w("## Simulation\n\n")
+		w("How the generator draws traffic from this spec, and what each message starts from. ")
+		w("These are the values a generator puts in a message, not what a message must carry: the rules above say that.\n\n")
+
+		w("### Traffic mix\n\n| Message | Weight | Share |\n| :--- | ---: | ---: |\n")
+		for _, m := range sim.Mix {
+			w("| %s | %d | %.1f%% |\n", cell(messageLabel(m.MTI, m.Name)), m.Weight, m.Share)
+		}
+		w("\n")
+
+		if len(sim.Defaults) > 0 {
+			w("### Defaults\n\nEvery template starts from these values. A message's own template sets its fields on top.\n\n")
+			simRowsMarkdown(w, sim.Defaults)
+		}
+		for _, t := range sim.Templates {
+			w("### Template %s\n\n", cell(messageLabel(t.MTI, t.Name)))
+			simRowsMarkdown(w, t.Rows)
+		}
+	}
+
 	return b.String()
+}
+
+// simRowsMarkdown writes one generated-value table, the markdown twin of
+// simRowsHTML.
+func simRowsMarkdown(w func(string, ...any), rows []SimRow) {
+	w("| Element | Name | Value |\n| ---: | :--- | :--- |\n")
+	for _, r := range rows {
+		w("| %d | %s | %s |\n", r.DE, orDash(r.Name), codeOrDash(r.Value))
+	}
+	w("\n")
 }
 
 // foldedRules spells out a conditional element: which usage applies when.
@@ -321,4 +365,12 @@ func codeOrDash(s string) string {
 		return "—"
 	}
 	return "`" + cell(s) + "`"
+}
+
+// privateWord marks a private element in Markdown, or is empty.
+func privateWord(private bool) string {
+	if private {
+		return " **private**"
+	}
+	return ""
 }

@@ -109,9 +109,51 @@ func assertEveryLeafFieldRoundTrips(t *testing.T, zero any, load func() (any, er
 			// very check this test exists to coexist with.
 			if isDurationField(l.path[len(l.path)-1]) {
 				val = fmt.Sprintf("%ds", 1+i)
+				// registry.lease_renew must be at most half of lease_ttl;
+				// a distinct value well below every other one keeps it valid.
+				if strings.Join(l.path, ".") == "registry.lease_renew" {
+					val = "1ms"
+				}
+				// snake.ack_wait must be longer than operation_timeout;
+				// a distinct value above every other one keeps it valid.
+				if strings.Join(l.path, ".") == "snake.ack_wait" {
+					val = "99999s"
+				}
+				// Audit raw retention must outlast its seal interval. The
+				// generic sentinel per field can invert that relation.
+				if strings.Join(l.path, ".") == "record.max_age" {
+					val = "3650h"
+				}
+				if strings.Join(l.path, ".") == "record.seal_interval" {
+					val = "1s"
+				}
 			} else {
 				val = fmt.Sprintf("sentinel-%d", i)
 			}
+			// tap.store.max_keep is a duration whose name does not say so.
+			if strings.Join(l.path, ".") == "tap.store.max_keep" {
+				val = fmt.Sprintf("%dh", 1+i)
+			}
+			// The storage type is one of a set; s3 loads with the sentinel
+			// endpoint and bucket, and with the lease on (every bool is true).
+			if strings.Join(l.path, ".") == "observability.storage.type" {
+				val = "s3"
+			}
+			// The record sink is one of a set too. "storage" is valid with the
+			// s3 type this test already sets, so the section loads and every
+			// other record leaf still round-trips.
+			if strings.Join(l.path, ".") == "record.sink" {
+				val = "storage"
+			}
+			// The session cookie setting is one of a set as well.
+			if strings.Join(l.path, ".") == "api.session_cookie_secure" {
+				val = SessionCookieSecureAlways
+			}
+		}
+		// The s3 sink must reach a host the operator listed (record.sink_hosts),
+		// so the endpoint and the list carry the same real host.
+		if p := strings.Join(l.path, "."); p == "observability.storage.s3.endpoint" || p == "record.sink_hosts" {
+			val = "s3.trust.example"
 		}
 		want[strings.Join(l.path, ".")] = val
 		t.Setenv(l.envVar, val)
