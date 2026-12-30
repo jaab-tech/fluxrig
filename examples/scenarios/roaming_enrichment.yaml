@@ -9,7 +9,7 @@
 # internal leg.
 meta:
   name: "roaming_enrichment"
-  version: "1.0.0"
+  version: "1.0.1"
 
 racks:
   - name: "rack-issuer"

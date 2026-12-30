@@ -1,6 +1,6 @@
 meta:
   name: "payment_switch_two_regions"
-  version: "1.0.0"
+  version: "1.0.1"
   # East is the main region: it hosts the Mixer, so the diagram nests it there.
   mixer_region: "east"
 

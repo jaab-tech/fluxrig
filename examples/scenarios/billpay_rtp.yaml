@@ -1,7 +1,7 @@
 # The scenario of the tutorial "Bridge ISO 8583 and ISO 20022".
 meta:
   name: "billpay_rtp"
-  version: "1.0.0"
+  version: "1.0.1"
 
 racks:
   - name: "rack-switch"
@@ -38,7 +38,7 @@ gears:
     type: "translate"
     deploy: "rack-switch"
     config:
-      spec_path: "billpay-rtp:v1.0.0"
+      spec_path: "billpay-rtp:v1.0.1"
       translation: "payment_request"
       validation: "enforce"
       on_error: "reject"
@@ -89,7 +89,7 @@ gears:
     type: "translate"
     deploy: "rack-switch"
     config:
-      spec_path: "billpay-rtp:v1.0.0"
+      spec_path: "billpay-rtp:v1.0.1"
       translation: "payment_status"
       validation: "enforce"
       on_error: "reject"

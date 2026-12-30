@@ -1,14 +1,14 @@
 # yaml-language-server: $schema=./spec.fluxrig.schema.json
-# fluxRig SDL: ISO 8583:1987 (ASCII) — reference example
+# fluxRig SDL: ISO 8583:1987 (ASCII), reference example
 #
 # This file is the canonical example of a fluxrig protocol spec. It demonstrates
 # the two-layer design and is the fixture the spec-conformance and simulation
 # Robot Framework suites validate against.
 #
 #   Wire layer (parsing): NOT restated here. `spec.wire` names Moov's canonical
-#     spec87ascii as the base and declares this dialect's differences as an
-#     differences, so the base cannot drift from upstream and the delta is reviewable
-#     in one place. See the block below for provenance and licence.
+#     spec87ascii as the base and declares only this dialect's differences, so
+#     the base cannot drift from upstream and the differences are reviewable in
+#     one place. See the block below for provenance and licence.
 #
 #   Semantic core (open, portable): `messages`, `enums`, `checks`, plus per-field
 #     `alias`, `description`, `scope`, `messages`, `validValues`/`values_ref`,
@@ -31,9 +31,9 @@
 #     key by key. `spec.wire` may be omitted when every field carries its own
 #     attributes; `spec.wire.source` names a Moov base (`moov:<name>`) or a wire
 #     document beside the spec.
-#   - `subfields` is split like everything else. The wire layer frames the parts —
-#     `from`/`to` for `positional` (1-based, inclusive), `tag` for `tlv`, plus
-#     `repeat` and `unknown_tags` — and the field says what they mean. Positional
+#   - `subfields` is split like everything else. The wire layer frames the parts
+#     (`from`/`to` for `positional`, 1-based and inclusive, `tag` for `tlv`, plus
+#     `repeat` and `unknown_tags`), and the field says what they mean. Positional
 #     parts bind by order, TLV parts by tag. All three layouts compile to Moov's
 #     native Composite; for `tlv`, `unknown_tags: preserve` round-trips tags not
 #     declared here (no silent drop, no hard fail).
@@ -50,8 +50,8 @@
 #     pii | none): every class but none implies log_mask, SAD is never
 #     persisted post-authorization, and the scenario compliance lint uses it
 #     (e.g. a SAD field mapped into a file sink is rejected at apply time).
-#     `scope` is documentation visibility; `sensitivity` is data handling —
-#     independent axes. `crypto.role` (pin_block, mac) marks fields for future
+#     `scope` is documentation visibility; `sensitivity` is data handling.
+#     The two are independent. `crypto.role` (pin_block, mac) marks fields for future
 #     HSM / MAC-verification gears.
 #   - enum values may carry `category` (bounded classification, e.g. approved /
 #     decline_soft), usable as a telemetry dimension and by simulator mixes.
@@ -121,10 +121,9 @@ spec:
         # all but a few fields. Declaring it here keeps encoding a spec decision
         # rather than something each gear remembers.
       0: {padding: {type: Left, pad: "0"}}
-        # The primary bitmap is 8 bytes (16 hex characters), and bit 1 says a
-        # secondary bitmap follows. The base declares one 16-byte bitmap, which
-        # packs 128 bits on every message and never sets bit 1, so a peer that
-        # follows the standard reads the secondary half as data.
+        # ISO 8583 uses an 8-byte primary bitmap (16 hex characters), where bit 1
+        # marks a secondary bitmap. The base spec declares a single 16-byte
+        # bitmap, so this spec sets the length to 8.
       1: {length: 8}
       7: {padding: {type: Left, pad: "0"}}
       8: {padding: {type: Left, pad: "0"}}
@@ -165,8 +164,9 @@ spec:
       50: {padding: {type: Left, pad: "0"}}
       51: {padding: {type: Left, pad: "0"}}
 
-        # Structural upgrades. Typed fields and composites the base leaves as
-        # opaque strings, plus the two elements this dialect defines.
+        # Structure for this dialect. Typed fields and composites for elements
+        # that the base keeps as strings, plus the two elements this dialect
+        # defines.
       3:
         subfields:
           layout: positional
@@ -789,7 +789,7 @@ spec:
   #   generating traffic that should be rejected).
   #
   #   A choice is either an inline list or a draw from a value set this spec
-  #   already declares — the second so the codes are not restated here, where
+  #   already declares. A draw means the codes are not restated here, where
   #   they would drift from the set. Weights are relative rather than
   #   percentages: adding a case does not mean rewriting the others, and a set
   #   drawn from with `weights` leaves everything unlisted evenly likely.

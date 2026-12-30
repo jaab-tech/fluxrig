@@ -61,7 +61,7 @@ func TestUploadTheBridgeArtefacts(t *testing.T) {
 		{"specs/iso8583-v87-ascii.yaml", "", "iso8583-v87-ascii:v3.1.2", ArtefactISO8583},
 		{"specs/iso20022-rtp.yaml", "", "iso20022-rtp:v1.0.0", ArtefactISO20022},
 		{"lookups/billers.yaml", "?name=billers&tag=v1", "billers:v1", ArtefactData},
-		{"specs/billpay-rtp.translation.yaml", "", "billpay-rtp:v1.0.0", ArtefactTranslation},
+		{"specs/billpay-rtp.translation.yaml", "", "billpay-rtp:v1.0.1", ArtefactTranslation},
 		{"specs/rail-sim.translation.yaml", "", "rail-sim:v1.0.0", ArtefactTranslation},
 	} {
 		rec := upload(t, h, c.query, example(t, c.path))
@@ -108,7 +108,7 @@ func TestSpecReferenceByKind(t *testing.T) {
 		{"iso8583-v87-ascii/v3.1.2", http.StatusOK, "<!doctype html>"},
 		{"iso20022-rtp/v1.0.0", http.StatusOK, "Protocol reference · ISO 20022"},
 		{"billers/v1", http.StatusOK, "Lookup data"},
-		{"billpay-rtp/v1.0.0", http.StatusOK, "Translation reference"},
+		{"billpay-rtp/v1.0.1", http.StatusOK, "Translation reference"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/specs/"+c.ref+"/doc", nil)
 		req.Header.Set("Authorization", "Bearer "+uploadToken)
@@ -139,7 +139,7 @@ func TestTranslationReference(t *testing.T) {
 		}
 	}
 	get := func(query string) (int, string, string) {
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/specs/billpay-rtp/v1.0.0/doc"+query, nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/specs/billpay-rtp/v1.0.1/doc"+query, nil)
 		req.Header.Set("Authorization", "Bearer "+uploadToken)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
