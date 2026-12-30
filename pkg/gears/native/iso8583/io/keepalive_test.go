@@ -5,6 +5,8 @@ package io
 
 import (
 	"context"
+	"crypto/tls"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -33,6 +35,16 @@ func testLogger() *slog.Logger { return slog.New(slog.NewTextHandler(os.Stderr, 
 // keepAliveOn reports whether SO_KEEPALIVE is set on the socket under conn.
 func keepAliveOn(t *testing.T, conn net.Conn) bool {
 	t.Helper()
+	return sockOpt(t, conn, syscall.SOL_SOCKET, syscall.SO_KEEPALIVE) != 0
+}
+
+// sockOpt reads an integer option of the TCP socket under conn, which can be a
+// TLS connection.
+func sockOpt(t *testing.T, conn net.Conn, level, opt int) int {
+	t.Helper()
+	if tc, ok := conn.(*tls.Conn); ok {
+		conn = tc.NetConn()
+	}
 	raw, err := conn.(*net.TCPConn).SyscallConn()
 	if err != nil {
 		t.Fatal(err)
@@ -40,14 +52,14 @@ func keepAliveOn(t *testing.T, conn net.Conn) bool {
 	var val int
 	var gerr error
 	if err := raw.Control(func(fd uintptr) {
-		val, gerr = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE)
+		val, gerr = syscall.GetsockoptInt(int(fd), level, opt)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if gerr != nil {
 		t.Fatal(gerr)
 	}
-	return val != 0
+	return val
 }
 
 // tcpPair returns both ends of a loopback TCP connection.
@@ -166,6 +178,44 @@ func TestKeepAlive_ServerAcceptedSocket(t *testing.T) {
 	}
 }
 
+// The client applies the setting to the socket that it dials, on or off, with
+// and without TLS, and the server does the same to a TLS connection.
+func TestKeepAlive_DialedAndTLSSockets(t *testing.T) {
+	certFile, keyFile := genSelfSigned(t, t.TempDir())
+	for _, withTLS := range []bool{false, true} {
+		for _, enabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("tls=%t/keepalive=%t", withTLS, enabled), func(t *testing.T) {
+				s, _ := startKeepAliveServer(t, func(c *Config) {
+					c.TCPKeepAlive = enabled
+					c.TLS = TLSConfig{Enabled: withTLS, CertFile: certFile, KeyFile: keyFile}
+				})
+				cfg := DefaultConfig()
+				cfg.Mode = ModeClient
+				cfg.Connect = s.listener.Addr().String()
+				cfg.TCPKeepAlive = enabled
+				cfg.TLS = TLSConfig{Enabled: withTLS, CAFile: certFile}
+				cl := NewClient(&cfg, testLogger(), func(*fluxmsg.FluxMsg) {}, testGen(t))
+				if err := cl.Start(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = cl.Stop() })
+
+				waitForKeepAlive(t, "both ends", func() bool { return cl.connPtr.Load() != nil && serverConnCount(s) == 1 })
+				conns := map[string]net.Conn{"dialed": cl.connPtr.Load().conn}
+				s.conns.Range(func(_, v any) bool { conns["accepted"] = v.(*Connection).conn; return true })
+				for side, conn := range conns {
+					if _, isTLS := conn.(*tls.Conn); isTLS != withTLS {
+						t.Fatalf("%s socket: TLS = %v, want %v", side, isTLS, withTLS)
+					}
+					if got := keepAliveOn(t, conn); got != enabled {
+						t.Errorf("%s socket: SO_KEEPALIVE = %v, want %v", side, got, enabled)
+					}
+				}
+			})
+		}
+	}
+}
+
 // writeFrame sends one length-prefixed frame (2-byte big-endian prefix).
 func writeFrame(c net.Conn, payload string) error {
 	frame := append([]byte{byte(len(payload) >> 8), byte(len(payload))}, payload...)
@@ -173,11 +223,16 @@ func writeFrame(c net.Conn, payload string) error {
 	return err
 }
 
+// idle is the idle_timeout of the two tests below. The frames arrive every
+// idle/40, so the timer would have to run 40 times too fast, or a write be late
+// by almost all of idle, for a loaded machine to close the link by itself.
+const idle = 2 * time.Second
+
 // An inbound frame restarts the idle timer: a connection that receives a frame
 // more often than idle_timeout stays open past idle_timeout in total, and is
 // closed once the frames stop.
 func TestIdleTimeout_InboundFrameResetsTimer_Server(t *testing.T) {
-	const idle = 400 * time.Millisecond
+	t.Parallel()
 	s, got := startKeepAliveServer(t, func(c *Config) { c.IdleTimeout = Duration(idle) })
 
 	c, err := net.Dial("tcp", s.listener.Addr().String())
@@ -187,13 +242,13 @@ func TestIdleTimeout_InboundFrameResetsTimer_Server(t *testing.T) {
 	defer func() { _ = c.Close() }()
 	waitForKeepAlive(t, "server conn", func() bool { return serverConnCount(s) == 1 })
 
-	// Keep the link busy for three idle periods.
+	// Keep the link busy for longer than idle_timeout.
 	start := time.Now()
-	for time.Since(start) < 3*idle {
+	for time.Since(start) < idle+idle/2 {
 		if err := writeFrame(c, "0800000000000000"); err != nil {
 			t.Fatalf("write: %v", err)
 		}
-		time.Sleep(idle / 4)
+		time.Sleep(idle / 40)
 	}
 	if n := serverConnCount(s); n != 1 {
 		t.Fatalf("connection closed while frames were arriving (conns=%d)", n)
@@ -207,7 +262,7 @@ func TestIdleTimeout_InboundFrameResetsTimer_Server(t *testing.T) {
 }
 
 func TestIdleTimeout_InboundFrameResetsTimer_Client(t *testing.T) {
-	const idle = 400 * time.Millisecond
+	t.Parallel()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -246,11 +301,11 @@ func TestIdleTimeout_InboundFrameResetsTimer_Client(t *testing.T) {
 	}
 
 	start := time.Now()
-	for time.Since(start) < 3*idle {
+	for time.Since(start) < idle+idle/2 {
 		if err := writeFrame(peer, "0810000000000000"); err != nil {
 			t.Fatalf("write: %v", err)
 		}
-		time.Sleep(idle / 4)
+		time.Sleep(idle / 40)
 	}
 	if down.Load() != 0 {
 		t.Fatal("client dropped the link while frames were arriving")
@@ -265,7 +320,7 @@ func TestIdleTimeout_InboundFrameResetsTimer_Client(t *testing.T) {
 // waitForKeepAlive polls cond until it holds or the deadline passes.
 func waitForKeepAlive(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return

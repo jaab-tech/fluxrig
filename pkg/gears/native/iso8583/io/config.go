@@ -158,8 +158,9 @@ type Config struct {
 	// and detect a dead peer, but they are not seen by IdleTimeout: only a
 	// received ISO8583 frame resets that. Default: true.
 	TCPKeepAlive bool `json:"tcp_keepalive" mapstructure:"tcp_keepalive"`
-	// TCPKeepAlivePeriod: interval between keep-alive probes. 0 selects the
-	// default. Default: 15s.
+	// TCPKeepAlivePeriod: how long the socket is quiet before the first
+	// keep-alive probe, and the time between probes. 0 selects the default.
+	// Default: 15s.
 	TCPKeepAlivePeriod Duration `json:"tcp_keepalive_period" mapstructure:"tcp_keepalive_period"`
 }
 
@@ -359,10 +360,10 @@ func (c *Config) applyKeepAlive(conn net.Conn) error {
 	if !c.TCPKeepAlive {
 		return tcp.SetKeepAlive(false)
 	}
-	if err := tcp.SetKeepAlive(true); err != nil {
-		return err
-	}
-	return tcp.SetKeepAlivePeriod(time.Duration(c.TCPKeepAlivePeriod))
+	// The period is both the wait before the first probe and the time between
+	// probes: SetKeepAlivePeriod alone sets only the first.
+	period := time.Duration(c.TCPKeepAlivePeriod)
+	return tcp.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: period, Interval: period})
 }
 
 // SchemaJSON returns the JSON Schema for validation.
@@ -413,7 +414,7 @@ func SchemaJSON() string {
     "connect_timeout": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "5s", "description": "client mode: max time for the TCP dial." },
     "idle_timeout": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "15s", "description": "max time a connection may go without receiving a frame before it is closed. Every inbound frame restarts the timer; frames this gear writes do not, so a generated echo needs a reply (or an interval well below this value) to hold the link open." },
     "tcp_keepalive": { "type": "boolean", "default": true, "description": "enable TCP keep-alive probes on accepted (server) and dialed (client) sockets. Probes keep NAT/firewall state alive and detect a dead peer; they do not reset idle_timeout." },
-    "tcp_keepalive_period": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "15s", "description": "interval between TCP keep-alive probes, e.g. '15s'. 0 selects the default." }
+    "tcp_keepalive_period": { "type": "string", "pattern": "^[0-9]+(s|ms|m|h)$", "default": "15s", "description": "how long the socket is quiet before the first TCP keep-alive probe, and the time between probes, e.g. '15s'. '0s' selects the default." }
   },
   "required": ["mode"]
 }`
