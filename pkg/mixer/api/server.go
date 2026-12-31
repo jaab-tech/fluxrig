@@ -254,6 +254,7 @@ func (s *Server) apiMux() *http.ServeMux {
 	mux.HandleFunc("POST /api/v1/records", s.handleRecordsWrite)
 	mux.HandleFunc("GET /api/v1/records/export", s.handleRecordsExport)
 	mux.HandleFunc("POST /api/v1/records/verify", s.handleRecordsVerify)
+	mux.HandleFunc("POST /api/v1/records/controls", s.handleRecordsControls)
 	mux.HandleFunc("GET /api/v1/entities/stats", s.handleEntityStats)
 	mux.HandleFunc("POST /api/v1/scenario/import", s.handleScenarioImport)
 	mux.HandleFunc("GET /api/v1/scenario/active", s.handleScenarioActive)

@@ -916,6 +916,44 @@ const docTemplate = `{
                 }
             }
         },
+        "/records/controls": {
+            "post": {
+                "description": "Verifies the trail as POST /records/verify does, and evaluates the controls of the FINOS Common Cloud Controls (CCC.Logging and CCC.Core, v2026.11) that concern it. Each evaluation is a CALM control evaluation decorator that targets the CALM document of the active scenario. The status is met, not-met or not-applicable: a control that is met in part is not-met, with a finding for each check that failed and the checks that passed. A control of the operator has no evaluation. A trail that does not verify is a finding, not an error. The evaluation is recorded in the trail.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "records"
+                ],
+                "summary": "Evaluate the controls of the audit trail",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.RecordsControlsResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "no scenario is active, so there is no architecture to evaluate",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "501": {
+                        "description": "the audit trail is off",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "503": {
+                        "description": "the attempt could not be recorded",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
         "/records/export": {
             "get": {
                 "description": "Streams the matching sealed records as JSON Lines. The chain is verified first, so an export of an altered trail answers 409.",
@@ -1513,7 +1551,7 @@ const docTemplate = `{
         },
         "/scenarios/{name}/{tag}/calm": {
             "get": {
-                "description": "The topology of one version of a scenario in the content store, as GET /topology/calm describes the active one: Racks, the gears deployed to them, wires, sockets and the Mixer, as a CALM 1.3 architecture document. The version does not need to be active, and nothing runs it: the document describes the scenario, not the state of a deployment. Irregularities of the topology are in metadata.fluxrig.problems.",
+                "description": "The topology of one version of a scenario in the content store, as GET /topology/calm describes the active one: Racks, the gears deployed to them, wires, sockets and the Mixer, as a CALM 1.4 architecture document. The version does not need to be active, and nothing runs it: the document describes the scenario, not the state of a deployment. Irregularities of the topology are in metadata.fluxrig.problems.",
                 "produces": [
                     "application/json"
                 ],
@@ -2748,7 +2786,7 @@ const docTemplate = `{
         },
         "/topology/calm": {
             "get": {
-                "description": "The topology of the active scenario (Racks, the gears deployed to them, wires, sockets and the Mixer) as a CALM 1.3 architecture document, the same one that ` + "`" + `fluxrig scenario calm` + "`" + ` writes. A node says what it stands for in metadata.fluxrig (its kind, and the name of the Rack or gear), so a client can show the state of each. Irregularities of the topology, such as a wire to a gear no one defines, are in metadata.fluxrig.problems.",
+                "description": "The topology of the active scenario (Racks, the gears deployed to them, wires, sockets and the Mixer) as a CALM 1.4 architecture document, the same one that ` + "`" + `fluxrig scenario calm` + "`" + ` writes. A node says what it stands for in metadata.fluxrig (its kind, and the name of the Rack or gear), so a client can show the state of each. The ports of a gear, the socket of an I/O gear and the bus of the Mixer are interfaces of their node. A connects relationship names the interfaces it joins, and the protocol is on the interface. The socket of an ISO 8583 gear names the message specification of the codec wired to it, when the content store holds it: its version and SHA-256, and its URL when api.public_url is set. With the audit trail on, the node of the Mixer has the controls of the FINOS Common Cloud Controls that concern it. Irregularities of the topology, such as a wire to a gear no one defines, are in metadata.fluxrig.problems.",
                 "produces": [
                     "application/json"
                 ],
@@ -3393,6 +3431,25 @@ const docTemplate = `{
                 },
                 "subject": {
                     "type": "string"
+                }
+            }
+        },
+        "api.RecordsControlsResponse": {
+            "type": "object",
+            "properties": {
+                "controls": {
+                    "description": "Controls are the controls of the Mixer in its CALM document, by key. One\nwhose responsibility is the operator has no evaluation.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "$ref": "#/definitions/calm.Control"
+                    }
+                },
+                "evaluations": {
+                    "description": "Evaluations are CALM control evaluation decorators, one for each control\nthat fluxrig is responsible for, in the order of the catalogs.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/calm.Evaluation"
+                    }
                 }
             }
         },
@@ -4185,11 +4242,311 @@ const docTemplate = `{
                 }
             }
         },
-        "calm.Node": {
+        "calm.Control": {
             "type": "object",
             "properties": {
                 "description": {
                     "type": "string"
+                },
+                "requirements": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/calm.ControlDetail"
+                    }
+                }
+            }
+        },
+        "calm.ControlConfig": {
+            "type": "object",
+            "properties": {
+                "control-id": {
+                    "type": "string"
+                },
+                "description": {
+                    "description": "Description says what fluxrig does for the control.",
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "responsibility": {
+                    "description": "Responsibility is \"fluxrig\", or \"operator\" for a control that is met\noutside the Mixer, which the Mixer does not evaluate.",
+                    "type": "string"
+                },
+                "url": {
+                    "description": "URL is the page of the control, at the version of the catalog.",
+                    "type": "string"
+                }
+            }
+        },
+        "calm.ControlDetail": {
+            "type": "object",
+            "properties": {
+                "config": {
+                    "$ref": "#/definitions/calm.ControlConfig"
+                },
+                "requirement-url": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.EndpointConfig": {
+            "type": "object",
+            "properties": {
+                "host": {
+                    "type": "string"
+                },
+                "port": {
+                    "type": "integer"
+                },
+                "protocol": {
+                    "$ref": "#/definitions/calm.EndpointProtocol"
+                },
+                "role": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.EndpointProtocol": {
+            "type": "object",
+            "properties": {
+                "framing": {
+                    "$ref": "#/definitions/calm.Framing"
+                },
+                "message-specification": {
+                    "$ref": "#/definitions/calm.MessageSpec"
+                },
+                "name": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.EvaluatedControl": {
+            "type": "object",
+            "properties": {
+                "attached-to": {
+                    "type": "string"
+                },
+                "control-id": {
+                    "type": "string"
+                },
+                "requirement-url": {
+                    "type": "string"
+                },
+                "unique-id": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.Evaluation": {
+            "type": "object",
+            "properties": {
+                "$schema": {
+                    "type": "string"
+                },
+                "applies-to": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "data": {
+                    "$ref": "#/definitions/calm.EvaluationData"
+                },
+                "target": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "target-type": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "type": {
+                    "type": "string"
+                },
+                "unique-id": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.EvaluationData": {
+            "type": "object",
+            "properties": {
+                "control": {
+                    "$ref": "#/definitions/calm.EvaluatedControl"
+                },
+                "engine": {
+                    "$ref": "#/definitions/calm.EvaluationEngine"
+                },
+                "evaluated-at": {
+                    "type": "string"
+                },
+                "findings": {
+                    "description": "Findings says why a control is not met, one for each check that failed.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/calm.Finding"
+                    }
+                },
+                "passed": {
+                    "description": "Passed names the checks that passed. The standard leaves room for it, and\nwithout it a control met in part reads as one that nothing covers.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/calm.Finding"
+                    }
+                },
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "met",
+                        "not-met",
+                        "not-applicable"
+                    ]
+                }
+            }
+        },
+        "calm.EvaluationEngine": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string"
+                },
+                "version": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.Finding": {
+            "type": "object",
+            "properties": {
+                "cause": {
+                    "type": "string"
+                },
+                "check": {
+                    "type": "string"
+                },
+                "description": {
+                    "type": "string"
+                },
+                "subject": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.Framing": {
+            "type": "object",
+            "properties": {
+                "header-bytes": {
+                    "type": "integer"
+                },
+                "length-prefix": {
+                    "$ref": "#/definitions/calm.LengthPrefix"
+                }
+            }
+        },
+        "calm.Interface": {
+            "type": "object",
+            "properties": {
+                "address": {
+                    "type": "string"
+                },
+                "config": {
+                    "$ref": "#/definitions/calm.EndpointConfig"
+                },
+                "definition-url": {
+                    "description": "DefinitionURL and Config describe the same socket in the form of\nISO8583TCPURL, for a CALM tool that reads interface definitions.",
+                    "type": "string"
+                },
+                "direction": {
+                    "type": "string"
+                },
+                "host": {
+                    "type": "string"
+                },
+                "message-specification": {
+                    "description": "MessageSpec is the specification of the messages on an ISO 8583 socket.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/calm.MessageSpec"
+                        }
+                    ]
+                },
+                "name": {
+                    "type": "string"
+                },
+                "port": {
+                    "type": "integer"
+                },
+                "protocol": {
+                    "type": "string"
+                },
+                "role": {
+                    "type": "string"
+                },
+                "type": {
+                    "type": "string"
+                },
+                "unique-id": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.LengthPrefix": {
+            "type": "object",
+            "properties": {
+                "bytes": {
+                    "type": "integer"
+                },
+                "encoding": {
+                    "type": "string"
+                },
+                "includes-prefix": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "calm.MessageSpec": {
+            "type": "object",
+            "properties": {
+                "format": {
+                    "type": "string"
+                },
+                "media-type": {
+                    "type": "string"
+                },
+                "sha256": {
+                    "type": "string"
+                },
+                "url": {
+                    "type": "string"
+                },
+                "version": {
+                    "type": "string"
+                }
+            }
+        },
+        "calm.Node": {
+            "type": "object",
+            "properties": {
+                "controls": {
+                    "description": "Controls are the controls of the node, by key. Only the Mixer has them,\nand only with its audit trail on.",
+                    "type": "object",
+                    "additionalProperties": {
+                        "$ref": "#/definitions/calm.Control"
+                    }
+                },
+                "description": {
+                    "type": "string"
+                },
+                "interfaces": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/calm.Interface"
+                    }
                 },
                 "metadata": {
                     "type": "object",
@@ -4209,6 +4566,12 @@ const docTemplate = `{
         "calm.NodeRef": {
             "type": "object",
             "properties": {
+                "interfaces": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "node": {
                     "type": "string"
                 }
@@ -4223,9 +4586,6 @@ const docTemplate = `{
                 "metadata": {
                     "type": "object",
                     "additionalProperties": {}
-                },
-                "protocol": {
-                    "type": "string"
                 },
                 "relationship-type": {
                     "$ref": "#/definitions/calm.RelationshipType"
@@ -4311,6 +4671,11 @@ const docTemplate = `{
                     "description": "Port to listen on.",
                     "type": "integer",
                     "example": 8090
+                },
+                "publicURL": {
+                    "description": "PublicURL is the address that other systems reach this API at, for\nexample behind a proxy: an http or https URL with no query. The CALM\ndocument of a scenario uses it to say where each message specification\ncan be read. Empty means the document gives no address.",
+                    "type": "string",
+                    "example": "https://mixer.example.com"
                 },
                 "readHeaderTimeout": {
                     "description": "ReadHeaderTimeout for the HTTP server.",

@@ -15,6 +15,7 @@ import (
 
 	"github.com/jaab-tech/fluxrig/pkg/config"
 	"github.com/jaab-tech/fluxrig/pkg/gears"
+	"github.com/jaab-tech/fluxrig/pkg/manager"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/viz/calm"
 )
@@ -173,4 +174,44 @@ func TestTopologyCalmWithNoScenarioController(t *testing.T) {
 	cfg := &config.MixerConfig{API: config.ApiConfig{AuthToken: "tok"}}
 	h := NewServer(&MockRegistry{}, nil, nil, nil, nil, uuid.Nil, uuid.Nil, cfg, nil, nil).Handler()
 	require.Equal(t, http.StatusServiceUnavailable, getCalm(h, true).Code)
+}
+
+// The Mixer names the message specification of a socket from its own store, and
+// gives its address only when it knows its own.
+func TestTopologyCalmNamesTheStoredSpecification(t *testing.T) {
+	store, err := manager.NewManager(t.TempDir())
+	require.NoError(t, err)
+	_, _, tag, err := store.ImportContent(t.Context(), []byte("spec:\n  id: net\n  name: net\n  version: 1.2.0\n"), "net", "")
+	require.NoError(t, err)
+	active := activeScenario()
+	active.Gears[1] = registry.GearSpec{Name: "dst", Type: "codec_iso8583", Deploy: "rack-a", Config: map[string]any{"spec_path": "net:" + tag}}
+
+	socket := func(publicURL string) calm.Interface {
+		cfg := &config.MixerConfig{API: config.ApiConfig{AuthToken: "tok", PublicURL: publicURL}}
+		s := NewServer(&MockRegistry{}, nil, nil, &MockScenarioController{ActiveScenario: active}, nil, uuid.Nil, uuid.Nil, cfg, nil, nil).WithSpecStore(store)
+		s.gearFactory = gears.NewFactory()
+		rec := getCalm(s.Handler(), true)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var a calm.Architecture
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &a))
+		for _, n := range a.Nodes {
+			for _, i := range n.Interfaces {
+				if i.UniqueID == "src-socket" {
+					return i
+				}
+			}
+		}
+		t.Fatal("no socket")
+		return calm.Interface{}
+	}
+
+	known := socket("https://mixer.example.com/")
+	require.Equal(t, calm.ISO8583TCPURL, known.DefinitionURL)
+	require.Equal(t, "https://mixer.example.com/api/v1/specs/net/"+tag, known.Config.Protocol.MessageSpec.URL)
+	require.Equal(t, "1.2.0", known.MessageSpec.Version)
+
+	unknown := socket("")
+	require.Equal(t, known.MessageSpec.SHA256, unknown.MessageSpec.SHA256)
+	require.Empty(t, unknown.MessageSpec.URL)
+	require.Empty(t, unknown.DefinitionURL)
 }

@@ -191,6 +191,21 @@ func TestLoadMixer_SessionCookieSecure(t *testing.T) {
 	}
 }
 
+func TestLoadMixer_PublicURL(t *testing.T) {
+	cfg, err := LoadMixer(writeTempTOML(t, "[api]\npublic_url = \"https://mixer.example.com/base\"\n"))
+	if err != nil {
+		t.Fatalf("LoadMixer: %v", err)
+	}
+	if cfg.API.PublicURL != "https://mixer.example.com/base" {
+		t.Errorf("api.public_url: got %q", cfg.API.PublicURL)
+	}
+	for _, bad := range []string{"mixer.example.com", "ftp://mixer.example.com", "https://user:pw@mixer.example.com", "https://mixer.example.com?x=1"} {
+		if _, err := LoadMixer(writeTempTOML(t, "[api]\npublic_url = \""+bad+"\"\n")); err == nil || !strings.Contains(err.Error(), "api.public_url") {
+			t.Errorf("public_url %q must refuse the start, got %v", bad, err)
+		}
+	}
+}
+
 func TestLoadMixer_SigninLimit(t *testing.T) {
 	cfg, err := LoadMixer("")
 	if err != nil {

@@ -30,6 +30,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/jaab-tech/fluxrig/pkg/gears/native/iso8583/codec/sdl"
+	isoio "github.com/jaab-tech/fluxrig/pkg/gears/native/iso8583/io"
 )
 
 var (
@@ -39,7 +40,8 @@ var (
 	duration         = flag.Duration("duration", 30*time.Second, "Test duration")
 	encodingFlag     = flag.String("encoding", "bcd", "Encoding: ascii or bcd")
 	endian           = flag.String("endian", "big", "Endianness: big or little")
-	framingBytes     = flag.Int("framing-bytes", 2, "Length prefix size in bytes (2 or 4)")
+	framingBytes     = flag.Int("framing-bytes", 2, "Length prefix size: bytes (2 or 4), or digits (1-9, default 4) with -framing-ascii")
+	framingASCII     = flag.Bool("framing-ascii", false, "Write and read the length prefix as zero-padded ASCII decimal digits, e.g. \"0123\", and not as binary; -endian is ignored")
 	correlationBytes = flag.Int("header-len", 12, "Correlation header length in bytes (min 8 for timestamp, 0 to disable)")
 	staticHeaderVal  = flag.String("header-val", "", "Static header hex value (overrides -header-len, disables RTT)")
 	warmupDuration   = flag.Duration("warmup", 0, "Warmup duration before measurement (e.g. 2s)")
@@ -173,9 +175,13 @@ func runLoadMode() {
 	// Log to stdout (not stderr) so Robot Framework doesn't show as ERROR
 	log.SetOutput(os.Stdout)
 
+	if err := applyFramingFlags(); err != nil {
+		log.Fatalf("Invalid framing flags: %v", err)
+	}
+
 	log.Printf("Starting ISO8583 Load Generator (Stateless)")
 	log.Printf("Target: %s, Concurrency: %d, Rate: %d TPS, Duration: %s", *targetAddr, *concurrency, *tps, *duration)
-	log.Printf("Configuration: Encoding=%s, Header=%d bytes (Timestamp), Framing=%d bytes", *encodingFlag, *correlationBytes, *framingBytes)
+	log.Printf("Configuration: Encoding=%s, Header=%d bytes (Timestamp), Framing=%d bytes (ascii=%t)", *encodingFlag, *correlationBytes, *framingBytes, *framingASCII)
 
 	// Configuration Logic
 	var rttEnabled bool
@@ -586,7 +592,13 @@ func (w *Worker) writeLoop(ctx context.Context) {
 		// Copy Packed ISO Message
 		copy(fullPayload[*correlationBytes:], packed)
 
-		frame := buildFrame(fullPayload)
+		frame, err := buildFrame(fullPayload)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Worker %d: %v\n", w.id, err)
+			w.localReqFailed.Add(1)
+			w.globalReqFailed.Add(1)
+			return
+		}
 		if _, err := w.conn.Write(frame); err != nil {
 			fmt.Fprintf(os.Stderr, "Worker %d: Write error: %v\n", w.id, err)
 			w.localReqFailed.Add(1)
@@ -627,23 +639,10 @@ func (w *Worker) readLoop(ctx context.Context) {
 			return
 		}
 
-		var length int
-		if *framingBytes == 2 {
-			if *endian == "little" {
-				//nolint:gosec // payload len fits
-				length = int(binary.LittleEndian.Uint16(headerBuf))
-			} else {
-				//nolint:gosec // payload len fits
-				length = int(binary.BigEndian.Uint16(headerBuf))
-			}
-		} else {
-			if *endian == "little" {
-				//nolint:gosec // payload len fits
-				length = int(binary.LittleEndian.Uint32(headerBuf))
-			} else {
-				//nolint:gosec // payload len fits
-				length = int(binary.BigEndian.Uint32(headerBuf))
-			}
+		length, err := parseLengthPrefix(headerBuf, *framingASCII, *endian)
+		if err != nil {
+			w.localRespFailed.Add(1)
+			return
 		}
 
 		// 2. Read All Body
@@ -726,25 +725,100 @@ func getEchoSpec() *iso8583.MessageSpec {
 	}
 }
 
-func buildFrame(payload []byte) []byte {
-	buf := make([]byte, *framingBytes+len(payload))
-	if *framingBytes == 2 {
-		if *endian == "little" {
-			//nolint:gosec // payload len fits
-			binary.LittleEndian.PutUint16(buf[0:], uint16(len(payload)))
-		} else {
-			//nolint:gosec // payload len fits
-			binary.BigEndian.PutUint16(buf[0:], uint16(len(payload)))
+// applyFramingFlags validates the framing flags and applies the ASCII default
+// of 4 digits when -framing-bytes was not given explicitly.
+func applyFramingFlags() error {
+	if !*framingASCII {
+		if *framingBytes != 2 && *framingBytes != 4 {
+			return fmt.Errorf("-framing-bytes must be 2 or 4, got %d", *framingBytes)
 		}
-	} else {
-		if *endian == "little" {
-			//nolint:gosec // payload len fits
-			binary.LittleEndian.PutUint32(buf[0:], uint32(len(payload)))
-		} else {
-			//nolint:gosec // payload len fits
-			binary.BigEndian.PutUint32(buf[0:], uint32(len(payload)))
+		return nil
+	}
+	explicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "framing-bytes" {
+			explicit = true
+		}
+	})
+	if !explicit {
+		*framingBytes = 4
+	}
+	if *framingBytes < 1 || *framingBytes > 9 {
+		return fmt.Errorf("-framing-bytes must be 1-9 digits with -framing-ascii, got %d", *framingBytes)
+	}
+	return nil
+}
+
+// parseLengthPrefix decodes a length prefix (len(hdr) bytes, or digits when
+// ascii is set) into the body length. It refuses a length above the limit of the
+// gear, so a wrong prefix cannot ask for a body of up to 4 GB.
+func parseLengthPrefix(hdr []byte, ascii bool, endian string) (int, error) {
+	length, err := decodeLengthPrefix(hdr, ascii, endian)
+	if err != nil {
+		return 0, err
+	}
+	if length > isoio.MaxFrameLength {
+		return 0, fmt.Errorf("frame length %d is above the limit of %d bytes", length, isoio.MaxFrameLength)
+	}
+	return length, nil
+}
+
+func decodeLengthPrefix(hdr []byte, ascii bool, endian string) (int, error) {
+	if ascii {
+		length := 0
+		for _, b := range hdr {
+			if b < '0' || b > '9' {
+				return 0, fmt.Errorf("invalid ASCII length prefix %q", hdr)
+			}
+			length = length*10 + int(b-'0')
+		}
+		return length, nil
+	}
+	var order binary.ByteOrder = binary.BigEndian
+	if endian == "little" {
+		order = binary.LittleEndian
+	}
+	if len(hdr) == 2 {
+		return int(order.Uint16(hdr)), nil
+	}
+	return int(order.Uint32(hdr)), nil //nolint:gosec // 32-bit length fits int
+}
+
+// encodeFrame prefixes payload with a size-sized length prefix. It refuses a
+// payload whose length does not fit in the prefix.
+func encodeFrame(payload []byte, size int, ascii bool, endian string) ([]byte, error) {
+	limit := uint64(1) << (8 * size)
+	if ascii {
+		limit = 1
+		for range size {
+			limit *= 10
 		}
 	}
-	copy(buf[*framingBytes:], payload)
-	return buf
+	if uint64(len(payload)) >= limit {
+		return nil, fmt.Errorf("payload of %d bytes does not fit in a length prefix of size %d", len(payload), size)
+	}
+	buf := make([]byte, size+len(payload))
+	if ascii {
+		n := len(payload)
+		for i := size - 1; i >= 0; i-- {
+			buf[i] = byte('0' + n%10)
+			n /= 10
+		}
+	} else {
+		var order binary.ByteOrder = binary.BigEndian
+		if endian == "little" {
+			order = binary.LittleEndian
+		}
+		if size == 2 {
+			order.PutUint16(buf[0:], uint16(len(payload))) //nolint:gosec // checked above
+		} else {
+			order.PutUint32(buf[0:], uint32(len(payload))) //nolint:gosec // checked above
+		}
+	}
+	copy(buf[size:], payload)
+	return buf, nil
+}
+
+func buildFrame(payload []byte) ([]byte, error) {
+	return encodeFrame(payload, *framingBytes, *framingASCII, *endian)
 }

@@ -105,6 +105,7 @@ func TestReadSessionReachesOnlyTheReadRoutes(t *testing.T) {
 		{"DELETE", "/api/v1/taps/records"},
 		{"GET", "/api/v1/records/export"},
 		{"POST", "/api/v1/records/verify"},
+		{"POST", "/api/v1/records/controls"},
 		{"POST", "/api/v1/records"},
 		{"GET", "/api/v1/config"},
 		{"GET", "/api/v1/wasm/catalog"},

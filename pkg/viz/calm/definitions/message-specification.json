@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fluxrig.org/schemas/calm/message-specification.json",
+  "title": "Message specification reference (proposal)",
+  "description": "A reference to one exact version of the machine-readable specification that the messages on a connection follow. The name of a protocol, such as ISO 8583 or HTTP, does not identify the messages: each institution and each network uses its own variant, and each variant has versions. The version and the digest identify one file, so a review, a control evaluation or a test refers to the same content. The reference does not require one specification format. A proposal, open for review in https://github.com/finos/calm-schema/issues/75: it can change, and it moves to a CALM URL if CALM accepts it.",
+  "type": "object",
+  "properties": {
+    "url": {
+      "type": "string",
+      "format": "uri",
+      "description": "Where this version of the specification is published. Use a URL that does not change, for example one that contains a tag or a commit."
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The version of the specification. When the file has no version of its own, use the tag or commit of the source that publishes it."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "The SHA-256 digest of the specification file, in lowercase hex. A tool can use it to check that the file did not change after the architecture was reviewed."
+    },
+    "media-type": {
+      "type": "string",
+      "pattern": "^[a-z]+/[A-Za-z0-9.+-]+(;.*)?$",
+      "description": "The media type of the specification file, for example application/json, application/yaml or application/xml."
+    },
+    "format": {
+      "type": "string",
+      "format": "uri",
+      "description": "Optional. The schema or format definition that the specification file follows, when there is one. A tool can use it to select a reader for the file."
+    }
+  },
+  "required": [
+    "url",
+    "version",
+    "sha256",
+    "media-type"
+  ],
+  "additionalProperties": false,
+  "examples": [
+    {
+      "url": "https://raw.githubusercontent.com/moov-io/iso8583/v0.27.0/examples/specs/spec87ascii.json",
+      "version": "v0.27.0",
+      "sha256": "fde5e4abec448005e266080dbc6f0880079c5332b9437efb7239a132a7d42bd8",
+      "media-type": "application/json"
+    }
+  ]
+}

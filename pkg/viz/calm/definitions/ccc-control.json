@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fluxrig.org/schemas/calm/ccc-control.json",
+  "title": "A control of the FINOS Common Cloud Controls",
+  "name": "FINOS Common Cloud Controls",
+  "description": "How a node meets one control of the FINOS Common Cloud Controls. The control-id and the url name the control in its catalog, at one version of it: the catalog says what the control requires. The description says what the node does for it.",
+  "type": "object",
+  "properties": {
+    "control-id": {
+      "type": "string",
+      "pattern": "^CCC\\.[A-Za-z0-9]+\\.CN[0-9]{2}$",
+      "description": "The identifier of the control in its catalog, for example CCC.Logging.CN08."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The title of the control in its catalog."
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "description": "What the node does for the control, and what it does not."
+    },
+    "url": {
+      "type": "string",
+      "format": "uri",
+      "description": "The page of the control, at the version of the catalog that the description is about."
+    },
+    "responsibility": {
+      "enum": [
+        "fluxrig",
+        "operator"
+      ],
+      "description": "Who meets the control: fluxrig, or the operator when it is met outside the node. An operator control has no evaluation."
+    }
+  },
+  "required": [
+    "control-id",
+    "name",
+    "description",
+    "url",
+    "responsibility"
+  ],
+  "additionalProperties": false,
+  "examples": [
+    {
+      "control-id": "CCC.Logging.CN08",
+      "name": "Restrict Log Sink Destinations to the Trust Perimeter",
+      "description": "The Mixer does not start with a remote S3 or OTLP sink whose host is not in record.sink_hosts.",
+      "url": "https://ccc.finos.org/catalogs/management/logging/controls/v2026.11/CCC.Logging.CN08",
+      "responsibility": "fluxrig"
+    }
+  ]
+}
