@@ -1,8 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://calm.finos.org/release/1.3/meta/evidence.json",
+  "$id": "https://calm.finos.org/release/1.4/meta/evidence.json",
   "title": "Common Architecture Language Model Evidence",
-  "description": "Schema for defining evidence for control requirements within the Common Architecture Language Model.",
+  "description": "Deprecated in 1.4 and to be removed in 2.0. Use a decorator that conforms to the control evaluation decorator standard (https://calm.finos.org/standards/control-evaluation/1.0/control-evaluation.decorator.standard.json). Schema for defining evidence for control requirements within the Common Architecture Language Model.",
+  "deprecated": true,
   "type": "object",
   "properties": {
     "evidence": {

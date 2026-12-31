@@ -4,6 +4,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -534,6 +535,11 @@ type ApiConfig struct {
 	// that an operator approves. The push does not end when the request
 	// does: a client that disconnects must not leave the Rack half served.
 	ApprovalPushTimeout string `koanf:"approval_push_timeout" example:"10s"`
+	// PublicURL is the address that other systems reach this API at, for
+	// example behind a proxy: an http or https URL with no query. The CALM
+	// document of a scenario uses it to say where each message specification
+	// can be read. Empty means the document gives no address.
+	PublicURL string `koanf:"public_url" example:"https://mixer.example.com"`
 	// AuthToken gates every management-API route except health. A request
 	// must send it as "Authorization: Bearer <token>". Never serialized.
 	AuthToken string `koanf:"auth_token" json:"-" cbor:"-" example:""`
@@ -601,6 +607,18 @@ const (
 	SessionCookieSecureAuto   = "auto"
 	SessionCookieSecureAlways = "always"
 )
+
+func (a ApiConfig) validatePublicURL() error {
+	if a.PublicURL == "" {
+		return nil
+	}
+	u, err := url.Parse(a.PublicURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("api.public_url must be an http or https URL with no user, query or fragment")
+	}
+	return nil
+}
 
 func (a ApiConfig) validateSessionCookieSecure() error {
 	switch a.SessionCookieSecure {
@@ -805,6 +823,9 @@ func LoadMixer(path string) (*MixerConfig, error) {
 		return nil, err
 	}
 	if err := cfg.API.validateSigninLimit(); err != nil {
+		return nil, err
+	}
+	if err := cfg.API.validatePublicURL(); err != nil {
 		return nil, err
 	}
 	if err := cfg.Snake.validateMode(); err != nil {

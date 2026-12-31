@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Version | Date | Status | Summary |
 | :--- | :--- | :--- | :--- |
+| [v0.21.0](#v0210) | 2026-12-31 | Delivered | The CALM document of a scenario is written for CALM 1.4, with the ports of a gear, the socket of an I/O gear and the bus of the Mixer as interfaces, and an ISO 8583 socket names the exact spec of its messages. The controls of the audit trail are in the document and can be evaluated. `io_iso8583` reads an ASCII length prefix and sets TCP keep-alive |
 | [v0.20.3](#v0203) | 2026-12-30 | Delivered | The reference spec v3.1.2 is back to the bytes it was released with |
 | [v0.20.2](#v0202) | 2026-12-29 | Delivered | Four examples that changed under their old version get a new one, and a test refuses an example that changes without a new version |
 | [v0.20.1](#v0201) | 2026-12-23 | Delivered | The changelog gives every release its summary, and fluxrig-ent v0.4.1 ships with it |
@@ -41,6 +42,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | [v0.7.1](#v071) | 2026-08-10 | Delivered | ISO 8583 TLV length hardening |
 | [v0.7.0](#v070) | 2026-08-01 | Delivered | Payment switch: Conductor gear, gear manifests, ISO 8583 TLS |
 
+
+## [v0.21.0] - 2026-12-31 {#v0210}
+
+### Added
+
+- **Interfaces in the CALM document.** `fluxrig scenario calm`,
+  `GET /api/v1/topology/calm` and
+  `GET /api/v1/scenarios/{name}/{tag}/calm` now describe what joins two
+  nodes as interfaces of a node, as CALM 1.4 asks:
+  - a gear has one interface of type `port` for each port a wire names,
+    with its `name` and its `direction` (`in`, `out` or `inout`);
+  - an I/O gear has one interface of type `socket`, with its `role`
+    (`server` or `client`), its `protocol` (`TCP`, `TLS` when the gear
+    enables TLS, `mTLS` when it also verifies a client certificate) and
+    the `host` and `port` it listens on or connects to;
+  - the Mixer has one interface of type `bus`, with the protocol `NATS`.
+
+  A `connects` relationship names the interfaces it joins in `source` and
+  `destination`. The `metadata.fluxrig` of nodes and relationships does
+  not change.
+
+- **The message specification of an ISO 8583 socket in the CALM document.**
+  The socket interface names the exact spec that its messages follow, in
+  `message-specification`: the `version` that the spec declares, the
+  `sha256` of its bytes, and its media type and schema.
+  - The spec is the one that the codecs wired to the gear name in
+    `spec_path`. When they name different specs, the socket names none.
+  - The Mixer reads it from the content store. `fluxrig scenario calm`
+    reads it from the file, or from the local store, and reports each one
+    that it cannot read.
+  - When the address of the spec is known, it is in `url`, and the socket
+    also follows the interface definition
+    `https://fluxrig.org/schemas/calm/iso8583-tcp.json`, in
+    `definition-url` and `config`. The address comes from the new option
+    `api.public_url` of the Mixer, or from `--spec-base-url` of the
+    command.
+
+  The definition is a proposal to CALM, open for review as issue 75 of
+  finos/calm-schema, and it can change.
+  `calm validate` loads definitions only from hosts it is told to trust, and
+  warns about others: run `calm init-config --allowed-remote-hosts
+  fluxrig.org` once to have it check this one.
+
+- **The controls of the audit trail, in CALM.** With `record.enabled`, the
+  Mixer node of the CALM document has the 14 controls of the FINOS Common
+  Cloud Controls (CCC.Logging and CCC.Core, v2026.11) that concern the
+  trail. Each one says what fluxrig does for it, and whether fluxrig or the
+  operator is responsible.
+- **An evaluation of those controls.** `POST /api/v1/records/controls` and
+  `fluxrig record controls` verify the trail and evaluate each control that
+  fluxrig is responsible for, as a CALM control evaluation decorator about
+  the active scenario. `--out` writes one file for each.
+  - The status is `met`, `not-met` or `not-applicable`, as the CALM standard
+    has it. A control that is met in part is `not-met`: the findings say what
+    is missing, and `passed` says what holds.
+  - A control of the operator has no evaluation, because the Mixer cannot
+    see how it is met.
+  - The trail records each evaluation. A read session cannot ask for one.
+- **An ASCII length prefix for ISO 8583.** `io_iso8583` has the option
+  `frame_length_encoding`: `binary` (default) or `ascii_decimal`, where a
+  message of 123 bytes starts with `0123`. `frame_length_size` is then the
+  number of digits, from 1 to 9 (default 4). `iso8583-tool` has
+  `-framing-ascii` for its load mode, and refuses a payload that does not
+  fit in its length prefix. The CALM document of a scenario names the
+  encoding in the framing of the socket. Contributed by
+  [Galih Lasahido](https://github.com/galihlasahido).
+- **TCP keep-alive in `io_iso8583`.** `tcp_keepalive` (default `true`) and
+  `tcp_keepalive_period` (default `15s`) set the probes on the connections
+  that a server accepts and on the one that a client dials, with TLS or
+  without. The probes do not count as traffic for `idle_timeout`.
+  Contributed by [Galih Lasahido](https://github.com/galihlasahido).
+
+### Changed
+
+- **The CALM document is written for CALM 1.4.** Its `$schema` is
+  `https://calm.finos.org/release/1.4/meta/calm.json`. CALM 1.4 removed
+  `protocol` from relationships, so a socket relationship no longer has
+  `"protocol": "TCP"`: read the protocol from the socket interface that
+  the relationship names. The tests validate the document against the
+  schemas of `@finos/calm-schema` 1.4.0.
+- **The trail records the whole result of a verification.** The second
+  `record.verify` event now also reports a trail that does not match its
+  sink, or a sink that cannot be read. Before, only the chain counted.
 
 ## [v0.20.3] - 2026-12-30 {#v0203}
 
@@ -1594,7 +1678,8 @@ The payment-switch release: the **Conductor** transaction switch, a manifest sys
 - **Snake Protocol**: Secure tunneling implementation for Rack-to-Mixer connectivity.
 - **FluxMsg**: Canonical JSON schema for inter-gear communication.
 
-[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.20.3...HEAD
+[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.21.0...HEAD
+[v0.21.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.21.0
 [v0.20.3]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.3
 [v0.20.2]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.2
 [v0.20.1]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.1

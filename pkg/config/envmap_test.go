@@ -146,6 +146,9 @@ func assertEveryLeafFieldRoundTrips(t *testing.T, zero any, load func() (any, er
 				val = "storage"
 			}
 			// The session cookie setting is one of a set as well.
+			if strings.Join(l.path, ".") == "api.public_url" {
+				val = fmt.Sprintf("https://sentinel-%d.example.com", i) // validated on load
+			}
 			if strings.Join(l.path, ".") == "api.session_cookie_secure" {
 				val = SessionCookieSecureAlways
 			}

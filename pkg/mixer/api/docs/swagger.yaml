@@ -284,6 +284,23 @@ definitions:
       subject:
         type: string
     type: object
+  api.RecordsControlsResponse:
+    properties:
+      controls:
+        additionalProperties:
+          $ref: '#/definitions/calm.Control'
+        description: |-
+          Controls are the controls of the Mixer in its CALM document, by key. One
+          whose responsibility is the operator has no evaluation.
+        type: object
+      evaluations:
+        description: |-
+          Evaluations are CALM control evaluation decorators, one for each control
+          that fluxrig is responsible for, in the order of the catalogs.
+        items:
+          $ref: '#/definitions/calm.Evaluation'
+        type: array
+    type: object
   api.RecordsResponse:
     properties:
       entries:
@@ -903,10 +920,217 @@ definitions:
           type: string
         type: array
     type: object
-  calm.Node:
+  calm.Control:
     properties:
       description:
         type: string
+      requirements:
+        items:
+          $ref: '#/definitions/calm.ControlDetail'
+        type: array
+    type: object
+  calm.ControlConfig:
+    properties:
+      control-id:
+        type: string
+      description:
+        description: Description says what fluxrig does for the control.
+        type: string
+      name:
+        type: string
+      responsibility:
+        description: |-
+          Responsibility is "fluxrig", or "operator" for a control that is met
+          outside the Mixer, which the Mixer does not evaluate.
+        type: string
+      url:
+        description: URL is the page of the control, at the version of the catalog.
+        type: string
+    type: object
+  calm.ControlDetail:
+    properties:
+      config:
+        $ref: '#/definitions/calm.ControlConfig'
+      requirement-url:
+        type: string
+    type: object
+  calm.EndpointConfig:
+    properties:
+      host:
+        type: string
+      port:
+        type: integer
+      protocol:
+        $ref: '#/definitions/calm.EndpointProtocol'
+      role:
+        type: string
+    type: object
+  calm.EndpointProtocol:
+    properties:
+      framing:
+        $ref: '#/definitions/calm.Framing'
+      message-specification:
+        $ref: '#/definitions/calm.MessageSpec'
+      name:
+        type: string
+    type: object
+  calm.EvaluatedControl:
+    properties:
+      attached-to:
+        type: string
+      control-id:
+        type: string
+      requirement-url:
+        type: string
+      unique-id:
+        type: string
+    type: object
+  calm.Evaluation:
+    properties:
+      $schema:
+        type: string
+      applies-to:
+        items:
+          type: string
+        type: array
+      data:
+        $ref: '#/definitions/calm.EvaluationData'
+      target:
+        items:
+          type: string
+        type: array
+      target-type:
+        items:
+          type: string
+        type: array
+      type:
+        type: string
+      unique-id:
+        type: string
+    type: object
+  calm.EvaluationData:
+    properties:
+      control:
+        $ref: '#/definitions/calm.EvaluatedControl'
+      engine:
+        $ref: '#/definitions/calm.EvaluationEngine'
+      evaluated-at:
+        type: string
+      findings:
+        description: Findings says why a control is not met, one for each check that
+          failed.
+        items:
+          $ref: '#/definitions/calm.Finding'
+        type: array
+      passed:
+        description: |-
+          Passed names the checks that passed. The standard leaves room for it, and
+          without it a control met in part reads as one that nothing covers.
+        items:
+          $ref: '#/definitions/calm.Finding'
+        type: array
+      status:
+        enum:
+        - met
+        - not-met
+        - not-applicable
+        type: string
+    type: object
+  calm.EvaluationEngine:
+    properties:
+      name:
+        type: string
+      version:
+        type: string
+    type: object
+  calm.Finding:
+    properties:
+      cause:
+        type: string
+      check:
+        type: string
+      description:
+        type: string
+      subject:
+        type: string
+    type: object
+  calm.Framing:
+    properties:
+      header-bytes:
+        type: integer
+      length-prefix:
+        $ref: '#/definitions/calm.LengthPrefix'
+    type: object
+  calm.Interface:
+    properties:
+      address:
+        type: string
+      config:
+        $ref: '#/definitions/calm.EndpointConfig'
+      definition-url:
+        description: |-
+          DefinitionURL and Config describe the same socket in the form of
+          ISO8583TCPURL, for a CALM tool that reads interface definitions.
+        type: string
+      direction:
+        type: string
+      host:
+        type: string
+      message-specification:
+        allOf:
+        - $ref: '#/definitions/calm.MessageSpec'
+        description: MessageSpec is the specification of the messages on an ISO 8583
+          socket.
+      name:
+        type: string
+      port:
+        type: integer
+      protocol:
+        type: string
+      role:
+        type: string
+      type:
+        type: string
+      unique-id:
+        type: string
+    type: object
+  calm.LengthPrefix:
+    properties:
+      bytes:
+        type: integer
+      encoding:
+        type: string
+      includes-prefix:
+        type: boolean
+    type: object
+  calm.MessageSpec:
+    properties:
+      format:
+        type: string
+      media-type:
+        type: string
+      sha256:
+        type: string
+      url:
+        type: string
+      version:
+        type: string
+    type: object
+  calm.Node:
+    properties:
+      controls:
+        additionalProperties:
+          $ref: '#/definitions/calm.Control'
+        description: |-
+          Controls are the controls of the node, by key. Only the Mixer has them,
+          and only with its audit trail on.
+        type: object
+      description:
+        type: string
+      interfaces:
+        items:
+          $ref: '#/definitions/calm.Interface'
+        type: array
       metadata:
         additionalProperties: {}
         type: object
@@ -919,6 +1143,10 @@ definitions:
     type: object
   calm.NodeRef:
     properties:
+      interfaces:
+        items:
+          type: string
+        type: array
       node:
         type: string
     type: object
@@ -929,8 +1157,6 @@ definitions:
       metadata:
         additionalProperties: {}
         type: object
-      protocol:
-        type: string
       relationship-type:
         $ref: '#/definitions/calm.RelationshipType'
       unique-id:
@@ -1013,6 +1239,14 @@ definitions:
         description: Port to listen on.
         example: 8090
         type: integer
+      publicURL:
+        description: |-
+          PublicURL is the address that other systems reach this API at, for
+          example behind a proxy: an http or https URL with no query. The CALM
+          document of a scenario uses it to say where each message specification
+          can be read. Empty means the document gives no address.
+        example: https://mixer.example.com
+        type: string
       readHeaderTimeout:
         description: ReadHeaderTimeout for the HTTP server.
         example: 3s
@@ -3221,6 +3455,38 @@ paths:
       summary: Write one record to the audit trail
       tags:
       - records
+  /records/controls:
+    post:
+      description: 'Verifies the trail as POST /records/verify does, and evaluates
+        the controls of the FINOS Common Cloud Controls (CCC.Logging and CCC.Core,
+        v2026.11) that concern it. Each evaluation is a CALM control evaluation decorator
+        that targets the CALM document of the active scenario. The status is met,
+        not-met or not-applicable: a control that is met in part is not-met, with
+        a finding for each check that failed and the checks that passed. A control
+        of the operator has no evaluation. A trail that does not verify is a finding,
+        not an error. The evaluation is recorded in the trail.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.RecordsControlsResponse'
+        "404":
+          description: no scenario is active, so there is no architecture to evaluate
+          schema:
+            type: string
+        "501":
+          description: the audit trail is off
+          schema:
+            type: string
+        "503":
+          description: the attempt could not be recorded
+          schema:
+            type: string
+      summary: Evaluate the controls of the audit trail
+      tags:
+      - records
   /records/export:
     get:
       description: Streams the matching sealed records as JSON Lines. The chain is
@@ -3624,7 +3890,7 @@ paths:
     get:
       description: 'The topology of one version of a scenario in the content store,
         as GET /topology/calm describes the active one: Racks, the gears deployed
-        to them, wires, sockets and the Mixer, as a CALM 1.3 architecture document.
+        to them, wires, sockets and the Mixer, as a CALM 1.4 architecture document.
         The version does not need to be active, and nothing runs it: the document
         describes the scenario, not the state of a deployment. Irregularities of the
         topology are in metadata.fluxrig.problems.'
@@ -4542,12 +4808,18 @@ paths:
       - telemetry
   /topology/calm:
     get:
-      description: The topology of the active scenario (Racks, the gears deployed
-        to them, wires, sockets and the Mixer) as a CALM 1.3 architecture document,
+      description: 'The topology of the active scenario (Racks, the gears deployed
+        to them, wires, sockets and the Mixer) as a CALM 1.4 architecture document,
         the same one that `fluxrig scenario calm` writes. A node says what it stands
         for in metadata.fluxrig (its kind, and the name of the Rack or gear), so a
-        client can show the state of each. Irregularities of the topology, such as
-        a wire to a gear no one defines, are in metadata.fluxrig.problems.
+        client can show the state of each. The ports of a gear, the socket of an I/O
+        gear and the bus of the Mixer are interfaces of their node. A connects relationship
+        names the interfaces it joins, and the protocol is on the interface. The socket
+        of an ISO 8583 gear names the message specification of the codec wired to
+        it, when the content store holds it: its version and SHA-256, and its URL
+        when api.public_url is set. With the audit trail on, the node of the Mixer
+        has the controls of the FINOS Common Cloud Controls that concern it. Irregularities
+        of the topology, such as a wire to a gear no one defines, are in metadata.fluxrig.problems.'
       produces:
       - application/json
       responses:

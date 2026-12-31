@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://calm.finos.org/release/1.3/meta/core.json",
+  "$id": "https://calm.finos.org/release/1.4/meta/core.json",
   "title": "Common Architecture Language Model (CALM) Vocab",
   "type": "object",
   "properties": {
@@ -34,8 +34,7 @@
         "type": "string"
       },
       "description": "External links to ADRs (Architecture Decision Records) or similar documents that provide context or decisions related to the architecture. These can be URLs or references to internal documentation."
-    },
-    "additionalProperties": false
+    }
   },
   "defs": {
     "node": {
@@ -149,9 +148,6 @@
             }
           ]
         },
-        "protocol": {
-          "$ref": "#/defs/protocol"
-        },
         "metadata": {
           "$ref": "#/defs/metadata"
         },
@@ -164,22 +160,6 @@
         "relationship-type"
       ],
       "additionalProperties": true
-    },
-    "protocol": {
-      "enum": [
-        "HTTP",
-        "HTTPS",
-        "FTP",
-        "SFTP",
-        "JDBC",
-        "WebSocket",
-        "SocketIO",
-        "LDAP",
-        "AMQP",
-        "TLS",
-        "mTLS",
-        "TCP"
-      ]
     },
     "node-type-definition": {
       "anyOf": [

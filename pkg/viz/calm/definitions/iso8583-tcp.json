@@ -1,0 +1,189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fluxrig.org/schemas/calm/iso8583-tcp.json",
+  "title": "ISO 8583 over TCP (proposal)",
+  "description": "A TCP endpoint that uses ISO 8583. The interface is the endpoint: its host and port. A server must give the port and can leave out the host. A client must give both. The role property says whether the endpoint listens or opens the connection. The protocol property says what the endpoint uses: the edition of ISO 8583, how each message is framed, the message types in use, and the exact version of the specification that the messages follow. The edition alone does not identify the messages: each network and each institution defines its own fields, lengths and encodings. A proposal, open for review in https://github.com/finos/calm-schema/issues/75: it can change, and it moves to a CALM URL if CALM accepts it.",
+  "type": "object",
+  "properties": {
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The host name or IP address. A client opens the connection to this host. A server can leave it out, to listen on all its addresses."
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535,
+      "description": "The TCP port. A server listens on it, and a client connects to it."
+    },
+    "role": {
+      "enum": [
+        "server",
+        "client"
+      ],
+      "description": "The TCP role of this endpoint. server: the endpoint listens on host and port. client: the endpoint opens the connection to host and port. The TCP role does not say which side sends requests: in ISO 8583 either side can send a request, for example a 0800 network management message."
+    },
+    "protocol": {
+      "type": "object",
+      "description": "The protocol that this endpoint uses.",
+      "properties": {
+        "name": {
+          "const": "ISO 8583",
+          "description": "The name of the protocol."
+        },
+        "edition": {
+          "enum": [
+            "1987",
+            "1993",
+            "2003"
+          ],
+          "description": "The edition of ISO 8583 that the messages follow. Optional: the message specification is the source of truth, and this lets a reader see the edition without fetching it."
+        },
+        "framing": {
+          "type": "object",
+          "description": "How each message is delimited on the connection. ISO 8583 does not define it.",
+          "properties": {
+            "length-prefix": {
+              "type": "object",
+              "description": "The length field that comes before each message.",
+              "properties": {
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 8,
+                  "description": "The size of the length field, in bytes."
+                },
+                "encoding": {
+                  "enum": [
+                    "binary",
+                    "ascii",
+                    "bcd"
+                  ],
+                  "description": "How the length value is encoded."
+                },
+                "includes-prefix": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "True when the length value counts the length field itself."
+                }
+              },
+              "required": [
+                "bytes",
+                "encoding"
+              ],
+              "additionalProperties": false
+            },
+            "header-bytes": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "description": "The size, in bytes, of a fixed header between the length field and the message type indicator. Zero when there is no header."
+            }
+          },
+          "additionalProperties": false
+        },
+        "message-types": {
+          "type": "array",
+          "description": "The message type indicators (MTI) in use on this endpoint, for example 0100 and 0110.",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9]{4}$"
+          },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "message-specification": {
+          "$ref": "https://fluxrig.org/schemas/calm/message-specification.json",
+          "description": "The exact version of the specification of the messages: their fields, encodings and lengths, and optionally field meanings, presence rules, code sets and data sensitivity."
+        }
+      },
+      "required": [
+        "name",
+        "message-specification"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "port",
+    "role",
+    "protocol"
+  ],
+  "if": {
+    "properties": {
+      "role": {
+        "const": "client"
+      }
+    },
+    "required": [
+      "role"
+    ]
+  },
+  "then": {
+    "required": [
+      "host"
+    ]
+  },
+  "additionalProperties": false,
+  "examples": [
+    {
+      "host": "network-gateway.example.com",
+      "port": 5000,
+      "role": "client",
+      "protocol": {
+        "name": "ISO 8583",
+        "edition": "1987",
+        "framing": {
+          "length-prefix": {
+            "bytes": 2,
+            "encoding": "binary"
+          }
+        },
+        "message-types": [
+          "0100",
+          "0110",
+          "0400",
+          "0410",
+          "0800",
+          "0810"
+        ],
+        "message-specification": {
+          "url": "https://raw.githubusercontent.com/jaab-tech/fluxrig/v0.20.3/examples/specs/iso8583-v87-ascii.yaml",
+          "version": "3.1.2",
+          "sha256": "4eab921ceb6f6ba1c09b53ade12612d7bae26b6bdd199dc4bb12e3a5d53d677d",
+          "media-type": "application/yaml",
+          "format": "https://fluxrig.org/schemas/spec.core.schema.json"
+        }
+      }
+    },
+    {
+      "port": 5000,
+      "role": "server",
+      "protocol": {
+        "name": "ISO 8583",
+        "edition": "1987",
+        "framing": {
+          "length-prefix": {
+            "bytes": 2,
+            "encoding": "binary"
+          }
+        },
+        "message-types": [
+          "0100",
+          "0110",
+          "0400",
+          "0410",
+          "0800",
+          "0810"
+        ],
+        "message-specification": {
+          "url": "https://raw.githubusercontent.com/jaab-tech/fluxrig/v0.20.3/examples/specs/iso8583-v87-ascii.yaml",
+          "version": "3.1.2",
+          "sha256": "4eab921ceb6f6ba1c09b53ade12612d7bae26b6bdd199dc4bb12e3a5d53d677d",
+          "media-type": "application/yaml",
+          "format": "https://fluxrig.org/schemas/spec.core.schema.json"
+        }
+      }
+    }
+  ]
+}

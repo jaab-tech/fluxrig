@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://calm.finos.org/release/1.3/meta/units.json",
+  "$id": "https://calm.finos.org/release/1.4/meta/units.json",
   "title": "Common Architecture Language Model Units",
   "defs": {
     "time-unit": {
@@ -102,14 +102,13 @@
     "cron-expression": {
       "type": "string",
       "title": "Cron Expression",
-      "description": "A valid Unix-style cron expression.",
-      "pattern": "^([0-5]?\\d)\\s([01]?\\d|2[0-3])\\s(3[01]|[12]\\d|0?[1-9])\\s(1[0-2]|0?[1-9])\\s([0-6])$",
+      "description": "A Unix-style cron expression with the five time and date fields of GNU crontab: https://www.gnu.org/software/mcron/manual/html_node/Crontab-file.html",
+      "pattern": "^((\\*(/0*[1-9]\\d*)?|([0-5]?\\d)(-([0-5]?\\d)(/0*[1-9]\\d*)?)?)(,(\\*(/0*[1-9]\\d*)?|([0-5]?\\d)(-([0-5]?\\d)(/0*[1-9]\\d*)?)?))*)\\s+((\\*(/0*[1-9]\\d*)?|([01]?\\d|2[0-3])(-([01]?\\d|2[0-3])(/0*[1-9]\\d*)?)?)(,(\\*(/0*[1-9]\\d*)?|([01]?\\d|2[0-3])(-([01]?\\d|2[0-3])(/0*[1-9]\\d*)?)?))*)\\s+((\\*(/0*[1-9]\\d*)?|([012]?\\d|3[01])(-([012]?\\d|3[01])(/0*[1-9]\\d*)?)?)(,(\\*(/0*[1-9]\\d*)?|([012]?\\d|3[01])(-([012]?\\d|3[01])(/0*[1-9]\\d*)?)?))*)\\s+((\\*(/0*[1-9]\\d*)?|(0?\\d|1[0-2])(-(0?\\d|1[0-2])(/0*[1-9]\\d*)?)?)(,(\\*(/0*[1-9]\\d*)?|(0?\\d|1[0-2])(-(0?\\d|1[0-2])(/0*[1-9]\\d*)?)?))*|[Jj][Aa][Nn]|[Ff][Ee][Bb]|[Mm][Aa][Rr]|[Aa][Pp][Rr]|[Mm][Aa][Yy]|[Jj][Uu][Nn]|[Jj][Uu][Ll]|[Aa][Uu][Gg]|[Ss][Ee][Pp]|[Oo][Cc][Tt]|[Nn][Oo][Vv]|[Dd][Ee][Cc])\\s+((\\*(/0*[1-9]\\d*)?|([0-7])(-([0-7])(/0*[1-9]\\d*)?)?)(,(\\*(/0*[1-9]\\d*)?|([0-7])(-([0-7])(/0*[1-9]\\d*)?)?))*|[Ss][Uu][Nn]|[Mm][Oo][Nn]|[Tt][Uu][Ee]|[Ww][Ee][Dd]|[Tt][Hh][Uu]|[Ff][Rr][Ii]|[Ss][Aa][Tt])$",
       "examples": [
         "0 0 * * 0",
         "30 14 1 * 5",
         "15 10 * * *"
       ]
     }
-  },
-  "additionalProperties": false
+  }
 }

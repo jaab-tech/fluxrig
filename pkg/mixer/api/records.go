@@ -353,6 +353,54 @@ func (s *Server) handleRecordsVerify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
+	resp, err := s.verifyTrail(r)
+	finish(readResult(err))
+	if err != nil {
+		http.Error(w, err.Error(), verifyStatus(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+var (
+	// errNoSeals is a trail that has nothing to verify yet.
+	errNoSeals = errors.New("the chain has no seals yet")
+	// errSinkMismatch is a trail that does not hold what its sink holds.
+	errSinkMismatch = errors.New("the sink does not match the trail")
+)
+
+// readResult is what the trail records as the result of a verification: a trail
+// with nothing sealed yet was read, and did not fail.
+func readResult(err error) error {
+	if errors.Is(err, errNoSeals) {
+		return nil
+	}
+	return err
+}
+
+func verifyStatus(err error) int {
+	switch {
+	case errors.Is(err, record.ErrInvalidChain), errors.Is(err, errSinkMismatch):
+		return http.StatusConflict
+	case errors.Is(err, errNoSeals):
+		return http.StatusNotFound
+	default:
+		return http.StatusServiceUnavailable
+	}
+}
+
+// verifyTrail replays the chain and compares it with the newest seal of an
+// object sink. It counts a trail that does not verify.
+func (s *Server) verifyTrail(r *http.Request) (RecordsVerifyResponse, error) {
+	resp, err := s.replayTrail(r)
+	if s.recordMetrics != nil && err != nil && verifyStatus(err) == http.StatusConflict {
+		s.recordMetrics.VerifyFailed()
+	}
+	return resp, err
+}
+
+func (s *Server) replayTrail(r *http.Request) (RecordsVerifyResponse, error) {
 	hashes := map[uint64]string{}
 	var lastIndex uint64
 	summary, err := s.walkRecordChain(r, func(seal record.Seal) error {
@@ -360,37 +408,23 @@ func (s *Server) handleRecordsVerify(w http.ResponseWriter, r *http.Request) {
 		lastIndex = seal.Index
 		return nil
 	})
-	finish(err)
 	if err != nil {
-		if s.recordMetrics != nil && errors.Is(err, record.ErrInvalidChain) {
-			s.recordMetrics.VerifyFailed()
+		return RecordsVerifyResponse{}, err
+	}
+	var head record.Seal
+	found := false
+	if s.sink != nil {
+		if head, found, err = s.sink.Head(r.Context()); err != nil {
+			return RecordsVerifyResponse{}, err
 		}
-		status := http.StatusServiceUnavailable
-		if errors.Is(err, record.ErrInvalidChain) {
-			status = http.StatusConflict
-		}
-		http.Error(w, err.Error(), status)
-		return
 	}
 	if summary.Seals == 0 {
 		// An empty trail next to a sink that holds seals is a lost or cut
 		// trail, not a new one.
-		if s.sink != nil {
-			head, found, herr := s.sink.Head(r.Context())
-			if herr != nil {
-				http.Error(w, herr.Error(), http.StatusServiceUnavailable)
-				return
-			}
-			if found {
-				if s.recordMetrics != nil {
-					s.recordMetrics.VerifyFailed()
-				}
-				http.Error(w, fmt.Sprintf("%v: it holds seal %d and the trail has no seals", record.ErrSinkAhead, head.Index), http.StatusConflict)
-				return
-			}
+		if found {
+			return RecordsVerifyResponse{}, sinkMismatch{fmt.Errorf("%w: it holds seal %d and the trail has no seals", record.ErrSinkAhead, head.Index)}
 		}
-		http.Error(w, "the chain has no seals yet", http.StatusNotFound)
-		return
+		return RecordsVerifyResponse{}, errNoSeals
 	}
 	resp := RecordsVerifyResponse{
 		Seals: summary.Seals, Entries: summary.Entries, Signers: summary.Signers,
@@ -400,26 +434,21 @@ func (s *Server) handleRecordsVerify(w http.ResponseWriter, r *http.Request) {
 	// The trail is checked against the copy the sink keeps. A cut tail or a
 	// rewritten seal shows here even when the local chain still verifies on
 	// its own (CCC.Core.CN09).
-	if s.sink != nil {
-		head, found, herr := s.sink.Head(r.Context())
-		if herr != nil {
-			http.Error(w, herr.Error(), http.StatusServiceUnavailable)
-			return
+	if found {
+		if err := record.CheckSinkHead(hashes, lastIndex, head, s.trailSigners); err != nil {
+			return RecordsVerifyResponse{}, sinkMismatch{err}
 		}
-		if found {
-			if cerr := record.CheckSinkHead(hashes, lastIndex, head, s.trailSigners); cerr != nil {
-				if s.recordMetrics != nil {
-					s.recordMetrics.VerifyFailed()
-				}
-				http.Error(w, cerr.Error(), http.StatusConflict)
-				return
-			}
-			resp.SinkHeadIndex = head.Index
-		}
+		resp.SinkHeadIndex = head.Index
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	return resp, nil
 }
+
+// sinkMismatch marks an error as errSinkMismatch and keeps its own text, which
+// names the seal.
+type sinkMismatch struct{ error }
+
+func (sinkMismatch) Is(target error) bool { return target == errSinkMismatch }
+func (e sinkMismatch) Unwrap() error      { return e.error }
 
 // handleRecordsExport streams the matching records as JSON Lines, which is the
 // manual export: one record per line, ready for a spreadsheet, a lake or a

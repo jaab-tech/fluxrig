@@ -1,6 +1,6 @@
 {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "$id": "https://calm.finos.org/release/1.3/meta/decorators.json",
+    "$id": "https://calm.finos.org/release/1.4/meta/decorators.json",
     "title": "Common Architecture Language Model Decorators",
     "description": "Decorators attach supplementary information to multiple nodes and relationships simultaneously, enabling cross-cutting concerns like guides, threat models, business context, and deployment information",
     "defs": {
@@ -24,12 +24,13 @@
                     "items": {
                         "type": "string",
                         "enum": [
-                            "architecture"
+                            "architecture",
+                            "flow"
                         ]
                     },
                     "minItems": 1,
                     "uniqueItems": true,
-                    "description": "Optional array of the types of CALM document that this decorator can target. The only type is architecture, because applies-to holds the unique-ids of architecture elements."
+                    "description": "Optional array of the types of CALM document that this decorator can target: architecture, or flow for a flow document that names its architecture in architecture-url."
                 },
                 "target": {
                     "type": "array",
@@ -37,15 +38,14 @@
                         "type": "string"
                     },
                     "minItems": 1,
-                    "description": "Array of file paths or URLs referencing the CALM architectures this decorator targets"
+                    "description": "Array of file paths or URLs referencing the CALM architectures or flow documents this decorator targets"
                 },
                 "applies-to": {
                     "type": "array",
                     "items": {
                         "type": "string"
                     },
-                    "minItems": 1,
-                    "description": "Array of unique-ids referencing nodes, relationships, flows, or other architecture elements"
+                    "description": "Optional array of unique-ids referencing nodes, relationships, flows, or other architecture elements. A missing or empty applies-to means the decorator applies to the whole target. For a flow document target, it holds the flow unique-id and the ids of the architecture elements that the flow names"
                 },
                 "data": {
                     "type": "object",
@@ -57,7 +57,6 @@
                 "unique-id",
                 "type",
                 "target",
-                "applies-to",
                 "data"
             ],
             "additionalProperties": false

@@ -69,7 +69,7 @@ func TestScenarioCalmWritesTheArchitecture(t *testing.T) {
 		Nodes  []map[string]any `json:"nodes"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &doc))
-	require.Equal(t, "https://calm.finos.org/release/1.3/meta/calm.json", doc.Schema)
+	require.Equal(t, "https://calm.finos.org/release/1.4/meta/calm.json", doc.Schema)
 	require.Equal(t, "Test Switch", doc.Name)
 	require.NotEmpty(t, doc.Nodes)
 }
@@ -83,4 +83,35 @@ func TestScenarioCalmCanWriteToStandardOutput(t *testing.T) {
 func TestScenarioCalmRefusesAMissingFile(t *testing.T) {
 	_, _, err := runCalm(t, filepath.Join(t.TempDir(), "nope.yaml"))
 	require.Error(t, err)
+}
+
+// The command reads a spec from the file the codec names, relative to the
+// scenario, says where it is published when it is told, and notes one it cannot
+// read.
+func TestScenarioCalmNamesTheMessageSpecification(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "net.yaml"), []byte("spec: { id: net, version: 1.2.0 }\n"), 0o600))
+	in := filepath.Join(dir, "s.yaml")
+	require.NoError(t, os.WriteFile(in, []byte(`
+meta: { name: S, version: 1.0.0 }
+racks: [{ name: r }]
+gears:
+  - { name: a, type: io_iso8583, deploy: r, config: { mode: server, bind: ":1" } }
+  - { name: ac, type: codec_iso8583, deploy: r, config: { spec_path: net.yaml } }
+  - { name: b, type: io_iso8583, deploy: r, config: { mode: server, bind: ":2" } }
+  - { name: bc, type: codec_iso8583, deploy: r, config: { spec_path: "gone:v1" } }
+wires:
+  - { from: a.out, to: ac.in }
+  - { from: b.out, to: bc.in }
+`), 0o600))
+	require.NoError(t, scenarioCalmCmd.Flags().Set("spec-base-url", ""))
+	stdout, stderr, err := runCalm(t, "--stdout", "--spec-base-url", "https://specs.example.com/v1", in)
+	require.NoError(t, err)
+	require.Contains(t, stdout, `"url": "https://specs.example.com/v1/net.yaml"`)
+	require.Contains(t, stdout, `"definition-url": "https://fluxrig.org/schemas/calm/iso8583-tcp.json"`)
+	require.Contains(t, stderr, `"gone:v1" is not in the document`)
+
+	_, _, err = runCalm(t, "--stdout", "--spec-base-url", "specs.example.com", in)
+	require.ErrorContains(t, err, "--spec-base-url")
+	require.NoError(t, scenarioCalmCmd.Flags().Set("spec-base-url", ""))
 }

@@ -10,12 +10,15 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/jaab-tech/fluxrig/pkg/record"
+	"github.com/jaab-tech/fluxrig/pkg/viz/calm"
 )
 
 var recordCmd = &cobra.Command{
@@ -256,6 +259,82 @@ func runRecordVerify(cmd *cobra.Command, _ []string) error {
 	return nil
 }
 
+var recordControlsCmd = &cobra.Command{
+	Use:   "controls",
+	Short: "Evaluate the controls of the audit trail",
+	Long: `Asks the Mixer to verify the trail and to evaluate the controls of the FINOS
+Common Cloud Controls that concern it. Each evaluation is a CALM control
+evaluation decorator, about the CALM document of the active scenario.
+
+A control that is met in part is not-met: the findings say what is missing. A
+control of the operator is not evaluated. The command fails when the Mixer
+cannot evaluate, not when a control is not met.`,
+	Args: cobra.NoArgs,
+	RunE: runRecordControls,
+}
+
+func runRecordControls(cmd *cobra.Command, _ []string) error {
+	apiURL, _ := cmd.Flags().GetString("api-url")
+	dir, _ := cmd.Flags().GetString("out")
+	req, err := newAPIRequest(cmd, http.MethodPost, apiURL+"/api/v1/records/controls", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return apiError(resp)
+	}
+	var out struct {
+		Evaluations []calm.Evaluation       `json:"evaluations"`
+		Controls    map[string]calm.Control `json:"controls"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return err
+	}
+	w := cmd.OutOrStdout()
+	evaluated := map[string]bool{}
+	for _, ev := range out.Evaluations {
+		evaluated[ev.Data.Control.UniqueID] = true
+		_, _ = fmt.Fprintf(w, "%-15s %s\n", ev.Data.Status, ev.Data.Control.ControlID)
+		for _, f := range ev.Data.Findings {
+			_, _ = fmt.Fprintf(w, "    - %s: %s\n", f.Description, f.Cause)
+		}
+	}
+	operator := make([]string, 0, len(out.Controls))
+	for key, c := range out.Controls {
+		if !evaluated[key] && len(c.Requirements) > 0 {
+			operator = append(operator, c.Requirements[0].Config.ControlID)
+		}
+	}
+	sort.Strings(operator)
+	for _, id := range operator {
+		_, _ = fmt.Fprintf(w, "%-15s %s\n", "operator", id)
+	}
+	if dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	for _, ev := range out.Evaluations {
+		doc, err := json.MarshalIndent(ev, "", "  ")
+		if err != nil {
+			return err
+		}
+		// The key comes from the Mixer, so only its last element names a file.
+		name := filepath.Base(ev.Data.Control.UniqueID) + ".decorator.json"
+		if err := os.WriteFile(filepath.Join(dir, name), append(doc, '\n'), 0o600); err != nil {
+			return err
+		}
+	}
+	_, _ = fmt.Fprintf(w, "wrote %d decorators to %s\n", len(out.Evaluations), dir)
+	return nil
+}
+
 func runRecordExport(cmd *cobra.Command, _ []string) error {
 	f := recordExportFlags
 	q, err := f.query()
@@ -329,7 +408,7 @@ func apiError(resp *http.Response) error {
 
 func init() {
 	rootCmd.AddCommand(recordCmd)
-	recordCmd.AddCommand(recordQueryCmd, recordVerifyCmd, recordExportCmd, recordKeygenCmd, recordWriteCmd)
+	recordCmd.AddCommand(recordQueryCmd, recordVerifyCmd, recordExportCmd, recordKeygenCmd, recordWriteCmd, recordControlsCmd)
 	recordWriteCmd.Flags().String("api-url", "http://localhost:8090", "Mixer API base URL")
 	recordWriteCmd.Flags().String("subject", "", "stream subject to write to, e.g. flux.record.test.run42 (required)")
 	recordWriteCmd.Flags().String("file", "", "file with one JSON object, or - for stdin (required)")
@@ -343,6 +422,10 @@ func init() {
 
 	recordVerifyCmd.Flags().String("api-url", "http://localhost:8090", "Mixer API base URL")
 	addAPITokenFlag(recordVerifyCmd, false)
+
+	recordControlsCmd.Flags().String("api-url", "http://localhost:8090", "Mixer API base URL")
+	recordControlsCmd.Flags().String("out", "", "also write each evaluation to a file in this directory")
+	addAPITokenFlag(recordControlsCmd, false)
 
 	recordKeygenCmd.Flags().String("out", "", "path of the private key to write")
 	recordKeygenCmd.Flags().String("pub-out", "", "path of the public key to write (default: --out.pub)")

@@ -99,6 +99,18 @@ func nodeIDs(a *Architecture) []string {
 	return ids
 }
 
+// iface returns one interface of a node.
+func iface(t *testing.T, a *Architecture, nodeID, id string) Interface {
+	t.Helper()
+	for _, i := range node(t, a, nodeID).Interfaces {
+		if i.UniqueID == id {
+			return i
+		}
+	}
+	t.Fatalf("node %q has no interface %q", nodeID, id)
+	return Interface{}
+}
+
 func fluxrigOf(n Node) map[string]any {
 	m, _ := n.Metadata[MetadataKey].(map[string]any)
 	return m
@@ -187,18 +199,26 @@ func TestWiresSocketsAndTheBus(t *testing.T) {
 		case "wire":
 			wires++
 			require.NotEmpty(t, r.Description)
+			require.Len(t, c.Source.Interfaces, 1, "%s: a wire leaves one port", r.UniqueID)
+			require.Len(t, c.Destination.Interfaces, 1, "%s: a wire enters one port", r.UniqueID)
 		case "bus":
 			buses++
 			require.Equal(t, "mixer", c.Destination.Node)
-			require.Empty(t, r.Protocol, "the bus is not a CALM protocol")
+			require.Equal(t, []string{"mixer-bus"}, c.Destination.Interfaces)
+			require.Empty(t, c.Source.Interfaces, "the Rack's end of the bus has no interface of its own")
 		case "socket":
 			sockets++
-			require.Equal(t, "TCP", r.Protocol)
+			require.Equal(t, "terminals-east", c.Destination.Node, "the outside dials the server")
+			require.Equal(t, []string{"terminals-east-socket"}, c.Destination.Interfaces)
+			require.Empty(t, c.Source.Interfaces, "the far side has no interface")
 		}
 	}
 	require.Equal(t, 5, wires, "the six wires, less the one a gear has to itself")
 	require.Equal(t, 2, buses, "each Rack connects to the Mixer")
 	require.Equal(t, 1, sockets, "the I/O server has one socket to the outside")
+
+	bus := iface(t, a, "mixer", "mixer-bus")
+	require.Equal(t, Interface{UniqueID: "mixer-bus", Type: InterfaceBus, Role: "server", Protocol: "NATS"}, bus)
 
 	self := fluxrigOf(node(t, a, "audit"))["self_wires"]
 	require.Equal(t, []string{"out -> in"}, self, "a self-wire is a note on the gear")
@@ -221,13 +241,30 @@ func TestTheDocumentIsConsistent(t *testing.T) {
 		require.NotEmpty(t, n.Description)
 		require.NotEmpty(t, n.NodeType)
 	}
+	// node unique-id -> the unique-ids of its interfaces
+	ifaces := map[string]map[string]bool{}
+	for _, n := range a.Nodes {
+		ifaces[n.UniqueID] = map[string]bool{}
+		for _, i := range n.Interfaces {
+			require.False(t, seen[i.UniqueID], "duplicate unique-id %q", i.UniqueID)
+			seen[i.UniqueID] = true
+			ifaces[n.UniqueID][i.UniqueID] = true
+			require.NotEmpty(t, i.Type)
+		}
+	}
+	end := func(rel string, ref NodeRef) {
+		require.True(t, nodes[ref.Node], "%s: no node %q", rel, ref.Node)
+		for _, i := range ref.Interfaces {
+			require.True(t, ifaces[ref.Node][i], "%s: node %q has no interface %q", rel, ref.Node, i)
+		}
+	}
 	for _, r := range a.Relationships {
 		require.False(t, seen[r.UniqueID], "duplicate unique-id %q", r.UniqueID)
 		seen[r.UniqueID] = true
 		switch {
 		case r.Type.Connects != nil:
-			require.True(t, nodes[r.Type.Connects.Source.Node], "%s: no node %q", r.UniqueID, r.Type.Connects.Source.Node)
-			require.True(t, nodes[r.Type.Connects.Destination.Node], "%s: no node %q", r.UniqueID, r.Type.Connects.Destination.Node)
+			end(r.UniqueID, r.Type.Connects.Source)
+			end(r.UniqueID, r.Type.Connects.Destination)
 		case r.Type.DeployedIn != nil || r.Type.ComposedOf != nil:
 			c := r.Type.DeployedIn
 			if c == nil {
@@ -285,14 +322,14 @@ gears:
 	}
 }
 
-// ---- validation against the CALM 1.3 schemas ----
+// ---- validation against the CALM 1.4 schemas ----
 
-// calmSchema loads the vendored CALM 1.3 schemas. They are written for JSON
+// calmSchema loads the vendored CALM 1.4 schemas. They are written for JSON
 // Schema 2020-12 and use only references and keywords that draft-07 has too, so
 // they are read as draft-07 by the validator the engine already has.
 func calmSchema(t *testing.T) *gojsonschema.Schema {
 	t.Helper()
-	dir := filepath.Join("testdata", "calm-1.3")
+	dir := filepath.Join("testdata", "calm-1.4")
 	sl := gojsonschema.NewSchemaLoader()
 	sl.Draft = gojsonschema.Draft7
 	sl.AutoDetect = false
@@ -325,7 +362,7 @@ func validate(t *testing.T, schema *gojsonschema.Schema, a *Architecture) {
 	require.Equal(t, a.Name, back.Name)
 }
 
-// The generated document validates against the CALM 1.3 schema, for the fixture
+// The generated document validates against the CALM 1.4 schema, for the fixture
 // and for every scenario the repository ships.
 func TestGeneratedDocumentsAreValidCALM(t *testing.T) {
 	schema := calmSchema(t)
@@ -397,8 +434,9 @@ func TestTheSchemaRefusesABrokenDocument(t *testing.T) {
 	require.False(t, res.Valid(), "a node with no description must not validate")
 }
 
-// A far side that only labels name is an actor with a relationship that claims
-// no protocol: the scenario knows none for it. The schema still accepts it.
+// A far side that only labels name is an actor with a relationship that names
+// no interface: the scenario knows no protocol for it. The schema still accepts
+// it.
 func TestAFarSideNamedByLabelsIsNotASocket(t *testing.T) {
 	a, _ := generate(t, `
 meta: {name: Public Feed, version: 1.0.0}
@@ -422,10 +460,155 @@ wires:
 			continue
 		}
 		found = true
-		require.Empty(t, r.Protocol)
+		require.Empty(t, r.Type.Connects.Source.Interfaces, "no interface: the scenario knows no protocol for it")
+		require.Empty(t, r.Type.Connects.Destination.Interfaces)
 		require.Equal(t, "read by feed", r.Description)
 		require.Equal(t, "feed", r.Type.Connects.Source.Node, "the gear connects to the API it reads")
 		require.Equal(t, "external-feed", r.Type.Connects.Destination.Node)
 	}
 	require.True(t, found, "the API is drawn")
+}
+
+// The document is written for CALM 1.4.
+func TestTheDocumentNamesCALM14(t *testing.T) {
+	a, _ := generate(t, twoRegions)
+	require.Equal(t, "https://calm.finos.org/release/1.4/meta/calm.json", a.Schema)
+}
+
+// A gear has one interface for each port a wire names, in the order the wires
+// name them, with the direction the wires use it in.
+func TestAGearHasAnInterfaceForEachWiredPort(t *testing.T) {
+	a, _ := generate(t, twoRegions)
+
+	require.Equal(t, []Interface{
+		{UniqueID: "switch-east-in", Type: InterfacePort, Name: "in", Direction: "in"},
+		{UniqueID: "switch-east-remote", Type: InterfacePort, Name: "remote", Direction: "out"},
+		{UniqueID: "switch-east-tap", Type: InterfacePort, Name: "tap", Direction: "out"},
+		{UniqueID: "switch-east-out", Type: InterfacePort, Name: "out", Direction: "out"},
+	}, node(t, a, "switch-east").Interfaces)
+
+	// A wire names the two ports it joins.
+	for _, r := range a.Relationships {
+		if r.UniqueID != "wire-switch-east-switch-west" {
+			continue
+		}
+		require.Equal(t, NodeRef{Node: "switch-east", Interfaces: []string{"switch-east-remote"}}, r.Type.Connects.Source)
+		require.Equal(t, NodeRef{Node: "switch-west", Interfaces: []string{"switch-west-in"}}, r.Type.Connects.Destination)
+	}
+
+	// A gear that no wire names has no interface, and a gear that nothing
+	// defines has the port the wire names on it.
+	require.Empty(t, node(t, a, "rack-east-2").Interfaces)
+	require.Equal(t, "in", iface(t, a, "ghost", "ghost-in").Name)
+}
+
+// A port that wires use in both directions is one interface.
+func TestAPortUsedBothWaysIsInOut(t *testing.T) {
+	a, _ := generate(t, `
+meta: {name: Both Ways, version: 1.0.0}
+gears:
+  - {name: a, type: bento}
+  - {name: b, type: bento}
+wires:
+  - {from: a.io, to: b.in}
+  - {from: b.out, to: a.io}
+`)
+	require.Equal(t, []Interface{
+		{UniqueID: "a-io", Type: InterfacePort, Name: "io", Direction: "inout"},
+	}, node(t, a, "a").Interfaces)
+}
+
+// The socket of an I/O gear is an interface with the role, the protocol and the
+// address of its configuration. A socket between two gears of the scenario
+// joins the client's interface to the server's.
+func TestTheSocketOfAnIOGearIsAnInterface(t *testing.T) {
+	a, _ := generate(t, `
+meta: {name: Sockets, version: 1.0.0}
+racks:
+  - name: rack-a
+  - name: rack-b
+gears:
+  - name: acquirer
+    type: io_iso8583
+    deploy: rack-a
+    config: {mode: client, connect: "rack-b:8583"}
+  - name: issuer
+    type: io_iso8583
+    deploy: rack-b
+    config: {mode: server, bind: "0.0.0.0:8583"}
+  - name: secure
+    type: io_iso8583
+    deploy: rack-a
+    config: {mode: server, bind: ":9443", tls: {enabled: true}}
+  - name: mutual
+    type: io_iso8583
+    deploy: rack-a
+    config: {mode: client, connect: "scheme.example.com:9444", tls: {enabled: true, client_auth: true}}
+  - name: templated
+    type: io_tcp
+    deploy: rack-a
+    config: {mode: client, connect: "${SCHEME_ADDR}"}
+  - name: undirected
+    type: io_tcp
+    deploy: rack-a
+`)
+	require.Equal(t, Interface{
+		UniqueID: "acquirer-socket", Type: InterfaceSocket, Role: "client", Protocol: "TCP", Host: "rack-b", Port: 8583,
+	}, iface(t, a, "acquirer", "acquirer-socket"))
+	require.Equal(t, Interface{
+		UniqueID: "issuer-socket", Type: InterfaceSocket, Role: "server", Protocol: "TCP", Port: 8583,
+	}, iface(t, a, "issuer", "issuer-socket"), "a server that binds every address names no host")
+	require.Equal(t, "TLS", iface(t, a, "secure", "secure-socket").Protocol)
+	require.Equal(t, "mTLS", iface(t, a, "mutual", "mutual-socket").Protocol)
+	require.Equal(t, Interface{
+		UniqueID: "templated-socket", Type: InterfaceSocket, Role: "client", Protocol: "TCP", Address: "${SCHEME_ADDR}",
+	}, iface(t, a, "templated", "templated-socket"), "an address that is not host:port is kept as written")
+	require.Empty(t, node(t, a, "undirected").Interfaces, "no mode, no socket: the direction would be a guess")
+
+	var joined bool
+	for _, r := range a.Relationships {
+		if r.UniqueID != "socket-acquirer-issuer" {
+			continue
+		}
+		joined = true
+		require.Equal(t, NodeRef{Node: "acquirer", Interfaces: []string{"acquirer-socket"}}, r.Type.Connects.Source)
+		require.Equal(t, NodeRef{Node: "issuer", Interfaces: []string{"issuer-socket"}}, r.Type.Connects.Destination)
+	}
+	require.True(t, joined, "the client and the server of the scenario share one relationship")
+
+	validate(t, calmSchema(t), a)
+}
+
+// CALM 1.4 has no protocol on a relationship: the protocol is on an interface.
+func TestNoRelationshipCarriesAProtocol(t *testing.T) {
+	a, _ := generate(t, twoRegions)
+	out, err := Marshal(a)
+	require.NoError(t, err)
+	var doc struct {
+		Relationships []map[string]any `json:"relationships"`
+	}
+	require.NoError(t, json.Unmarshal(out, &doc))
+	require.NotEmpty(t, doc.Relationships)
+	for _, r := range doc.Relationships {
+		require.NotContains(t, r, "protocol", "%v", r["unique-id"])
+	}
+}
+
+// The controls go on the node of the Mixer and nowhere else, and the document
+// is still valid CALM.
+func TestControlsAreOnTheMixer(t *testing.T) {
+	sc, _, err := topology.ParseScenario([]byte(oneSocket))
+	require.NoError(t, err)
+	a, _, err := Generate(sc, manifests, WithMixerControls(map[string]Control{"ccc-x-cn01": {
+		Description: "A control.",
+		Requirements: []ControlDetail{{RequirementURL: CCCControlURL, Config: ControlConfig{
+			ControlID: "CCC.X.CN01", Name: "n", Description: "d", URL: "https://example.com", Responsibility: "fluxrig",
+		}}},
+	}}))
+	require.NoError(t, err)
+	validate(t, calmSchema(t), a)
+	require.NotEmpty(t, a.MixerID())
+	for _, n := range a.Nodes {
+		require.Equal(t, n.UniqueID == a.MixerID(), len(n.Controls) > 0, n.UniqueID)
+	}
 }
