@@ -2333,6 +2333,13 @@ definitions:
         items:
           type: string
         type: array
+      traceSampleRatio:
+        description: |-
+          TraceSampleRatio is the share of the traces a Rack starts that it
+          records, from 0 (none) to 1 (all). Metrics count every message whatever
+          it is. Rack-side only.
+        example: 1
+        type: number
     type: object
   config.ThrottlingConfig:
     properties:
@@ -2603,6 +2610,13 @@ definitions:
           Lane is "hot", "guaranteed" or empty. Empty means hot inside one Rack and
           guaranteed between Racks.
         example: guaranteed
+        type: string
+      retry_wait:
+        description: |-
+          RetryWait is how long the bus waits before it delivers a message again
+          whose gear failed, on a guaranteed wire. It doubles with each delivery, up
+          to the fifth and last. Empty delivers it again at once.
+        example: 1s
         type: string
       to:
         example: router.in

@@ -192,11 +192,10 @@ const (
 	initialRetryBackoff         = 1.5
 )
 
-// maxGuaranteedRedeliveries bounds how many times JetStream redelivers a
-// message on either guaranteed-lane consumer (Subscribe and SubscribeDurable)
-// after a Nak, so a handler that fails deterministically on one message does
-// not retry it forever. Past this the server simply stops redelivering it; a
-// var, not a config field yet, the same trade-off lane.go's unsubscribeWait
+// maxGuaranteedRedeliveries bounds how many times a handler sees a message on
+// either guaranteed-lane consumer (Subscribe and SubscribeDurable), so a
+// handler that fails deterministically on one message does not retry it
+// forever. A message past it goes to the dead letter stream; a var, not a config field yet, the same trade-off lane.go's unsubscribeWait
 // already documents for the same reason: making it operator-configurable is a
 // reasonable follow-up, not done here.
 var maxGuaranteedRedeliveries = 5
@@ -513,7 +512,7 @@ func (n *NatsBus) settleHandled(msg jetstream.Msg, subject string, fluxMsg *flux
 		// settle it, so the operator can find it, instead of Nak-ing into
 		// silence.
 		if int(deliveries) >= maxGuaranteedRedeliveries {
-			slog.Error("NATS Bus: Handler failed on the last redelivery, routing to dead letter queue",
+			slog.Error("NATS Bus: Handler failed on the last redelivery, "+n.lastResort(),
 				"subject", subject,
 				"flux_id", fluxMsg.FluxID.String(),
 				"deliveries", deliveries,
@@ -526,11 +525,62 @@ func (n *NatsBus) settleHandled(msg jetstream.Msg, subject string, fluxMsg *flux
 			"flux_id", fluxMsg.FluxID.String(),
 			"error", errHandle,
 		)
-		_ = msg.Nak()
+		redeliver(msg, errHandle)
 		return false
 	}
 	_ = msg.Ack()
 	return true
+}
+
+// retryAfterError is an error of a handler that asks for a pause.
+type retryAfterError struct {
+	error
+	wait time.Duration
+}
+
+func (e *retryAfterError) Unwrap() error { return e.error }
+
+// RetryAfter has the bus wait before it delivers a message again whose handler
+// returns the error: wait after the first delivery, twice that after the
+// second, and so on. Without it, or with a wait of zero, the message comes
+// again at once. A nil err stays nil.
+func RetryAfter(err error, wait time.Duration) error {
+	if err == nil || wait <= 0 {
+		return err
+	}
+	return &retryAfterError{error: err, wait: wait}
+}
+
+// redeliver asks for another delivery of a message whose handler failed with
+// err: at once, or after the wait err asks for.
+func redeliver(msg jetstream.Msg, err error) {
+	var after *retryAfterError
+	if !errors.As(err, &after) {
+		_ = msg.Nak()
+		return
+	}
+	_ = msg.NakWithDelay(doubled(after.wait, deliveryCount(msg), maxRedeliveryWait))
+}
+
+// exhausted reports whether a message had all its deliveries and is still
+// here: its dead letter write failed, or no delivery was acknowledged in time.
+// The handler does not see it again, only the dead letter stream does.
+func (n *NatsBus) exhausted(msg jetstream.Msg, subject string) (gone, exhausted bool) {
+	deliveries := deliveryCount(msg)
+	if deliveries <= uint64(maxGuaranteedRedeliveries) {
+		return false, false
+	}
+	slog.Error("NATS Bus: message not settled within its deliveries, "+n.lastResort(),
+		"subject", subject, "deliveries", deliveries)
+	return n.settlePoison(msg, n.deadLetter(context.Background(), subject, msg.Data(), DLQReasonRedeliveryExhausted, deliveries)), true
+}
+
+// lastResort says in a log line what becomes of a message no handler took.
+func (n *NatsBus) lastResort() string {
+	if n.dlqEnabled {
+		return "routing to dead letter queue"
+	}
+	return "dropping it: this subscription has no dead letter queue"
 }
 
 // settlePoison settles a message no consumer could process (undecodable,
@@ -541,7 +591,11 @@ func (n *NatsBus) settleHandled(msg jetstream.Msg, subject string, fluxMsg *flux
 // whether the message is settled, for the resume accounting of Subscribe.
 func (n *NatsBus) settlePoison(msg jetstream.Msg, routed bool) bool {
 	if n.dlqEnabled && !routed {
-		_ = msg.Nak()
+		tries := deliveryCount(msg)
+		if last := uint64(maxGuaranteedRedeliveries); tries >= last {
+			tries -= last - 1 // the ones before were tries of the handler
+		}
+		_ = msg.NakWithDelay(doubled(dlqRetryWait, tries, maxRedeliveryWait))
 		return false
 	}
 	_ = msg.Term()
@@ -735,9 +789,9 @@ func (n *NatsBus) subscribe(subject string, from *ResumePoint, wire *wireStart, 
 		AckPolicy:         jetstream.AckExplicitPolicy, // Reliable baseline
 		MaxAckPending:     10000,                       // Prevent stalls during high-TPS
 		AckWait:           n.ackWait,                   // A message delivered through a server that died comes again after it
-		MaxDeliver:        maxGuaranteedRedeliveries,   // Bound retries on a handler that fails every time
+		MaxDeliver:        -1,                          // Bounded here (exhausted): the server drops a message past its limit without a dead letter
 		InactiveThreshold: n.inactiveThreshold,         // Autonomous server-side cleanup if client crashes
-	}, n.retryWait, n.opTimeout, func(msg jetstream.Msg) bool {
+	}, n.retryWait, n.opTimeout, func(msg jetstream.Msg) result {
 		var fluxMsg fluxmsg.FluxMsg
 
 		if errUnmarshal := cbor.Unmarshal(msg.Data(), &fluxMsg); errUnmarshal != nil {
@@ -754,7 +808,7 @@ func (n *NatsBus) subscribe(subject string, from *ResumePoint, wire *wireStart, 
 			)
 			// A DLQ write that fails must not drop the message with only a
 			// log: settlePoison Nak's it for redelivery instead of Term-ing.
-			return n.settlePoison(msg, n.deadLetter(context.Background(), subject, msg.Data(), DLQReasonDecode, deliveryCount(msg)))
+			return resultOf(n.settlePoison(msg, n.deadLetter(context.Background(), subject, msg.Data(), DLQReasonDecode, deliveryCount(msg))))
 		}
 
 		// Ingress validation: a message from another Rack has never been through
@@ -766,7 +820,11 @@ func (n *NatsBus) subscribe(subject string, from *ResumePoint, wire *wireStart, 
 				"flux_id", fluxMsg.FluxID.String(),
 				"error", errValidate,
 			)
-			return n.settlePoison(msg, n.deadLetter(context.Background(), subject, msg.Data(), DLQReasonValidate, deliveryCount(msg)))
+			return resultOf(n.settlePoison(msg, n.deadLetter(context.Background(), subject, msg.Data(), DLQReasonValidate, deliveryCount(msg))))
+		}
+
+		if gone, ok := n.exhausted(msg, subject); ok {
+			return resultOf(gone)
 		}
 
 		// Extract Traces (OTel)
@@ -777,19 +835,15 @@ func (n *NatsBus) subscribe(subject string, from *ResumePoint, wire *wireStart, 
 		// used to, meant any failure afterward (a panic recovered further down
 		// the call chain, a downstream publish error) was unrecoverable: at-most-
 		// once delivery disguised as the guaranteed lane it was supposed to be.
-		// A handler can defer the settlement (Defer) until its work is done;
-		// the consumer then learns of it from markSettled.
-		settled := false
-		deferred := RunDeferrable(ctx, func(ctx context.Context) error {
+		// A handler can defer the settlement (Defer) until its work is done.
+		RunDeferrable(withDelivery(ctx, msg), func(ctx context.Context) error {
 			return handler(ctx, &fluxMsg)
 		}, func(errHandle error) {
-			ok := n.settleHandled(msg, subject, &fluxMsg, errHandle)
-			if ok && live != nil {
-				live.markSettled(msg)
-			}
-			settled = ok
+			live.settleLater(msg, errHandle != nil, func() bool {
+				return n.settleHandled(msg, subject, &fluxMsg, errHandle)
+			})
 		})
-		return !deferred && settled
+		return deferred
 	})
 	// As many copies as the stream by default: a consumer with one lives on
 	// one Mixer, and a partition of that Mixer can make it skip messages its
@@ -854,10 +908,10 @@ func (n *NatsBus) SubscribeRaw(subject string, streamName string, handler RawHan
 		FilterSubject:     subject,
 		AckPolicy:         jetstream.AckNonePolicy,
 		InactiveThreshold: n.inactiveThreshold, // Autonomous server-side cleanup
-	}, n.retryWait, n.opTimeout, func(msg jetstream.Msg) bool {
+	}, n.retryWait, n.opTimeout, func(msg jetstream.Msg) result {
 		_ = msg.Ack()
 		handler(context.Background(), msg.Subject(), msg.Data())
-		return true
+		return settled
 	})
 	live.maxMissed = n.missedHeartbeats
 	live.keep = n.keepConsumers
@@ -954,7 +1008,7 @@ func (n *NatsBus) SubscribeDurable(subject, durableName string, handler Handler)
 			// message would age out unread. Route it to the dead letter stream
 			// and settle it, so it stays findable.
 			if int(deliveries) >= maxGuaranteedRedeliveries {
-				slog.Error("NATS Bus: Handler failed on the last redelivery, routing to dead letter queue",
+				slog.Error("NATS Bus: Handler failed on the last redelivery, "+n.lastResort(),
 					"subject", subject,
 					"flux_id", fluxMsg.FluxID.String(),
 					"deliveries", deliveries,
@@ -972,7 +1026,7 @@ func (n *NatsBus) SubscribeDurable(subject, durableName string, handler Handler)
 			return
 		}
 		_ = msg.Ack()
-	})
+	}, pullLimit(n.js))
 
 	if err != nil {
 		stop()

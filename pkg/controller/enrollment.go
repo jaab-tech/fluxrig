@@ -49,6 +49,7 @@ type EnrollmentController struct {
 	// dedup entries. The keys come from the Hello, so without the sweep a
 	// stream of distinct names grows the map for as long as the Mixer runs.
 	lastSweep atomic.Int64
+	started   time.Time // when this Mixer started: an older Hello is a replay
 	now       func() time.Time
 	logger    *slog.Logger
 	audit     func(context.Context, record.Event) error
@@ -79,6 +80,7 @@ func NewEnrollmentController(log *slog.Logger, reg registry.Registry, pub messag
 		pushCtx:         context.Background(),
 		pushTimeout:     defaultPushTimeout,
 		now:             time.Now,
+		started:         time.Now(),
 		logger:          log,
 	}
 }
@@ -170,6 +172,16 @@ func (c *EnrollmentController) RegisterRoutes(r *router.RouterWrapper) {
 	)
 }
 
+// sentBefore reports whether the message with this ID, a UUID v7, was made
+// before t.
+func sentBefore(id uuid.UUID, t time.Time) bool {
+	if id.Version() != 7 {
+		return false
+	}
+	sec, nsec := id.Time().UnixTime()
+	return time.Unix(sec, nsec).Before(t)
+}
+
 func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Message, error) {
 	c.logger.Debug("MIXER HandleHello Triggered", "len", len(msg.Payload))
 	// 1. Unmarshal FluxMsg
@@ -223,6 +235,12 @@ func (c *EnrollmentController) HandleHello(msg *message.Message) ([]*message.Mes
 	}
 	rack, err := c.reg.RegisterEntity(ctx, uint8(idgen.EntityRack), hello.MachineID, hello.Name, hello.Secret, hello.IP, hello.Port, hello.Version, hello.Config, attrs, c.mixerID)
 	if err != nil {
+		if err == registry.ErrNameConflict && sentBefore(fm.FluxID, c.started) {
+			// The bus gives a Mixer that starts the last Hello it holds. A
+			// Rack that has enrolled since is registered under that name.
+			c.logger.Info("Ignoring a Hello from before this Mixer started: the name is registered already", "name", hello.Name)
+			return nil, nil
+		}
 		c.logger.Error("failed to register rack", "error", err)
 		if err == registry.ErrNameConflict {
 			// Do not retry on name conflict, it requires manual intervention

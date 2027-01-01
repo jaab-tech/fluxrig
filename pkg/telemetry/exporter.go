@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -122,9 +123,6 @@ func (e *SpanExporter) ExportSpans(ctx context.Context, spans []trace.ReadOnlySp
 		}
 		if span.Parent().IsValid() {
 			s["parent_span_id"] = span.Parent().SpanID().String()
-			slog.Debug("SpanExporter: Exporting linked span", "name", span.Name(), "span_id", s["span_id"], "parent_span_id", s["parent_span_id"])
-		} else {
-			slog.Debug("SpanExporter: Exporting ROOT span (no parent)", "name", span.Name(), "span_id", s["span_id"])
 		}
 		s["attributes"] = attributeToMap(span.Attributes())
 		batchedPayload = append(batchedPayload, s)
@@ -215,10 +213,30 @@ func (e *LogExporter) ForceFlush(ctx context.Context) error { return nil }
 // export together and a reader never sees half of it. A Rack that reports
 // more points than maxBatch is split, which keeps each message under the bus
 // message size limit.
+//
+// A counter's point is what was counted since the export before it, so a
+// message that is not sent would take its counts with it. It is kept and sent
+// again, before the newer ones, with the next export. The bus gives a message
+// the same deduplication ID each time, so one that did arrive and whose
+// confirmation was lost is not counted twice.
 type MetricExporter struct {
 	*NatsWriter
 	maxBatch int
+
+	mu      sync.Mutex
+	pending []metricMessage // not confirmed yet, oldest first
 }
+
+// metricMessage is one message of an export and how many points it holds.
+type metricMessage struct {
+	msg    *fluxmsg.FluxMsg
+	points int
+}
+
+// maxPendingPoints bounds what an exporter keeps while the bus does not
+// answer. A Rack that reports 50 points every 5 seconds fills it in about half
+// an hour. Past it the oldest messages are dropped, and a warning says so.
+const maxPendingPoints = 20000
 
 // NewMetricExporter returns an exporter that writes through w. maxBatch is
 // the most points one message holds (telemetry.max_batch_size). A value of
@@ -270,6 +288,8 @@ func (e *MetricExporter) Export(ctx context.Context, metrics *metricdata.Resourc
 					"entity_id":   finalID,
 					"entity_name": finalName,
 					"name":        m.Name + p.Suffix,
+					"type":        string(p.Type),
+					"unit":        m.Unit,
 					"value":       p.Value,
 				})
 			}
@@ -281,7 +301,8 @@ func (e *MetricExporter) Export(ctx context.Context, metrics *metricdata.Resourc
 		entityName = "unknown"
 	}
 	subject := e.baseSubject + "." + entityName + ".metrics"
-	var errs []error
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	for start := 0; start < len(batch); start += e.maxBatch {
 		end := min(start+e.maxBatch, len(batch))
 		msg := fluxmsg.New()
@@ -289,13 +310,44 @@ func (e *MetricExporter) Export(ctx context.Context, metrics *metricdata.Resourc
 		msg.Data = map[string]any{"batch": batch[start:end]}
 		msg.Metadata["type"] = "telemetry.batch.metrics"
 		msg.Metadata["scope"] = "telemetry"
+		e.pending = append(e.pending, metricMessage{msg: msg, points: end - start})
+	}
+	return e.sendPending(ctx, subject)
+}
 
+// sendPending publishes the pending messages in order. It stops at the first
+// one the bus does not confirm, so an export waits for one timeout and not for
+// one per message, and keeps that one and the rest for the next export. A
+// message the bus refuses for what it is would fail every time: it is dropped.
+func (e *MetricExporter) sendPending(ctx context.Context, subject string) error {
+	var errs []error
+	for len(e.pending) > 0 {
 		// QoS: Strict timeout for telemetry
 		exportCtx, cancel := context.WithTimeout(ctx, e.timeout)
-		if err := e.bus.Publish(exportCtx, subject, msg); err != nil {
-			errs = append(errs, err)
-		}
+		err := e.bus.Publish(exportCtx, subject, e.pending[0].msg)
 		cancel()
+		if err != nil {
+			errs = append(errs, err)
+			if !errors.Is(err, bus.ErrInvalidMessage) {
+				break
+			}
+		}
+		e.pending[0] = metricMessage{}
+		e.pending = e.pending[1:]
+	}
+
+	kept, dropped := 0, 0
+	for _, m := range e.pending {
+		kept += m.points
+	}
+	for kept > maxPendingPoints {
+		kept -= e.pending[0].points
+		dropped += e.pending[0].points
+		e.pending[0] = metricMessage{}
+		e.pending = e.pending[1:]
+	}
+	if dropped > 0 {
+		slog.Warn("Telemetry: the bus does not take metrics, the oldest points are dropped", "dropped", dropped, "kept", kept)
 	}
 	return errors.Join(errs...)
 }
@@ -321,11 +373,22 @@ func (e *MetricExporter) Temporality(k sdkmetric.InstrumentKind) metricdata.Temp
 
 // Point helper structure
 type simplePoint struct {
-	Type       string
+	Type       MetricType
 	Value      float64
 	LinkTime   time.Time
 	Attributes map[string]interface{}
 	Suffix     string
+}
+
+// sumType is the type of a sum's points: a counter when a point is what was
+// counted since the one before it (see Temporality), so a reader adds the
+// points up. A balance that goes up and down is exported as its current
+// value, which reads as a gauge.
+func sumType(t metricdata.Temporality, monotonic bool) MetricType {
+	if monotonic && t == metricdata.DeltaTemporality {
+		return MetricTypeCounter
+	}
+	return MetricTypeGauge
 }
 
 func resolvePoints(m metricdata.Metrics) []simplePoint {
@@ -335,7 +398,7 @@ func resolvePoints(m metricdata.Metrics) []simplePoint {
 	case metricdata.Gauge[int64]:
 		for _, p := range data.DataPoints {
 			points = append(points, simplePoint{
-				Type:       "gauge",
+				Type:       MetricTypeGauge,
 				Value:      float64(p.Value),
 				LinkTime:   p.Time,
 				Attributes: metricAttributeToMap(p.Attributes.ToSlice()),
@@ -344,7 +407,7 @@ func resolvePoints(m metricdata.Metrics) []simplePoint {
 	case metricdata.Gauge[float64]:
 		for _, p := range data.DataPoints {
 			points = append(points, simplePoint{
-				Type:       "gauge",
+				Type:       MetricTypeGauge,
 				Value:      p.Value,
 				LinkTime:   p.Time,
 				Attributes: metricAttributeToMap(p.Attributes.ToSlice()),
@@ -353,7 +416,7 @@ func resolvePoints(m metricdata.Metrics) []simplePoint {
 	case metricdata.Sum[int64]:
 		for _, p := range data.DataPoints {
 			points = append(points, simplePoint{
-				Type:       "sum",
+				Type:       sumType(data.Temporality, data.IsMonotonic),
 				Value:      float64(p.Value),
 				LinkTime:   p.Time,
 				Attributes: metricAttributeToMap(p.Attributes.ToSlice()),
@@ -362,7 +425,7 @@ func resolvePoints(m metricdata.Metrics) []simplePoint {
 	case metricdata.Sum[float64]:
 		for _, p := range data.DataPoints {
 			points = append(points, simplePoint{
-				Type:       "sum",
+				Type:       sumType(data.Temporality, data.IsMonotonic),
 				Value:      p.Value,
 				LinkTime:   p.Time,
 				Attributes: metricAttributeToMap(p.Attributes.ToSlice()),
@@ -373,7 +436,7 @@ func resolvePoints(m metricdata.Metrics) []simplePoint {
 			attrs := metricAttributeToMap(p.Attributes.ToSlice())
 			// Export Sum
 			points = append(points, simplePoint{
-				Type:       "histogram_sum",
+				Type:       MetricTypeCounter,
 				Value:      p.Sum,
 				LinkTime:   p.Time,
 				Attributes: attrs,
@@ -381,7 +444,7 @@ func resolvePoints(m metricdata.Metrics) []simplePoint {
 			})
 			// Export Count
 			points = append(points, simplePoint{
-				Type:       "histogram_count",
+				Type:       MetricTypeCounter,
 				Value:      float64(p.Count),
 				LinkTime:   p.Time,
 				Attributes: attrs,

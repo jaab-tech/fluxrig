@@ -22,7 +22,7 @@ func TestLiveConsumer_ReplaceStopsWhenTheBusCloses(t *testing.T) {
 	live := newLiveConsumer(js, nil, "flux", "flux-test", jetstream.ConsumerConfig{
 		FilterSubject: "flux.live.replace-closing",
 		AckPolicy:     jetstream.AckExplicitPolicy,
-	}, 10*time.Millisecond, 5*time.Second, func(jetstream.Msg) bool { return true })
+	}, 10*time.Millisecond, 5*time.Second, func(jetstream.Msg) result { return settled })
 	// Every creation fails, so replace retries until the bus closes.
 	live.replicas = func(context.Context) (int, error) { return 0, errors.New("the stream has no leader yet") }
 	live.busClosed = closed
@@ -48,7 +48,7 @@ func TestLiveConsumer_AwaitIncidentDrainsBothSignals(t *testing.T) {
 	live := newLiveConsumer(js, nil, "flux", "flux-test", jetstream.ConsumerConfig{
 		FilterSubject: "flux.live.drain",
 		AckPolicy:     jetstream.AckExplicitPolicy,
-	}, 10*time.Millisecond, 5*time.Second, func(jetstream.Msg) bool { return true })
+	}, 10*time.Millisecond, 5*time.Second, func(jetstream.Msg) result { return settled })
 
 	live.stopped <- struct{}{}
 	live.onError(nil, jetstream.ErrNoHeartbeat)
@@ -75,7 +75,7 @@ func TestLiveConsumer_AwaitIncidentKeepsALoneHeartbeat(t *testing.T) {
 	live := newLiveConsumer(js, nil, "flux", "flux-test", jetstream.ConsumerConfig{
 		FilterSubject: "flux.live.drain-lost",
 		AckPolicy:     jetstream.AckExplicitPolicy,
-	}, 10*time.Millisecond, 5*time.Second, func(jetstream.Msg) bool { return true })
+	}, 10*time.Millisecond, 5*time.Second, func(jetstream.Msg) result { return settled })
 
 	live.onError(nil, jetstream.ErrNoHeartbeat)
 
@@ -98,9 +98,9 @@ func TestLiveConsumer_OneDeathReplacesOnce(t *testing.T) {
 	live := newLiveConsumer(js, nil, "flux", "flux-test", jetstream.ConsumerConfig{
 		FilterSubject: "flux.live.once",
 		AckPolicy:     jetstream.AckExplicitPolicy,
-	}, 10*time.Millisecond, 5*time.Second, func(m jetstream.Msg) bool {
+	}, 10*time.Millisecond, 5*time.Second, func(m jetstream.Msg) result {
 		_ = m.Ack()
-		return true
+		return settled
 	})
 	t.Cleanup(func() { _ = live.Unsubscribe() })
 	cfg := live.base

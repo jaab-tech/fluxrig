@@ -131,10 +131,11 @@ func TestSweepRemovesExpiredAndSurplusFiles(t *testing.T) {
 	require.NoError(t, f.Write(ctx, 3, []Row{row(t, "rack-a", "enc", "m4", t0.Add(2*time.Hour), 24*time.Hour)}))
 	require.NoError(t, f.Write(ctx, 4, []Row{row(t, "rack-b", "enc", "m5", t0, 24*time.Hour)}))
 
-	files, rows, err := f.Sweep(t0.Add(3*time.Hour), 2)
+	swept, err := f.Sweep(t0.Add(3*time.Hour), 2)
 	require.NoError(t, err)
-	require.Equal(t, 2, files, "the expired file, then the oldest file of rack-a")
-	require.Equal(t, int64(3), rows)
+	require.Equal(t, 2, swept.Files, "the expired file, then the oldest file of rack-a")
+	require.Equal(t, int64(3), swept.Rows)
+	require.Equal(t, map[string]int64{"rack-a": 2}, swept.Early, "the expired one was not early")
 
 	list, err := f.List()
 	require.NoError(t, err)

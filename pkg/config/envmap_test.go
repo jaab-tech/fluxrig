@@ -100,6 +100,10 @@ func assertEveryLeafFieldRoundTrips(t *testing.T, zero any, load func() (any, er
 			val = strconv.Itoa(90000 + i)
 		case reflect.Float64:
 			val = fmt.Sprintf("%d.5", 90000+i)
+			// A share is between 0 and 1.
+			if strings.HasSuffix(l.path[len(l.path)-1], "_ratio") {
+				val = fmt.Sprintf("0.%d", 1000+i)
+			}
 		case reflect.Slice:
 			val = fmt.Sprintf("sentinel-%d-a,sentinel-%d-b", i, i)
 		default:

@@ -269,8 +269,9 @@ func otlpMetrics(rows []duckdb.MetricRow) any {
 		m := otlpMetric{Name: r.Name, Description: r.Description, Unit: r.Unit}
 		switch strings.ToLower(r.Type) {
 		case "counter", "sum":
-			// Cumulative (2): the Racks report counters as running totals.
-			m.Sum = &otlpSum{DataPoints: []otlpPoint{point}, AggregationTemporality: 2, IsMonotonic: true}
+			// Delta (1): a counter point is what was counted since the one
+			// before it, not a running total.
+			m.Sum = &otlpSum{DataPoints: []otlpPoint{point}, AggregationTemporality: 1, IsMonotonic: true}
 		default:
 			m.Gauge = &otlpData{DataPoints: []otlpPoint{point}}
 		}

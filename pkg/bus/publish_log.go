@@ -37,6 +37,7 @@ func transientPublish(err error) bool {
 		errors.Is(err, nats.ErrNoServers) ||
 		errors.Is(err, nats.ErrConnectionClosed) ||
 		errors.Is(err, nats.ErrConnectionReconnecting) ||
+		errors.Is(err, nats.ErrReconnectBufExceeded) ||
 		errors.Is(err, jetstream.ErrTooManyStalledMsgs) ||
 		errors.Is(err, nats.ErrTooManyStalledMsgs) ||
 		errors.Is(err, jetstream.ErrNoStreamResponse)

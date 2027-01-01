@@ -27,7 +27,7 @@ type subject struct {
 func (s subject) MTI() string { return s.mti }
 
 func (s subject) Field(de int, subs []string) (string, bool) {
-	key := fmt.Sprintf("iso8583.field.%d", de)
+	key := fieldKey(de)
 	if len(subs) > 0 {
 		key += "." + strings.Join(subs, ".")
 	}
@@ -55,7 +55,7 @@ func (s subject) positionalPart(de int, subs []string) (string, bool) {
 	if len(subs) != 1 || s.parts == nil {
 		return "", false
 	}
-	whole, ok := s.msg.Get(fmt.Sprintf("iso8583.field.%d", de))
+	whole, ok := s.msg.Get(fieldKey(de))
 	if !ok {
 		return "", false
 	}

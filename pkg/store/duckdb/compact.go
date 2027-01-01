@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jaab-tech/fluxrig/pkg/utils"
 )
 
 // compactMargin is how long after the end of an hour its folder is left alone:
@@ -154,11 +156,19 @@ func (s *Store) compactHour(ctx context.Context, dir, kind string) (bool, error)
 		_ = os.Remove(tmp)
 		return false, err
 	}
+	// On the disk before the files it replaces are gone from it.
+	if err := utils.SyncPaths(tmp); err != nil {
+		_ = os.Remove(tmp)
+		return false, err
+	}
 
 	s.filesMu.Lock()
 	defer s.filesMu.Unlock()
 	if err := os.Rename(tmp, final); err != nil {
 		_ = os.Remove(tmp)
+		return false, err
+	}
+	if err := utils.SyncPaths(dir); err != nil {
 		return false, err
 	}
 	for _, f := range keep {

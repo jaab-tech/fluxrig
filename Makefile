@@ -386,6 +386,14 @@ test-robot-specs: robot-prep build-bin ## Run Robot Spec Suite (the contract a s
 test-ha: ## Run the Mixer HA testbed (Docker): Mixer and NATS faults, cut-offs, events, permissions
 	@PROFILE=$${PROFILE:-latam} test/ha/mixers/run.sh
 
+# The soak test: a Mixer and two Racks under a steady load for 30 minutes, with
+# a restart of the Mixer, then a check of what was stored and what it cost. The
+# nightly runs it. SOAK_SECONDS=60 makes a quick run. It picks free ports.
+.PHONY: test-soak
+test-soak: build-bin ## Run the soak test: nothing lost, nothing twice, no growth (SOAK_SECONDS, SOAK_RATE)
+	@python3 -m unittest discover -s test/soak -p 'test_*.py'
+	@python3 test/soak/soak.py
+
 # The NATS chaos testbed: stock JetStream nodes in Docker, faults between
 # them, the failover tool measuring write unavailability and lost writes per
 # scenario. Needs Docker with NET_ADMIN. Runs on its own like test-ha.

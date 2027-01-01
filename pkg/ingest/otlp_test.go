@@ -83,7 +83,8 @@ func TestOTLPCommitter_SendsEachKindOnce(t *testing.T) {
 	assert.EqualValues(t, 13, rec["severityNumber"])
 	m := col.bodies["/v1/metrics"][0]["resourceMetrics"].([]any)[0].(map[string]any)["scopeMetrics"].([]any)[0].(map[string]any)["metrics"].([]any)[0].(map[string]any)
 	assert.Equal(t, "flux.rack.heartbeats_sent", m["name"])
-	assert.NotNil(t, m["sum"], "a counter is an OTLP sum")
+	require.NotNil(t, m["sum"], "a counter is an OTLP sum")
+	assert.EqualValues(t, 1, m["sum"].(map[string]any)["aggregationTemporality"], "of deltas")
 
 	var left int
 	require.NoError(t, store.DB().QueryRow(`SELECT count(*) FROM telemetry_logs`).Scan(&left))

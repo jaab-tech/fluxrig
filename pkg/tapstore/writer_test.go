@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -118,7 +120,10 @@ func TestWriterWritesOnlyWithTheLease(t *testing.T) {
 	runWriter(t, js, f, &held)
 	publishKept(t, js, "rack-a", "enc", 1, 2, time.Hour)
 
-	require.Never(t, func() bool { return countRows(t, f) > 0 }, 500*time.Millisecond, 50*time.Millisecond)
+	for range 10 {
+		time.Sleep(50 * time.Millisecond)
+		require.Zero(t, countRows(t, f))
+	}
 	held.Store(true)
 	waitRows(t, f, 2)
 }
@@ -149,5 +154,53 @@ func TestANewHolderWritesWhatWasNotConfirmed(t *testing.T) {
 	second := openFiles(t)
 	runWriter(t, js, second, nil)
 	waitRows(t, second, 3)
-	require.Never(t, func() bool { return countRows(t, second) > 3 }, 300*time.Millisecond, 50*time.Millisecond)
+	// Not require.Never: it can return while its last check still runs, and that
+	// check then reads a directory the end of the test removed.
+	for range 6 {
+		time.Sleep(50 * time.Millisecond)
+		require.Equal(t, 3, countRows(t, second), "a record is written once")
+	}
+}
+
+// The confirmation of a batch confirms everything before it, so after a batch
+// that was not written the writer goes back to it before it reads on.
+func TestWriter_AFailedBatchIsWrittenBeforeTheNext(t *testing.T) {
+	js := startKeepStream(t)
+	f := openFiles(t)
+	publishKept(t, js, "rack-a", "enc", 1, 3, time.Hour)
+
+	// A file where the directory of the Rack goes: the first batch fails.
+	blocker := filepath.Join(f.Dir(), "rack-a")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	w := &Writer{
+		JS: js, Stream: testStream, Files: f, BatchInterval: 200 * time.Millisecond, SweepInterval: time.Hour,
+		LeaseCheck: 10 * time.Millisecond, Log: slog.Default(),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cons, err := w.takeOver(ctx)
+	require.NoError(t, err)
+	require.False(t, w.batch(ctx, cons), "the first batch cannot be written")
+
+	require.NoError(t, os.Remove(blocker))
+	publishKept(t, js, "rack-a", "enc", 4, 6, time.Hour)
+	done := make(chan struct{})
+	go func() { defer close(done); w.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	require.Eventually(t, func() bool { return countRows(t, f) == 6 }, 10*time.Second, 50*time.Millisecond)
+}
+
+// A batch takes more than the 1000 records the server hands out without a
+// confirmation by default, and ends at its limit without waiting for its
+// interval: the writer keeps up with whatever arrives.
+func TestWriter_ABatchIsNotHeldAtTheServerDefault(t *testing.T) {
+	js := startKeepStream(t)
+	f := openFiles(t)
+	publishKept(t, js, "rack-a", "enc", 1, 1600, time.Hour)
+	w := &Writer{JS: js, Stream: testStream, Files: f, BatchInterval: time.Minute, SweepInterval: time.Hour, Log: quiet, limit: 1500}
+	cons, err := w.takeOver(context.Background())
+	require.NoError(t, err)
+	start := time.Now()
+	require.True(t, w.batch(context.Background(), cons))
+	require.Less(t, time.Since(start), w.BatchInterval, "the batch waited out its interval")
+	require.Equal(t, 1500, countRows(t, f))
 }

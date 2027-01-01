@@ -145,6 +145,11 @@ type Config struct {
 	// and take connections. Zero takes defaultStartTimeout.
 	StartTimeout time.Duration
 
+	// MaxMessageSize is the largest message the applications send, in bytes,
+	// without its envelope. The embedded server takes that much and room for
+	// the envelope. Zero takes 1 MiB, the NATS default. An external NATS sets max_payload itself.
+	MaxMessageSize int
+
 	// StreamMaxAge and StreamMaxBytes limit every stream the server provisions.
 	// Zero means no limit.
 	StreamMaxAge   time.Duration
@@ -317,6 +322,16 @@ func parseVersion(v string) ([3]int, error) {
 // External reports whether this Server has no embedded NATS.
 func (s *Server) External() bool { return s.externalURL != "" }
 
+// envelopeRoom is what a message may need past its content: its path, its
+// numbers and the encoding.
+const envelopeRoom = 1 << 20
+
+// maxPayload is the max_payload of the embedded server. NATS takes no more
+// than what it holds for one slow client, 64 MiB.
+func maxPayload(largest int) int32 {
+	return int32(min(max(largest, 0), server.MAX_PENDING_SIZE-envelopeRoom) + envelopeRoom)
+}
+
 // NewServer creates and starts an embedded NATS server with JetStream enabled.
 //
 // The embedded server runs alone: it holds one copy of each stream, and HA
@@ -332,6 +347,7 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		ServerName: "fluxrig-mixer-embedded",
 		NoSigs:     true, // fluxrig handles signals, preventing double-shutdown panic
 		HTTPPort:   0,    // Disable HTTP for security/simplicity
+		MaxPayload: maxPayload(cfg.MaxMessageSize),
 	}
 
 	// A store that was encrypted must not be opened without its key.

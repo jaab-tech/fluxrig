@@ -16,7 +16,7 @@ import (
 	"github.com/jaab-tech/fluxrig/pkg/store/duckdb"
 )
 
-func newIsolationTestStore(t *testing.T) *duckdb.Store {
+func newIsolationTestStore(t testing.TB) *duckdb.Store {
 	t.Helper()
 	store, err := duckdb.NewStore(slog.Default(), ":memory:")
 	if err != nil {
@@ -101,7 +101,7 @@ func TestPersistSpans_IsolatesPerRecordFailuresInsteadOfAbortingTheBatch(t *test
 		},
 	}
 
-	err := sink.persistSpans(msg)
+	err := storeSpanMsg(sink, msg)
 	if err == nil {
 		t.Fatal("expected an error: every row's insert must fail with the table gone")
 	}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -450,4 +451,22 @@ func (b *switchBus) arrived() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]string(nil), b.arrivals...)
+}
+
+// A message the bus never takes is not parked. Its gear gets the error, so
+// the message it handles is not acknowledged as done, unless a gear of this
+// Rack has the message already: sent again, that one would only get it twice.
+func TestPublishPort_SaysWhenTheBusNeverTakesTheMessage(t *testing.T) {
+	refuses := &downBus{MockBus: bus.NewMockBus(), err: fmt.Errorf("%w: too large", bus.ErrInvalidMessage)}
+	mgr := newOutboxManager(t, refuses)
+	busSubject(mgr, "flux.msg.test-rack.g.out")
+	require.ErrorIs(t, mgr.publishPort(context.Background(), "g", "out", testMsg("a")), bus.ErrInvalidMessage)
+	assert.Zero(t, mgr.outbox.len())
+
+	var got atomic.Int32
+	mgr.lane.subscribe("flux.msg.test-rack.g.out", func(context.Context, *fluxmsg.FluxMsg) error { got.Add(1); return nil })
+	require.NoError(t, mgr.publishPort(context.Background(), "g", "out", testMsg("a")))
+	require.NoError(t, mgr.lane.quiesce(context.Background()))
+	assert.EqualValues(t, 1, got.Load())
+	assert.Zero(t, mgr.outbox.len())
 }

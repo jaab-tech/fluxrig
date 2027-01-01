@@ -32,6 +32,11 @@ const (
 // it at the first stream sequence the handler has not settled, so a message
 // published while the consumer was gone is delivered, not skipped. A message
 // can arrive twice across the change; the guaranteed lane already allows it.
+//
+// The server also deletes an ephemeral consumer whose client asks for no
+// message and acknowledges none for the inactivity limit
+// (snake.inactive_threshold): one message that takes that long to handle is
+// enough. The subscription resumes the same way.
 type liveConsumer struct {
 	js jetstream.JetStream
 	// note reports each JetStream request's outcome to the bus, so a server
@@ -55,10 +60,10 @@ type liveConsumer struct {
 	busClosed <-chan struct{}
 	retryWait time.Duration
 	opTimeout time.Duration
-	// handle processes one message and reports whether it is settled (acked
-	// or terminated). An unsettled message is redelivered by the consumer,
-	// and by a replacement consumer if this one is lost.
-	handle func(jetstream.Msg) bool
+	// handle processes one message and reports what became of it. An
+	// unsettled message is redelivered by the consumer, and by a replacement
+	// consumer if this one is lost.
+	handle func(jetstream.Msg) result
 
 	started time.Time
 	// replay starts from the last message of each subject instead of from
@@ -85,7 +90,14 @@ type liveConsumer struct {
 	cc      jetstream.ConsumeContext
 	name    string
 	pending map[uint64]struct{} // delivered, not yet settled
+	working map[place]inFlight  // in the hands of the handler
 	settled uint64              // highest stream sequence settled
+	// settledAt is when the stream stored the message settled last, and
+	// since when the stream was created, when it was found created again; both
+	// in Unix nanoseconds. A stream created again starts at sequence 1.
+	settledAt int64
+	since     int64
+	recent    settledLog // the last messages settled, whose copies are skipped
 
 	lost      chan struct{}
 	missed    atomic.Int32  // missed heartbeats in a row, reset by a delivery
@@ -95,7 +107,7 @@ type liveConsumer struct {
 }
 
 func newLiveConsumer(js jetstream.JetStream, note func(string, error), stream, prefix string, base jetstream.ConsumerConfig,
-	retryWait, opTimeout time.Duration, handle func(jetstream.Msg) bool) *liveConsumer {
+	retryWait, opTimeout time.Duration, handle func(jetstream.Msg) result) *liveConsumer {
 	if retryWait <= 0 {
 		retryWait = defaultSubscriptionRetryWait
 	}
@@ -110,6 +122,7 @@ func newLiveConsumer(js jetstream.JetStream, note func(string, error), stream, p
 		retryWait: retryWait, opTimeout: opTimeout, handle: handle,
 		started: time.Now(),
 		pending: map[uint64]struct{}{},
+		working: map[place]inFlight{},
 		lost:    make(chan struct{}, 1),
 		stopped: make(chan struct{}, 1),
 		done:    make(chan struct{}),
@@ -120,6 +133,31 @@ func newLiveConsumer(js jetstream.JetStream, note func(string, error), stream, p
 // from the last message of each subject, retrying attempts times, and starts
 // watching it.
 func (l *liveConsumer) start(attempts int) error {
+	var err error
+	for i := 0; i < max(attempts, 1); i++ {
+		if err = l.startOnce(); err == nil {
+			go l.supervise()
+			go l.extend()
+			return nil
+		}
+		select {
+		case <-l.busClosed: // nil when unset: never ready
+			return fmt.Errorf("bus: subscribe %s: the bus is closing: %w", l.base.FilterSubject, err)
+		case <-l.done:
+			return err
+		case <-time.After(l.retryWait):
+		}
+	}
+	return err
+}
+
+// startOnce makes one attempt to create the first consumer.
+func (l *liveConsumer) startOnce() error {
+	if l.resumed {
+		if err := l.noticeNewStream(); err != nil {
+			return err
+		}
+	}
 	cfg := l.base
 	cfg.DeliverPolicy = jetstream.DeliverNewPolicy
 	switch {
@@ -133,21 +171,7 @@ func (l *liveConsumer) start(attempts int) error {
 		started := l.started
 		cfg.OptStartTime = &started
 	}
-	var err error
-	for i := 0; i < max(attempts, 1); i++ {
-		if err = l.consume(cfg); err == nil {
-			go l.supervise()
-			return nil
-		}
-		select {
-		case <-l.busClosed: // nil when unset: never ready
-			return fmt.Errorf("bus: subscribe %s: the bus is closing: %w", cfg.FilterSubject, err)
-		case <-l.done:
-			return err
-		case <-time.After(l.retryWait):
-		}
-	}
-	return err
+	return l.consume(cfg)
 }
 
 // consume creates one consumer with cfg, or binds the durable one, and
@@ -171,7 +195,7 @@ func (l *liveConsumer) consume(cfg jetstream.ConsumerConfig) error {
 	// so a consumer lost with its server is noticed after two of them
 	// instead of the client's default 30 seconds. A pull lasts four, the
 	// least the client allows for that heartbeat.
-	cc, err := cons.Consume(l.deliver, jetstream.ConsumeErrHandler(l.onError),
+	cc, err := cons.Consume(l.deliver, jetstream.ConsumeErrHandler(l.onError), pullLimit(l.js),
 		jetstream.PullHeartbeat(l.opTimeout), jetstream.PullExpiry(4*l.opTimeout))
 	if err != nil {
 		if l.durable == "" {
@@ -239,6 +263,18 @@ func (l *liveConsumer) bindOrCreate(ctx context.Context, cfg jetstream.ConsumerC
 	if err != nil {
 		return nil, fmt.Errorf("bus: bind consumer %s for %s: %w", l.durable, cfg.FilterSubject, err)
 	}
+	// A consumer of an earlier release has a delivery limit on the server.
+	if have := cons.CachedInfo().Config; have.MaxDeliver != cfg.MaxDeliver {
+		have.MaxDeliver = cfg.MaxDeliver
+		updated, errUpdate := l.js.UpdateConsumer(ctx, l.stream, have)
+		l.note(cfg.FilterSubject, errUpdate)
+		if errUpdate != nil {
+			slog.Warn("NATS Bus: could not lift the delivery limit of the consumer of a wire", "stream", l.stream,
+				"consumer", l.durable, "error", errUpdate)
+		} else {
+			cons = updated
+		}
+	}
 	// A reset that fails costs time, not messages: the server delivers what
 	// was left unacknowledged once its ack wait passes.
 	_, errReset := l.js.ResetConsumer(ctx, l.stream, l.durable)
@@ -276,43 +312,66 @@ func (l *liveConsumer) watch(cc jetstream.ConsumeContext) {
 
 func (l *liveConsumer) deliver(msg jetstream.Msg) {
 	l.missed.Store(0)
-	var seq uint64
-	if md, err := msg.Metadata(); err == nil {
-		seq = md.Sequence.Stream
-	}
-	if seq > 0 {
+	p := placeOf(msg)
+	if p.seq > 0 {
 		l.mu.Lock()
-		l.pending[seq] = struct{}{}
+		again := l.recent.has(p.seq, p.at)
+		if !again {
+			l.pending[p.seq] = struct{}{}
+		}
 		l.mu.Unlock()
+		if again {
+			// Its first copy is settled. The acknowledgement repeats, in case
+			// the server did not get the first one.
+			_ = msg.Ack()
+			return
+		}
+		if !l.begin(p, msg) {
+			return // the first copy settles it
+		}
 	}
-	settled := l.handle(msg)
-	if seq == 0 || !settled {
+	res := l.handle(msg)
+	if p.seq == 0 || res == deferred {
 		return
 	}
-	l.mu.Lock()
-	delete(l.pending, seq)
-	if seq > l.settled {
-		l.settled = seq
+	if res == settled {
+		l.settle(p.seq, p.at)
 	}
-	l.mu.Unlock()
+	l.finish(p)
 }
 
-// markSettled records msg as settled after deliver returned: its handler
-// deferred the settlement (Defer). Until then it counts as pending, so a
-// replacement consumer, or the next subscription of the wire, delivers it
-// again.
-func (l *liveConsumer) markSettled(msg jetstream.Msg) {
-	md, err := msg.Metadata()
-	if err != nil || md.Sequence.Stream == 0 {
-		return
-	}
-	seq := md.Sequence.Stream
+// settle records a stream sequence, stored at at, as settled.
+func (l *liveConsumer) settle(seq uint64, at int64) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
+	if at < l.since {
+		return // of the stream before it was created again
+	}
 	delete(l.pending, seq)
 	if seq > l.settled {
 		l.settled = seq
 	}
-	l.mu.Unlock()
+	l.settledAt = max(l.settledAt, at)
+	l.recent.add(seq, at)
+}
+
+// settleLater settles msg after deliver returned: its handler deferred the
+// settlement (Defer). Until then it counts as pending, so a replacement
+// consumer, or the next subscription of the wire, delivers it again. settle
+// does it with the server, and reports whether the message is settled.
+func (l *liveConsumer) settleLater(msg jetstream.Msg, failed bool, settle func() bool) {
+	p := placeOf(msg)
+	if failed {
+		// Before the server sends it again, or that delivery is taken for a
+		// copy of this one.
+		l.finish(p)
+	}
+	if settle() && p.seq > 0 {
+		l.settle(p.seq, p.at)
+	}
+	if !failed {
+		l.finish(p)
+	}
 }
 
 // onError runs on the client's consume goroutine, so it only signals.
@@ -422,6 +481,21 @@ func (l *liveConsumer) missedLimit() int {
 	return defaultMissedHeartbeats
 }
 
+// pullBytes is how many bytes of messages one pull asks for. The client drops
+// what passes the 64 MiB it holds for a subscription, and a dropped message
+// comes again only after the ack wait. The 500 messages a pull asks for by
+// default pass that when they are large and the handler is slower than the
+// stream.
+const pullBytes = 16 << 20
+
+// pullLimit bounds a pull in messages and in bytes. A consumer stalls on a
+// message larger than its pull, so the bytes follow the largest message the
+// server takes, when that is more than half of pullBytes.
+func pullLimit(js jetstream.JetStream) jetstream.PullConsumeOpt {
+	largest := int(js.Conn().MaxPayload())
+	return jetstream.PullMaxMessagesWithBytesLimit(jetstream.DefaultMaxMessages, max(pullBytes, 2*largest))
+}
+
 // errCodeConsumerOffline is the JetStream API error code of a consumer whose
 // server is down ("consumer is offline"). The client library names no
 // constant for it.
@@ -474,6 +548,47 @@ func (l *liveConsumer) firstUnsettled() uint64 {
 	return from
 }
 
+// noticeNewStream forgets the place of the subscription when the stream was
+// deleted and created again since: its sequences start at 1, so the old place
+// is ahead of every message, and the subscription would skip them until the
+// stream got there. The subscription goes on with everything the new stream
+// holds.
+//
+// It returns an error when the stream does not exist: it may be created again
+// before the consumer is, and then the old place would be used on it. Any
+// other failure to read the stream leaves the place as it is.
+func (l *liveConsumer) noticeNewStream() error {
+	l.mu.Lock()
+	from, at := l.firstUnsettled(), l.settledAt
+	l.mu.Unlock()
+	if from == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), l.opTimeout)
+	defer cancel()
+	s, err := l.js.Stream(ctx, l.stream)
+	l.note(l.base.FilterSubject, err)
+	if errors.Is(err, jetstream.ErrStreamNotFound) {
+		return fmt.Errorf("bus: resume %s: %w", l.base.FilterSubject, err)
+	}
+	if err != nil {
+		return nil
+	}
+	info := s.CachedInfo()
+	created := info.Created.UnixNano()
+	if from <= info.State.LastSeq+1 && (at == 0 || created <= at) {
+		return nil
+	}
+	slog.Warn("NATS Bus: the stream was created again, reading it from its start",
+		"stream", l.stream, "subject", l.base.FilterSubject, "place", from, "last_seq", info.State.LastSeq)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.settled, l.settledAt, l.floor = 0, 0, 0
+	l.pending = map[uint64]struct{}{}
+	l.started, l.since = info.Created, created
+	return nil
+}
+
 // resumeConfig starts a replacement at the first message not settled.
 func (l *liveConsumer) resumeConfig() (jetstream.ConsumerConfig, uint64) {
 	cfg := l.base
@@ -509,8 +624,13 @@ func (l *liveConsumer) replace() {
 	}
 	wait := l.retryWait
 	for attempt := 1; ; attempt++ {
-		cfg, from := l.resumeConfig()
-		err := l.consume(cfg)
+		var from uint64
+		err := l.noticeNewStream()
+		if err == nil {
+			var cfg jetstream.ConsumerConfig
+			cfg, from = l.resumeConfig()
+			err = l.consume(cfg)
+		}
 		if err == nil {
 			select {
 			case <-l.done:
@@ -519,7 +639,7 @@ func (l *liveConsumer) replace() {
 				return
 			default:
 			}
-			slog.Warn("NATS Bus: a consumer was lost with its server, replaced it",
+			slog.Warn("NATS Bus: the server no longer had a consumer, replaced it",
 				"stream", l.stream, "subject", l.base.FilterSubject, "lost", oldName, "resume_seq", from)
 			return
 		}

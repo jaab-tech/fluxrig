@@ -43,6 +43,10 @@ type Config struct {
 	// Default: DefaultMaxBatchSize
 	MaxBatchSize int
 
+	// TraceSampleRatio is the share of the traces started here that are
+	// recorded, from 0 to 1. Nil records all of them.
+	TraceSampleRatio *float64
+
 	// MaxWALSizeMB moved to StoreConfig
 
 	// Logging configuration

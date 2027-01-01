@@ -51,6 +51,9 @@ service_name   = "flux-rack"
 batch_interval = "5s"
 base_subject   = "flux.telemetry"
 max_batch_size = 512
+# Share of the traces recorded, from 0 to 1. Lower it at high volume: a trace
+# holds several spans for each message. Metrics count every message anyway.
+trace_sample_ratio = 1.0
 stream_name    = "flux-telemetry"
 
 [telemetry.metrics]

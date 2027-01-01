@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"gopkg.in/yaml.v3"
 
+	"github.com/jaab-tech/fluxrig/pkg/bus"
 	"github.com/jaab-tech/fluxrig/pkg/config"
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
@@ -29,7 +30,7 @@ type scenarioApplier interface {
 }
 
 // resumeLocalScenario applies the scenario the Rack last applied, from its own
-// copy, and returns the YAML it applied. It returns nil when nothing was applied:
+// copy, and returns the copy it applied. It returns nil when nothing was applied:
 // no copy, a copy that belongs to another Rack, one that cannot be read, or the
 // Mixer having already sent a scenario, which is newer than any copy.
 //
@@ -38,7 +39,7 @@ type scenarioApplier interface {
 //
 // The caller holds the lock that serializes applying scenarios. A failure here is
 // logged and leaves the copy alone: the Mixer's own scenario may still succeed.
-func resumeLocalScenario(ctx context.Context, logger *slog.Logger, store *rt.LocalScenarioStore, applier scenarioApplier, machineID uuid.UUID, rackName string, mixerAlreadySent, withoutBus bool) []byte {
+func resumeLocalScenario(ctx context.Context, logger *slog.Logger, store *rt.LocalScenarioStore, applier scenarioApplier, machineID uuid.UUID, rackName string, mixerAlreadySent, withoutBus bool) *fluxmsg.ScenarioPayload {
 	if mixerAlreadySent {
 		logger.Debug("Not resuming the saved scenario: the Mixer has already sent one")
 		return nil
@@ -72,7 +73,7 @@ func resumeLocalScenario(ctx context.Context, logger *slog.Logger, store *rt.Loc
 		return nil
 	}
 	logger.Info("Resumed last scenario from local state", "name", payload.Name, "version", payload.Version)
-	return payload.Scenario
+	return payload
 }
 
 // scenarioSession is one Rack session's view of its scenario: the local copy, and
@@ -87,8 +88,15 @@ type scenarioSession struct {
 	resumed   []byte // YAML resumed from the local copy, until the Mixer sends its own
 	running   []byte // YAML of the scenario the gears run, from the Mixer or the local copy
 	// reapplied is the Timestamp of the last activation applied with
-	// Reapply, so a redelivery of it does not restart the gears again.
+	// Reapply, so a redelivery of it does not restart the gears again. It
+	// decides only when ActivatedAt is not known.
 	reapplied int64
+	// activated is the ActivatedAt of the scenario the gears were started
+	// with, from the Mixer or the local copy, 0 when it is not known.
+	activated int64
+	// latest is the place in the stream of the newest push the Rack accepted
+	// from its subscription.
+	latest bus.Delivery
 }
 
 // newScenarioSession keeps the copy where the configuration says, or none when
@@ -134,17 +142,48 @@ func (s *scenarioSession) consumeResumed(scenario []byte) bool {
 // redelivers it, and a Rack that reconnects gets it again. Applying it would
 // restart every gear and drop what a wire was receiving. An activation
 // (Reapply) is applied once even then: the operator asked for the restart.
+//
+// One activation can reach a Rack in two pushes, in either order: its own, and
+// the one a Rack gets when it enrolls, if the Mixer activates at that moment.
+// Gears started with the second are already the gears of that activation, and
+// restarting them would lose what they received in between.
 // The caller holds mu.
 func (s *scenarioSession) keepsGears(p *fluxmsg.ScenarioPayload) bool {
 	if s.running == nil || !bytes.Equal(s.running, p.Scenario) {
 		return false
 	}
-	return !p.Reapply || p.Timestamp == s.reapplied
+	if !p.Reapply {
+		return true
+	}
+	if p.ActivatedAt != 0 && s.activated != 0 {
+		return p.ActivatedAt == s.activated
+	}
+	// A Mixer that does not send ActivatedAt: Timestamp has whole seconds.
+	return p.Timestamp == s.reapplied
+}
+
+// superseded reports whether the push at d is older than one the Rack
+// accepted. The bus delivers a push again when the Rack did not confirm it,
+// also after a newer one was applied, and applying it would take the Rack back
+// to the scenario before.
+//
+// The stream decides, not the times in the push: the clocks of two Mixers
+// differ, and a Mixer restored from a backup sends an earlier activation on
+// purpose, in a new push. The caller holds mu.
+func (s *scenarioSession) superseded(d bus.Delivery) bool { return d.Before(s.latest) }
+
+// accepted records that the push at d was applied, or was found to be what
+// already runs. The caller holds mu.
+func (s *scenarioSession) accepted(d bus.Delivery) {
+	if !d.Before(s.latest) {
+		s.latest = d
+	}
 }
 
 // applied keeps the Mixer's scenario p, which is now running, as the local copy.
 func (s *scenarioSession) applied(logger *slog.Logger, p *fluxmsg.ScenarioPayload) {
 	s.running = p.Scenario
+	s.activated = p.ActivatedAt
 	if p.Reapply {
 		s.reapplied = p.Timestamp
 	}
@@ -163,11 +202,11 @@ func (s *scenarioSession) resume(ctx context.Context, logger *slog.Logger, appli
 	if s.resumed != nil {
 		return false // already running from the copy: a previous session started it and kept it
 	}
-	yamlApplied := resumeLocalScenario(ctx, logger, s.store, applier, machineID, rackName, s.mixerSent, false)
-	if yamlApplied == nil {
+	copied := resumeLocalScenario(ctx, logger, s.store, applier, machineID, rackName, s.mixerSent, false)
+	if copied == nil {
 		return false
 	}
-	s.resumed = yamlApplied
+	s.resumed, s.activated = copied.Scenario, copied.ActivatedAt
 	return true
 }
 
@@ -185,11 +224,11 @@ func (s *scenarioSession) resumeWithoutBus(ctx context.Context, logger *slog.Log
 	if s.resumed != nil {
 		return true
 	}
-	yamlApplied := resumeLocalScenario(ctx, logger, s.store, applier, machineID, rackName, s.mixerSent, true)
-	if yamlApplied == nil {
+	copied := resumeLocalScenario(ctx, logger, s.store, applier, machineID, rackName, s.mixerSent, true)
+	if copied == nil {
 		return false
 	}
-	s.resumed = yamlApplied
+	s.resumed, s.activated = copied.Scenario, copied.ActivatedAt
 	return true
 }
 

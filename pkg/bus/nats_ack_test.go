@@ -96,7 +96,9 @@ func TestNatsBus_SubscribeRedeliversOnHandlerFailure(t *testing.T) {
 func TestNatsBus_SubscribeStopsRedeliveringAfterMaxDeliver(t *testing.T) {
 	original := maxGuaranteedRedeliveries
 	maxGuaranteedRedeliveries = 2
-	defer func() { maxGuaranteedRedeliveries = original }()
+	// A cleanup, registered before newTestStream: it runs after the connection
+	// is closed, when no callback reads the limit any more.
+	t.Cleanup(func() { maxGuaranteedRedeliveries = original })
 
 	nb, _ := newTestStream(t)
 
@@ -127,7 +129,9 @@ func TestNatsBus_SubscribeStopsRedeliveringAfterMaxDeliver(t *testing.T) {
 func TestNatsBus_SubscribeDurableStopsRedeliveringAfterMaxDeliver(t *testing.T) {
 	original := maxGuaranteedRedeliveries
 	maxGuaranteedRedeliveries = 2
-	defer func() { maxGuaranteedRedeliveries = original }()
+	// A cleanup, registered before newTestStream: it runs after the connection
+	// is closed, when no callback reads the limit any more.
+	t.Cleanup(func() { maxGuaranteedRedeliveries = original })
 
 	nb, _ := newTestStream(t)
 

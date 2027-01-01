@@ -5799,6 +5799,11 @@ const docTemplate = `{
                     "items": {
                         "type": "string"
                     }
+                },
+                "traceSampleRatio": {
+                    "description": "TraceSampleRatio is the share of the traces a Rack starts that it\nrecords, from 0 (none) to 1 (all). Metrics count every message whatever\nit is. Rack-side only.",
+                    "type": "number",
+                    "example": 1
                 }
             }
         },
@@ -6151,6 +6156,11 @@ const docTemplate = `{
                     "description": "Lane is \"hot\", \"guaranteed\" or empty. Empty means hot inside one Rack and\nguaranteed between Racks.",
                     "type": "string",
                     "example": "guaranteed"
+                },
+                "retry_wait": {
+                    "description": "RetryWait is how long the bus waits before it delivers a message again\nwhose gear failed, on a guaranteed wire. It doubles with each delivery, up\nto the fifth and last. Empty delivers it again at once.",
+                    "type": "string",
+                    "example": "1s"
                 },
                 "to": {
                     "type": "string",

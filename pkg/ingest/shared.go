@@ -70,10 +70,22 @@ type SharedSink struct {
 	Log           *slog.Logger
 
 	lastCommitted uint64
+	limit         int // messages in one batch; 0 takes sharedBatch
+}
+
+func (s *SharedSink) batchLimit() int {
+	if s.limit > 0 {
+		return s.limit
+	}
+	return sharedBatch
 }
 
 // sharedFetch is how many messages one fetch asks for.
 const sharedFetch = 500
+
+// sharedBatch ends a batch before its interval does, so what the holder keeps
+// of one is bounded. The next batch starts at once.
+const sharedBatch = 5000
 
 // leaseCheck is how often a Mixer that does not hold the lease looks again.
 const leaseCheck = time.Second
@@ -132,6 +144,9 @@ func (s *SharedSink) takeOver(ctx context.Context) (jetstream.Consumer, uint64, 
 		AckPolicy:     jetstream.AckAllPolicy,
 		AckWait:       s.ackWait(),
 		DeliverPolicy: jetstream.DeliverAllPolicy,
+		// A batch is confirmed as a whole at its end: with the server's
+		// default of 1000 it stopped there and waited out its interval.
+		MaxAckPending: s.batchLimit(),
 	}
 	start := uint64(1)
 	old, err := s.JS.Consumer(ctx, s.Stream, SharedDurable)
@@ -161,9 +176,10 @@ func (s *SharedSink) batch(ctx context.Context, cons jetstream.Consumer) bool {
 		last           jetstream.Msg
 		stale          jetstream.Msg
 		fetchErr       error
+		read           int
 	)
 	deadline := time.Now().Add(s.BatchInterval)
-	for time.Now().Before(deadline) {
+	for time.Now().Before(deadline) && read < s.batchLimit() {
 		if !s.Held() {
 			s.drop(ctx)
 			return false
@@ -172,7 +188,7 @@ func (s *SharedSink) batch(ctx context.Context, cons jetstream.Consumer) bool {
 		if wait <= 0 {
 			break
 		}
-		msgs, err := cons.Fetch(sharedFetch, jetstream.FetchMaxWait(wait))
+		msgs, err := cons.Fetch(min(sharedFetch, s.batchLimit()-read), jetstream.FetchMaxWait(wait))
 		if err != nil {
 			s.Log.Debug("telemetry store: fetch failed", "error", err)
 			fetchErr = err
@@ -180,6 +196,7 @@ func (s *SharedSink) batch(ctx context.Context, cons jetstream.Consumer) bool {
 			continue
 		}
 		for m := range msgs.Messages() {
+			read++
 			meta, errMeta := m.Metadata()
 			if errMeta != nil {
 				continue

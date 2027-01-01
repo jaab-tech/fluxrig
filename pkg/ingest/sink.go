@@ -6,6 +6,7 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -31,20 +32,18 @@ const (
 	TypeBatchSpans   = "telemetry.batch.spans"
 )
 
+// The telemetry tables and the columns this sink fills, in the order of the
+// values of a row.
+const (
+	tableLogs    = "telemetry_logs"
+	tableMetrics = "telemetry_metrics"
+	tableSpans   = "telemetry_spans"
+)
+
 var (
-	// SQL Queries
-	queryInsertSpan = `
-		INSERT INTO telemetry_spans (trace_id, span_id, parent_span_id, name, start_time, end_time, entity_id, entity_name, attributes)
-		VALUES (?, ?, ?, ?, to_timestamp(?/1000000.0), to_timestamp(?/1000000.0), ?, ?, ?)
-	`
-	queryInsertLog = `
-		INSERT INTO telemetry_logs (timestamp, entity_id, entity_type, entity_name, trace_id, span_id, severity, source_file, source_line, source_func, body, attributes)
-		VALUES (to_timestamp(?/1000000.0), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-	queryInsertMetric = `
-		INSERT INTO telemetry_metrics (timestamp, entity_id, entity_name, name, description, unit, type, value, attributes)
-		VALUES (to_timestamp(?/1000000.0), ?, ?, ?, ?, ?, ?, ?, ?)
-	`
+	logColumns    = []string{"timestamp", "entity_id", "entity_type", "entity_name", "trace_id", "span_id", "severity", "source_file", "source_line", "source_func", "body", "attributes"}
+	metricColumns = []string{"timestamp", "entity_id", "entity_name", "name", "description", "unit", "type", "value", "attributes"}
+	spanColumns   = []string{"trace_id", "span_id", "parent_span_id", "name", "start_time", "end_time", "entity_id", "entity_name", "kind", "status_code", "attributes"}
 )
 
 // TelemetrySink consumes telemetry batches from NATS and writes them to DuckDB.
@@ -62,6 +61,21 @@ type TelemetrySink struct {
 	// a shared telemetry store, every Mixer serves live stats, and only the
 	// lease holder writes (SharedSink).
 	cacheOnly bool
+	// spans are the spans received and not stored yet.
+	spans spanGroup
+	// consumer names the durable consumer that keeps the sink's place in the
+	// stream (KeepPlace). Empty starts at new messages.
+	consumer string
+}
+
+// KeepPlace makes the sink read the stream through a durable consumer of
+// mixer, so a sink that starts again goes on from the first message the
+// previous one did not store. Without it, what reached the stream and was not
+// stored before a stop is never stored. Each Mixer keeps a store of its own,
+// so each one has its own consumer. Call it before Start.
+func (s *TelemetrySink) KeepPlace(mixer string) *TelemetrySink {
+	s.consumer = "fluxrig_telemetry_local_" + fluxmsg.SubjectToken(mixer)
+	return s
 }
 
 // NewCacheSink returns a sink that only feeds the live metrics cache.
@@ -86,7 +100,13 @@ func NewTelemetrySink(b bus.Bus, s *duckdb.Store, subject, dataDir string, inter
 
 func (s *TelemetrySink) Start(ctx context.Context) error {
 	// 1. Subscribe to all telemetry
-	sub, err := s.bus.Subscribe(s.subject, s.handleMessage)
+	subscribe := s.bus.Subscribe
+	if s.consumer != "" {
+		subscribe = func(subject string, handler bus.Handler) (bus.Subscription, error) {
+			return bus.SubscribeWire(s.bus, subject, s.consumer, time.Time{}, handler)
+		}
+	}
+	sub, err := subscribe(s.subject, s.handleMessage)
 	if err != nil {
 		return err
 	}
@@ -180,6 +200,7 @@ func (s *TelemetrySink) Stop() error {
 		if s.cacheOnly {
 			return
 		}
+		s.closeSpans()
 
 		flushCtx, cancel := context.WithTimeout(context.Background(), s.flushInterval)
 		defer cancel()
@@ -209,7 +230,7 @@ func (s *TelemetrySink) handleMessage(ctx context.Context, msg *fluxmsg.FluxMsg)
 	case TypeMetric, TypeBatchMetrics:
 		err = s.persistMetrics(msg)
 	case TypeSpan, TypeBatchSpans:
-		err = s.persistSpans(msg)
+		err = s.handleSpans(ctx, msg)
 	default:
 		slog.Debug("Unknown telemetry type", "type", msgType)
 	}
@@ -217,7 +238,65 @@ func (s *TelemetrySink) handleMessage(ctx context.Context, msg *fluxmsg.FluxMsg)
 	if err != nil {
 		slog.Error("Failed to persist telemetry", "error", err, "type", msgType)
 	}
-	return err
+	return deliverAgain(err)
+}
+
+// insert stores rows together, and returns the indexes of the ones it could
+// not store. One malformed row must not cost the others, a batch can hold
+// records of many gears and Racks: a set that is refused is split in two until
+// the row at fault is alone. name names a row for the log.
+func (s *TelemetrySink) insert(table string, columns []string, rows [][]any, name func(i int) string) map[int]bool {
+	failed := map[int]bool{}
+	s.insertRange(table, columns, rows, 0, name, failed)
+	return failed
+}
+
+func (s *TelemetrySink) insertRange(table string, columns []string, rows [][]any, first int, name func(i int) string, failed map[int]bool) {
+	err := s.store.AppendRows(context.Background(), table, columns, rows)
+	switch {
+	case err == nil:
+	case len(rows) == 1:
+		slog.Error("Failed to insert telemetry", "error", err, "table", table, "name", name(first))
+		failed[first] = true
+	default:
+		slog.Debug("Telemetry batch refused, storing it in two halves", "table", table, "rows", len(rows), "error", err)
+		half := len(rows) / 2
+		s.insertRange(table, columns, rows[:half], first, name, failed)
+		s.insertRange(table, columns, rows[half:], first+half, name, failed)
+	}
+}
+
+// persistErr says how many records of one telemetry message were not stored.
+type persistErr struct {
+	kind          string
+	failed, total int
+}
+
+func (e *persistErr) Error() string {
+	return fmt.Sprintf("failed to persist %d of %d %s record(s)", e.failed, e.total, e.kind)
+}
+
+func persistError(kind string, failed, total int) error {
+	if failed == 0 {
+		return nil
+	}
+	return &persistErr{kind: kind, failed: failed, total: total}
+}
+
+// retryWait is the first pause before a telemetry message comes back that was
+// not stored: 1, 2, 4 and 8 seconds, so a store that fails briefly costs none.
+const retryWait = time.Second
+
+// deliverAgain returns the error that has the stream deliver a telemetry
+// message again, or nil. When some of its records were stored, the store
+// works and refused the others for what they are: a new delivery would store
+// the good ones twice and refuse those again.
+func deliverAgain(err error) error {
+	var p *persistErr
+	if errors.As(err, &p) && p.failed < p.total {
+		return nil
+	}
+	return bus.RetryAfter(err, retryWait)
 }
 
 func (s *TelemetrySink) persistLogs(msg *fluxmsg.FluxMsg) error {
@@ -226,23 +305,16 @@ func (s *TelemetrySink) persistLogs(msg *fluxmsg.FluxMsg) error {
 		return err
 	}
 
-	var failed int
+	rows := make([][]any, 0, len(logs))
 	for _, rec := range logs {
 		attrJSON, _ := json.Marshal(rec.Attributes)
-		if _, errExec := s.store.DB().Exec(queryInsertLog,
-			rec.TimestampMicros, rec.EntityID, rec.EntityType, rec.EntityName, rec.TraceID, rec.SpanID,
-			rec.Severity, rec.SourceFile, rec.SourceLine, rec.SourceFunc, rec.Body, string(attrJSON)); errExec != nil {
-			// One malformed row must not cost every other row in the same
-			// batch; a batch can hold logs from many gears and racks.
-			slog.Error("Failed to insert log", "error", errExec, "entity_name", rec.EntityName)
-			failed++
-			continue
-		}
+		rows = append(rows, []any{
+			time.UnixMicro(rec.TimestampMicros).UTC(), rec.EntityID, rec.EntityType, rec.EntityName, rec.TraceID, rec.SpanID,
+			rec.Severity, rec.SourceFile, rec.SourceLine, rec.SourceFunc, rec.Body, string(attrJSON),
+		})
 	}
-	if failed > 0 {
-		return fmt.Errorf("failed to persist %d of %d log record(s)", failed, len(logs))
-	}
-	return nil
+	failed := s.insert(tableLogs, logColumns, rows, func(i int) string { return logs[i].EntityName })
+	return persistError("log", len(failed), len(logs))
 }
 
 func (s *TelemetrySink) persistMetrics(msg *fluxmsg.FluxMsg) error {
@@ -271,7 +343,7 @@ func (s *TelemetrySink) persistMetrics(msg *fluxmsg.FluxMsg) error {
 		}
 	}
 
-	var failed int
+	rows := make([][]any, 0, len(metrics))
 	// The cache takes the whole message in one step, after the loop, so a
 	// reader never sees part of a batch.
 	updates := make([]telemetry.GaugeUpdate, 0, len(metrics))
@@ -327,24 +399,24 @@ func (s *TelemetrySink) persistMetrics(msg *fluxmsg.FluxMsg) error {
 		switch v := metric["timestamp"].(type) {
 		case time.Time:
 			ts = v.UnixMicro()
+		case uint64:
+			// What a positive integer decodes to after a bus hop. Without
+			// this case every metric took the time the Mixer stored it, and
+			// a sink that fell behind showed as a gap and then a burst.
+			ts = int64(min(v, math.MaxInt64))
 		case int64:
-			if v > 1e17 { // Nanoseconds
-				ts = v / 1000
-			} else {
-				ts = v
-			}
+			ts = v
 		case float64:
-			if v > 1e17 { // Nanoseconds
-				ts = int64(v / 1000)
-			} else {
-				ts = int64(v)
-			}
+			ts = int64(v)
 		default:
 			ts = time.Now().UnixMicro()
 		}
+		if ts > 1e17 { // Nanoseconds
+			ts /= 1000
+		}
 
 		valFloat := f64("value")
-		attrJSON, _ := json.Marshal(cleanMap(metric["attributes"]))
+		attrJSON, _ := json.Marshal(metric["attributes"]) // cleaned with metric
 
 		if eID == uuid.Nil {
 			// A metric with no entity to attribute it to cannot be stored;
@@ -354,124 +426,27 @@ func (s *TelemetrySink) persistMetrics(msg *fluxmsg.FluxMsg) error {
 			continue
 		}
 
-		if !s.cacheOnly {
-			if _, errExec := s.store.DB().Exec(queryInsertMetric, ts, eID, eName, str("name"), str("description"), str("unit"), str("type"), valFloat, string(attrJSON)); errExec != nil {
-				slog.Error("Failed to insert metric", "error", errExec, "name", str("name"))
-				failed++
-				continue
-			}
-		}
+		rows = append(rows, []any{time.UnixMicro(ts).UTC(), eID, eName, str("name"), str("description"), str("unit"), str("type"), valFloat, string(attrJSON)})
 		updates = append(updates, telemetry.GaugeUpdate{EntityID: eID, EntityName: eName, Name: str("name"), Value: valFloat})
 	}
+	var failed map[int]bool
+	if !s.cacheOnly {
+		failed = s.insert(tableMetrics, metricColumns, rows, func(i int) string { return updates[i].Name })
+	}
 	if s.cache != nil {
-		s.cache.SetGauges(updates)
-	}
-	if failed > 0 {
-		return fmt.Errorf("failed to persist %d of %d metric record(s)", failed, len(metrics))
-	}
-	return nil
-}
-
-func (s *TelemetrySink) persistSpans(msg *fluxmsg.FluxMsg) error {
-	msgType := msg.Metadata["type"]
-	var spans []map[string]any
-
-	if msgType == TypeSpan {
-		spans = []map[string]any{msg.Data}
-	} else {
-		batch, ok := msg.Data["batch"].([]any)
-		if !ok {
-			return fmt.Errorf("invalid batch format for spans")
-		}
-		for _, item := range batch {
-			if s, ok := item.(map[string]any); ok {
-				spans = append(spans, s)
-			} else if sIface, okIface := item.(map[interface{}]interface{}); okIface {
-				sMap := make(map[string]any)
-				for k, v := range sIface {
-					if ks, okK := k.(string); okK {
-						sMap[ks] = v
-					}
+		// A metric that was not stored does not show in the cache either.
+		stored := updates
+		if len(failed) > 0 {
+			stored = make([]telemetry.GaugeUpdate, 0, len(updates))
+			for i, u := range updates {
+				if !failed[i] {
+					stored = append(stored, u)
 				}
-				spans = append(spans, sMap)
 			}
 		}
+		s.cache.SetGauges(stored)
 	}
-
-	var failed int
-	for _, span := range spans {
-		span = cleanMap(span).(map[string]any)
-		str := func(k string) string { v, _ := span[k].(string); return v }
-		u64 := func(k string) uint64 {
-			switch v := span[k].(type) {
-			case uint64:
-				return v
-			case float64:
-				return uint64(v)
-			case int64:
-				if v < 0 {
-					return 0
-				}
-				return uint64(v)
-			default:
-				return 0
-			}
-		}
-		parseUUID := func(k string) uuid.UUID {
-			switch v := span[k].(type) {
-			case uuid.UUID:
-				return v
-			case string:
-				id, _ := uuid.Parse(v)
-				return id
-			case []byte:
-				id, _ := uuid.FromBytes(v)
-				return id
-			default:
-				return uuid.Nil
-			}
-		}
-
-		attrJSON, _ := json.Marshal(cleanMap(span["attributes"]))
-
-		if str("parent_span_id") != "" {
-			slog.Debug("Ingest: Persisting linked span", "trace_id", str("trace_id"), "span_id", str("span_id"), "parent_id", str("parent_span_id"))
-		}
-		startU64 := u64("start_time")
-		endU64 := u64("end_time")
-
-		var startTS, endTS int64
-		if startU64 > math.MaxInt64 {
-			startTS = math.MaxInt64
-		} else {
-			startTS = int64(startU64)
-		}
-
-		if endU64 > math.MaxInt64 {
-			endTS = math.MaxInt64
-		} else {
-			endTS = int64(endU64)
-		}
-		if startTS > 1e17 {
-			startTS /= 1000
-		}
-		if endTS > 1e17 {
-			endTS /= 1000
-		}
-
-		if _, errExec := s.store.DB().Exec(queryInsertSpan,
-			str("trace_id"), str("span_id"), str("parent_span_id"), str("name"),
-			startTS, endTS,
-			parseUUID("entity_id"), str("entity_name"), string(attrJSON)); errExec != nil {
-			slog.Error("Failed to insert span", "error", errExec, "name", str("name"))
-			failed++
-			continue
-		}
-	}
-	if failed > 0 {
-		return fmt.Errorf("failed to persist %d of %d span record(s)", failed, len(spans))
-	}
-	return nil
+	return persistError("metric", len(failed), len(rows))
 }
 
 func extractIdentityAndSource(baseName string, log map[string]any) (eType, eName, sFile, sFunc string, sLine int) {

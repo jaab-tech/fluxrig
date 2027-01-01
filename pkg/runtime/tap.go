@@ -4,16 +4,21 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
 	"github.com/jaab-tech/fluxrig/pkg/manager"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	"github.com/jaab-tech/fluxrig/pkg/tap"
+	"github.com/jaab-tech/fluxrig/pkg/telemetry"
 )
 
 var errTapNoBus = errors.New("tap: the bus is not connected")
@@ -23,6 +28,10 @@ var errTapNoBus = errors.New("tap: the bus is not connected")
 func (m *Manager) SetTapConfig(cfg tap.Config) {
 	taps := tap.NewRack(m.rackName, cfg, m.publishTap)
 	taps.SetNames(m.hopNames)
+	m.closeKeeper()
+	keeper := tap.NewKeeper(m.sendKept(), m.tapRecordsLost)
+	taps.KeepWith(keeper.Add)
+	m.keeper.Store(keeper)
 	m.taps.Store(taps)
 	m.bindTaps()
 }
@@ -52,8 +61,84 @@ func (m *Manager) hopNames(gearID, portID uuid.UUID) (gear, port string) {
 	return gear, ""
 }
 
-// publishTap sends one record on core NATS. A record that finds no bus is lost:
-// a tap is a view, and nothing waits for it.
+// sendKept returns the sender of the tap records to store. It publishes them
+// to their stream and waits until the stream has them. The connection the bus
+// has now is asked for each time: the bus can be replaced.
+func (m *Manager) sendKept() tap.KeptSender {
+	var (
+		of *nats.Conn
+		js jetstream.JetStream
+	)
+	return func(ctx context.Context, records []tap.Kept) (int, error) {
+		conn, ok := m.bus.Core().(*nats.Conn)
+		// A connection that is away would hold the records in its buffer too.
+		if !ok || conn == nil || !conn.IsConnected() {
+			return 0, errTapNoBus
+		}
+		if conn != of {
+			var err error
+			if js, err = jetstream.New(conn); err != nil {
+				return 0, err
+			}
+			of = conn
+		}
+		var (
+			acks    []jetstream.PubAckFuture
+			errSend error
+		)
+		for _, r := range records {
+			ack, err := js.PublishAsync(r.Subject, r.Data, jetstream.WithMsgID(r.ID.String()))
+			if err != nil {
+				errSend = err
+				break
+			}
+			acks = append(acks, ack)
+		}
+		for i, ack := range acks {
+			select {
+			case <-ack.Ok():
+			case err := <-ack.Err():
+				return i, keptError(err)
+			case <-ctx.Done():
+				return i, ctx.Err()
+			}
+		}
+		return len(acks), keptError(errSend)
+	}
+}
+
+func keptError(err error) error {
+	switch {
+	case errors.Is(err, nats.ErrMaxPayload):
+		return fmt.Errorf("%w: %w", tap.ErrRecordTooLarge, err)
+	case errors.Is(err, jetstream.ErrNoStreamResponse), errors.Is(err, nats.ErrNoResponders):
+		return fmt.Errorf("%w: %w", tap.ErrNoStore, err)
+	}
+	return err
+}
+
+func (m *Manager) tapRecordsLost(n, total int, why error) {
+	if tm := telemetry.GetMetrics(); tm != nil && tm.TapRecordsLost != nil {
+		tm.TapRecordsLost.Add(context.Background(), int64(n))
+	}
+	m.logger().Warn("Tap records were not stored. The messages they copy are not affected",
+		"records", n, "since_start", total, "error", why)
+}
+
+// closeKeeper sends the tap records that wait, for a short while.
+func (m *Manager) closeKeeper() {
+	if k := m.keeper.Swap(nil); k != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), keeperCloseWait)
+		defer cancel()
+		k.Close(ctx)
+	}
+}
+
+// keeperCloseWait bounds how long a Rack that stops still sends tap records.
+const keeperCloseWait = 3 * time.Second
+
+// publishTap sends one live record on core NATS. A record that finds no bus is
+// lost: a live tap is a view, and nothing waits for it.
 func (m *Manager) publishTap(subject string, data []byte) error {
 	conn, ok := m.bus.Core().(*nats.Conn)
 	if !ok || conn == nil {

@@ -142,6 +142,10 @@ const (
 	LaneGuaranteed = "guaranteed"
 )
 
+// MaxRetryWait bounds the retry_wait of a wire. Its last retry waits eight
+// times as long.
+const MaxRetryWait = 30 * time.Second
+
 // WireSpec defines a connection between ports.
 type WireSpec struct {
 	ID   uuid.UUID `json:"id,omitempty" yaml:"id,omitempty"` // Assigned by Registry/Mixer
@@ -150,6 +154,10 @@ type WireSpec struct {
 	// Lane is "hot", "guaranteed" or empty. Empty means hot inside one Rack and
 	// guaranteed between Racks.
 	Lane string `json:"lane,omitempty" yaml:"lane,omitempty" example:"guaranteed"`
+	// RetryWait is how long the bus waits before it delivers a message again
+	// whose gear failed, on a guaranteed wire. It doubles with each delivery, up
+	// to the fifth and last. Empty delivers it again at once.
+	RetryWait string `json:"retry_wait,omitempty" yaml:"retry_wait,omitempty" example:"1s"`
 	// Labels are free metadata. The runtime ignores them and the topology
 	// views show them.
 	Labels map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
@@ -277,6 +285,15 @@ func (s *Scenario) Validate() error {
 			srcRack, dstRack := firstNonEmpty(fromRack, deployTarget[fromGear]), firstNonEmpty(toRack, deployTarget[toGear])
 			if srcRack != "" && dstRack != "" && srcRack != dstRack {
 				return fmt.Errorf("wire %q -> %q: a hot wire stays inside one Rack, and this one runs from %q to %q", w.From, w.To, srcRack, dstRack)
+			}
+		}
+		if w.RetryWait != "" {
+			if d, err := time.ParseDuration(w.RetryWait); err != nil || d <= 0 || d > MaxRetryWait {
+				return fmt.Errorf("wire %q -> %q: retry_wait must be a positive duration of at most %s, got %q", w.From, w.To, MaxRetryWait, w.RetryWait)
+			}
+			srcRack, dstRack := firstNonEmpty(fromRack, deployTarget[fromGear]), firstNonEmpty(toRack, deployTarget[toGear])
+			if w.Lane == LaneHot || (w.Lane == "" && srcRack == dstRack) {
+				return fmt.Errorf("wire %q -> %q: retry_wait needs the guaranteed lane, a hot wire delivers a message once", w.From, w.To)
 			}
 		}
 		if fromRack != "" && !rackNames[fromRack] && !groups[fromRack] {
