@@ -103,13 +103,13 @@ func (k *natsKV) Follow(ctx context.Context, bucket string, handler func(KVRecor
 		FilterSubject:     prefix + ">",
 		AckPolicy:         jetstream.AckNonePolicy,
 		InactiveThreshold: n.inactiveThreshold,
-	}, n.retryWait, n.opTimeout, func(msg jetstream.Msg) bool {
+	}, n.retryWait, n.opTimeout, func(msg jetstream.Msg) result {
 		rec := KVRecord{Key: strings.TrimPrefix(msg.Subject(), prefix), Value: msg.Data(), Op: recordOp(msg.Headers())}
 		if md, err := msg.Metadata(); err == nil {
 			rec.Revision = md.Sequence.Stream
 		}
 		handler(rec)
-		return true
+		return settled
 	})
 	live.maxMissed = n.missedHeartbeats
 	live.keep = n.keepConsumers

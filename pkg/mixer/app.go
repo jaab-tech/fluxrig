@@ -261,6 +261,7 @@ func (a *App) Run(ctx context.Context) error {
 		StoreCipher:      a.cfg.Snake.StoreCipher,
 		StreamMaxAge:     streamMaxAge,
 		StreamMaxBytes:   a.cfg.Snake.StreamMaxBytes,
+		MaxMessageSize:   a.cfg.Mixer.MaxPayloadSize,
 		KVMaxBytes:       a.cfg.Snake.KVMaxBytes,
 		KVMaxValueSize:   a.cfg.Snake.KVMaxValueSize,
 		KVTTL:            kvTTL,
@@ -516,10 +517,10 @@ func (a *App) Run(ctx context.Context) error {
 		Durable:           true,
 		BusinessStream:    a.cfg.Snake.StreamName,
 		BusinessSubjects:  msgSubjects,
-		BusinessMaxAge:    "24h",
 		TelemetryStream:   a.cfg.Telemetry.StreamName,
 		TelemetrySubjects: telemetrySubjects,
-		TelemetryMaxAge:   "24h",
+		MaxAge:            streamMaxAge,
+		MaxBytes:          a.cfg.Snake.StreamMaxBytes,
 		Replicas:          a.cfg.Snake.Replicas,
 		QueueGroup:        queueGroup,
 		AckWait:           ackWait(&a.cfg.Snake),
@@ -1145,7 +1146,7 @@ func (a *App) startTelemetryStore(ctx context.Context, b *bus.NatsBus, store *du
 			a.log.Warn("telemetry is kept on each Mixer's disk: with several Mixers each one has a copy of its own, which misses what arrived while it was down",
 				"setting", "observability.storage.type")
 		}
-		sink := ingest.NewTelemetrySink(b, store, subject, a.cfg.Store.Dir, flushInterval, mCache)
+		sink := ingest.NewTelemetrySink(b, store, subject, a.cfg.Store.Dir, flushInterval, mCache).KeepPlace(a.cfg.Base.Name)
 		if err := sink.Start(ctx); err != nil {
 			return func() {}, err
 		}

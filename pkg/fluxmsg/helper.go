@@ -97,52 +97,25 @@ func (m *FluxMsg) Set(key string, val any) error {
 	return nil
 }
 
-// Get retrieves a value using dot notation
+// Get retrieves a value using dot notation. It allocates nothing: a codec calls
+// it for each field a message can have.
 func (m *FluxMsg) Get(key string) (any, bool) {
-	parts := strings.Split(key, ".")
 	var current any = m.Data
-
-	for i := 0; i < len(parts)-1; i++ {
-		part := parts[i]
+	for {
+		part, rest, more := strings.Cut(key, ".")
+		var next any
+		var ok bool
 		switch v := current.(type) {
 		case map[string]any:
-			next, ok := v[part]
-			if !ok {
-				return nil, false
-			}
-			switch next.(type) {
-			case map[string]any, map[any]any:
-				current = next
-			default:
-				return nil, false
-			}
+			next, ok = v[part]
 		case map[any]any:
-			next, ok := v[part]
-			if !ok {
-				return nil, false
-			}
-			switch next.(type) {
-			case map[string]any, map[any]any:
-				current = next
-			default:
-				return nil, false
-			}
-		default:
-			return nil, false
+			next, ok = v[part]
 		}
+		if !more || !ok {
+			return next, ok
+		}
+		current, key = next, rest
 	}
-
-	part := parts[len(parts)-1]
-	switch v := current.(type) {
-	case map[string]any:
-		val, ok := v[part]
-		return val, ok
-	case map[any]any:
-		val, ok := v[part]
-		return val, ok
-	}
-
-	return nil, false
 }
 
 // GetString helper

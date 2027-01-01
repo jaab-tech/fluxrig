@@ -19,6 +19,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
@@ -76,6 +77,7 @@ type Manager struct {
 	// taps copy the messages of a gear while somebody looks (rack.tap). tapSub
 	// answers the tap requests; tapMu guards it across bus replacements.
 	taps   atomic.Pointer[tap.Rack]
+	keeper atomic.Pointer[tap.Keeper] // sends the tap records to store
 	tapMu  sync.Mutex
 	tapSub *nats.Subscription
 
@@ -402,6 +404,7 @@ func (m *Manager) publishPort(ctx context.Context, gearName, port string, msg *f
 	delivered, lerr := m.lane.publish(emitCtx, subject, msg)
 	if lerr != nil {
 		m.logger().Error("emit failed", "gear", gearName, "port", port, "error", lerr)
+		span.SetStatus(codes.Error, "")
 		if tm := telemetry.GetMetrics(); tm != nil {
 			tm.GearErrors.Add(context.Background(), 1,
 				metric.WithAttributes(attribute.String("gear", gearName)))
@@ -437,6 +440,22 @@ func (m *Manager) publishPort(ctx context.Context, gearName, port string, msg *f
 			if tm := telemetry.GetMetrics(); tm != nil {
 				tm.GearErrors.Add(context.Background(), 1,
 					metric.WithAttributes(attribute.String("gear", gearName)))
+			}
+			return fmt.Errorf("emit %s.%s: %w", gearName, port, perr)
+		}
+		if errors.Is(perr, bus.ErrInvalidMessage) {
+			// The bus never takes this message, so it is not parked. When a
+			// gear of this Rack has it already the emission stands: a gear
+			// that sends it again would only repeat it there.
+			m.logger().Error("the bus cannot take this message, the gears of other Racks and guaranteed wires do not get it",
+				"gear", gearName, "port", port, "flux_id", msg.FluxID.String(), "local_gears", delivered, "error", perr)
+			span.SetStatus(codes.Error, "")
+			if tm := telemetry.GetMetrics(); tm != nil {
+				tm.GearErrors.Add(context.Background(), 1,
+					metric.WithAttributes(attribute.String("gear", gearName)))
+			}
+			if delivered > 0 {
+				return nil
 			}
 			return fmt.Errorf("emit %s.%s: %w", gearName, port, perr)
 		}
@@ -889,7 +908,15 @@ func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, ac
 			m.hotWires[consumer] = hot
 		}
 
+		var retryWait time.Duration // zero retries at once
+		if wire.RetryWait != "" {
+			if retryWait, err = time.ParseDuration(wire.RetryWait); err != nil {
+				return fmt.Errorf("wire %s->%s: retry_wait: %w", wire.From, wire.To, err)
+			}
+		}
+
 		handler := func(ctx context.Context, msg *fluxmsg.FluxMsg) error {
+			bus.SetRetryWait(ctx, retryWait)
 			if msg == nil {
 				m.logger().Error("Subscribe Handler Triggered with nil msg", "subject", subject)
 				return nil
@@ -941,6 +968,12 @@ func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, ac
 	m.mu.Lock()
 	locked = true
 
+	// 5. Open the taps, before the gears: one that produces messages does so
+	// from its start. An open tap follows its gear into the new scenario, or
+	// closes with it, and the scenario's own taps open.
+	m.taps.Load().Rebind(m.tappableLocked)
+	m.applyScenarioTapsLocked(sc)
+
 	// 6. Start Gears
 	// A gear an operator resumes or restarts later starts with the same context.
 	m.runCtx = ctx
@@ -950,11 +983,6 @@ func (m *Manager) ApplyScenarioAt(ctx context.Context, sc *registry.Scenario, ac
 		}
 		m.logger().Info("gear started", "name", name)
 	}
-
-	// An open tap follows its gear into the new scenario, or closes with it,
-	// and the scenario's own taps open.
-	m.taps.Load().Rebind(m.tappableLocked)
-	m.applyScenarioTapsLocked(sc)
 
 	// What the wires received before the gears ran goes to them now.
 	gate.release()
@@ -1059,7 +1087,10 @@ func (m *Manager) processor(toGear, inPort string, portID uuid.UUID, isPorted bo
 		}
 
 		if pErr != nil {
-			m.logger().Error("processing failed", "gear", toGear, "error", pErr)
+			m.logger().Error("processing failed", "gear", toGear, "flux_id", msg.FluxID.String(), "error", pErr)
+			// The status alone: the text of the error is in the log line,
+			// and flux_id is on both.
+			span.SetStatus(codes.Error, "")
 			return pErr
 		}
 
@@ -1083,8 +1114,10 @@ func (m *Manager) Shutdown() {
 	m.closeOnce.Do(func() { close(m.closing) })
 	m.unbindTaps()
 	m.unbindGearCtl()
-	m.taps.Load().CloseAll()
+	// The taps copy what the gears still finish, so they close after them.
 	m.stopAll()
+	m.taps.Load().CloseAll()
+	m.closeKeeper()
 	// A shutdown with a live bus and a non-empty outbox gets one bounded
 	// drain attempt; with no bus there is nowhere to send, so the count of
 	// what is dropped is logged and the process exits with it on record.

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
 
@@ -68,6 +69,9 @@ func (s *durableStubJS) CreateOrUpdateConsumer(ctx context.Context, _ string, cf
 }
 
 func okHandler(context.Context, *fluxmsg.FluxMsg) error { return nil }
+
+// Conn is a connection with no server: its largest message is unknown.
+func (s *durableStubJS) Conn() *nats.Conn { return &nats.Conn{} }
 
 // A durable consumer keeps its replica count for life: creating one without
 // a count during an election leaves it a single replica on one server, and

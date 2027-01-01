@@ -194,14 +194,27 @@ type SnakeConfig struct {
 
 // TelemetryConfig configures self-reporting metrics and logs.
 type TelemetryConfig struct {
-	ServiceName    string        `koanf:"service_name"`
-	BatchInterval  string        `koanf:"batch_interval"`
-	BaseSubject    string        `koanf:"base_subject"`
-	MaxBatchSize   int           `koanf:"max_batch_size"`
-	StreamName     string        `koanf:"stream_name"`
-	StreamSubjects []string      `koanf:"stream_subjects"`
-	Disabled       bool          `koanf:"disabled"` // Master switch to disable all telemetry
-	Metrics        MetricsConfig `koanf:"metrics"`
+	ServiceName   string `koanf:"service_name"`
+	BatchInterval string `koanf:"batch_interval"`
+	BaseSubject   string `koanf:"base_subject"`
+	MaxBatchSize  int    `koanf:"max_batch_size"`
+	// TraceSampleRatio is the share of the traces a Rack starts that it
+	// records, from 0 (none) to 1 (all). Metrics count every message whatever
+	// it is. Rack-side only.
+	TraceSampleRatio float64       `koanf:"trace_sample_ratio" example:"1"`
+	StreamName       string        `koanf:"stream_name"`
+	StreamSubjects   []string      `koanf:"stream_subjects"`
+	Disabled         bool          `koanf:"disabled"` // Master switch to disable all telemetry
+	Metrics          MetricsConfig `koanf:"metrics"`
+}
+
+// validateTraceSampleRatio refuses a share that is not between none and all,
+// such as a percentage.
+func (t TelemetryConfig) validateTraceSampleRatio() error {
+	if r := t.TraceSampleRatio; !(r >= 0 && r <= 1) { // also refuses NaN
+		return fmt.Errorf("telemetry.trace_sample_ratio must be between 0 and 1, got %v (0.1 traces 10%%)", r)
+	}
+	return nil
 }
 
 // MetricsConfig toggles specific telemetry groups.

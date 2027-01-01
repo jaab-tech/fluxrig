@@ -103,8 +103,11 @@ func (l *localLane) handlerStopWait() time.Duration {
 	return l.unsubscribeWait
 }
 
+// laneItem is one message for one subscriber: its own copy of it, or the
+// encoded message when it holds something CopyAsDecoded does not cover.
 type laneItem struct {
 	ctx  context.Context
+	msg  *fluxmsg.FluxMsg
 	data []byte
 }
 
@@ -202,13 +205,16 @@ func (s *laneSub) run() {
 	}
 }
 
-// deliver decodes the message into a copy of its own and hands it to the handler. A
-// handler that panics does not take the subscription down with it.
+// deliver hands the subscriber's copy of the message to the handler. A handler that
+// panics does not take the subscription down with it.
 func (s *laneSub) deliver(item laneItem) {
-	var msg fluxmsg.FluxMsg
-	if err := cbor.Unmarshal(item.data, &msg); err != nil {
-		s.lane.log().Error("hot lane: discarding undecodable message", "subject", s.subject, "bytes", len(item.data), "error", err)
-		return
+	msg := item.msg
+	if msg == nil {
+		msg = &fluxmsg.FluxMsg{}
+		if err := cbor.Unmarshal(item.data, msg); err != nil {
+			s.lane.log().Error("hot lane: discarding undecodable message", "subject", s.subject, "bytes", len(item.data), "error", err)
+			return
+		}
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -218,14 +224,15 @@ func (s *laneSub) deliver(item laneItem) {
 	// The hot lane has no redelivery: a message is handed to the handler at most
 	// once, so unlike the bus's guaranteed lanes there is nothing to Nak here.
 	// Logging is the only way this failure would otherwise be seen.
-	if err := s.handler(item.ctx, &msg); err != nil {
+	if err := s.handler(item.ctx, msg); err != nil {
 		s.lane.log().Error("hot lane: handler failed", "subject", s.subject, "error", err)
 	}
 }
 
 // publish delivers msg to every subscriber of subject and reports how many there
-// were. It validates and encodes the message once, exactly as a publish to the bus
-// would, so a message the bus would refuse is refused here as well.
+// were. It validates the message as a publish to the bus does, and each subscriber
+// gets the types it would get from the bus. The copies are made here, before the
+// emitter can change the message.
 func (l *localLane) publish(ctx context.Context, subject string, msg *fluxmsg.FluxMsg) (int, error) {
 	l.mu.RLock()
 	targets := append([]*laneSub(nil), l.subs[subject]...)
@@ -238,9 +245,20 @@ func (l *localLane) publish(ctx context.Context, subject string, msg *fluxmsg.Fl
 	if err := msg.Validate(); err != nil {
 		return 0, fmt.Errorf("fluxmsg validation failed: %w", err)
 	}
-	data, err := cbor.Marshal(msg)
-	if err != nil {
-		return 0, fmt.Errorf("hot lane: encode: %w", err)
+	items := make([]laneItem, len(targets))
+	for i := range items {
+		c, ok := msg.CopyAsDecoded()
+		if !ok {
+			data, err := cbor.Marshal(msg)
+			if err != nil {
+				return 0, fmt.Errorf("hot lane: encode: %w", err)
+			}
+			for j := range items {
+				items[j] = laneItem{data: data}
+			}
+			break
+		}
+		items[i].msg = c
 	}
 
 	// The handler runs after the emitter has moved on, so it must not be cancelled
@@ -253,8 +271,9 @@ func (l *localLane) publish(ctx context.Context, subject string, msg *fluxmsg.Fl
 	// tried, so the emitter learns delivery was incomplete.
 	delivered := 0
 	var firstErr error
-	for _, s := range targets {
-		if err := s.enqueue(ctx, laneItem{ctx: itemCtx, data: data}, timeout); err != nil {
+	for i, s := range targets {
+		items[i].ctx = itemCtx
+		if err := s.enqueue(ctx, items[i], timeout); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}

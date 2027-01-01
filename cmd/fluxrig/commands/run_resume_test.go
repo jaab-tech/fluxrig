@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/jaab-tech/fluxrig/pkg/bus"
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
 	rt "github.com/jaab-tech/fluxrig/pkg/runtime"
@@ -54,7 +55,8 @@ func TestResumeLocalScenario_AppliesTheSavedCopy(t *testing.T) {
 
 	got := resumeLocalScenario(context.Background(), slog.Default(), store, applier, id, "rack-1", false, false)
 
-	assert.Equal(t, []byte(savedScenarioYAML), got, "the caller compares this with what the Mixer sends")
+	require.NotNil(t, got)
+	assert.Equal(t, []byte(savedScenarioYAML), got.Scenario, "the caller compares this with what the Mixer sends")
 	require.Len(t, applier.applied, 1)
 	assert.Equal(t, "payment-flow", applier.applied[0].Meta.Name)
 }
@@ -250,4 +252,74 @@ func TestScenarioSession_ActivationIsAppliedOnce(t *testing.T) {
 		"nor does the push of a Rack that reconnects")
 	assert.False(t, s.keepsGears(&fluxmsg.ScenarioPayload{Scenario: []byte(savedScenarioYAML), Timestamp: 4, Reapply: true}),
 		"a new activation does")
+}
+
+// A Rack that enrolls while the Mixer activates a scenario gets that activation
+// twice: the push of its enrollment and the push of the activation, in either
+// order. The gears start once. A restart 30 ms after the start closed the
+// connections of the other Racks and lost what was on them.
+func TestScenarioSession_OneActivationStartsTheGearsOnce(t *testing.T) {
+	const activatedAt, later = int64(1767196212537000000), int64(1767196300000000000)
+	enrollment := &fluxmsg.ScenarioPayload{Scenario: []byte(savedScenarioYAML), Timestamp: 1, ActivatedAt: activatedAt}
+	activation := &fluxmsg.ScenarioPayload{Scenario: []byte(savedScenarioYAML), Timestamp: 2, ActivatedAt: activatedAt, Reapply: true}
+
+	s := &scenarioSession{}
+	s.applied(slog.Default(), enrollment)
+	assert.True(t, s.keepsGears(activation), "the enrollment push came first")
+
+	s = &scenarioSession{}
+	s.applied(slog.Default(), activation)
+	assert.True(t, s.keepsGears(enrollment), "the activation came first")
+
+	assert.False(t, s.keepsGears(&fluxmsg.ScenarioPayload{Scenario: []byte(savedScenarioYAML), Timestamp: 3, ActivatedAt: later, Reapply: true}),
+		"the next activation restarts the gears")
+}
+
+// Two activations of one scenario in the same second are two restarts: the
+// Timestamp of a push has whole seconds, and does not tell them apart.
+func TestScenarioSession_ActivationsInOneSecondAreTwo(t *testing.T) {
+	const second, first, next = int64(1767196212), int64(1767196212100000000), int64(1767196212300000000)
+	s := &scenarioSession{}
+	s.applied(slog.Default(), &fluxmsg.ScenarioPayload{Scenario: []byte(savedScenarioYAML), Timestamp: second, ActivatedAt: first, Reapply: true})
+	assert.False(t, s.keepsGears(&fluxmsg.ScenarioPayload{Scenario: []byte(savedScenarioYAML), Timestamp: second, ActivatedAt: next, Reapply: true}))
+	assert.True(t, s.keepsGears(&fluxmsg.ScenarioPayload{Scenario: []byte(savedScenarioYAML), Timestamp: second, ActivatedAt: first, Reapply: true}))
+}
+
+// Gears started from the local copy are the gears of its activation: the push
+// of that activation does not start them again, the next activation does.
+func TestScenarioSession_ResumedGearsKeepTheirActivation(t *testing.T) {
+	const activatedAt, later = int64(1767196212537000000), int64(1767196300000000000)
+	id := uuid.New()
+	store := rt.NewLocalScenarioStore(filepath.Join(t.TempDir(), "scenario.flux"))
+	require.NoError(t, store.Save(&fluxmsg.ScenarioPayload{
+		Version: "1.2.0", Name: "payment-flow", RackName: "rack-1", MachineID: id,
+		Scenario: []byte(savedScenarioYAML), Timestamp: 1, ActivatedAt: activatedAt,
+	}))
+	s := sessionWith(t, store)
+	require.True(t, s.resume(context.Background(), slog.Default(), &fakeApplier{}, id, "rack-1"))
+
+	push := func(at int64) *fluxmsg.ScenarioPayload {
+		return &fluxmsg.ScenarioPayload{Scenario: []byte(savedScenarioYAML), Timestamp: 2, ActivatedAt: at, Reapply: true}
+	}
+	require.True(t, s.consumeResumed([]byte(savedScenarioYAML)))
+	assert.True(t, s.keepsGears(push(activatedAt)))
+	assert.False(t, s.keepsGears(push(later)))
+}
+
+// A push the Rack did not confirm can come again after a newer one. The place
+// in the stream tells them apart, not the clock of the Mixer that sent them.
+func TestScenarioSession_AnOldPushDoesNotComeBack(t *testing.T) {
+	at := time.Unix(1000, 0)
+	s := &scenarioSession{}
+	assert.False(t, s.superseded(bus.Delivery{Seq: 5, Stored: at}), "nothing accepted yet")
+
+	s.accepted(bus.Delivery{Seq: 9, Stored: at.Add(time.Second)})
+	assert.True(t, s.superseded(bus.Delivery{Seq: 5, Stored: at}), "older")
+	assert.False(t, s.superseded(bus.Delivery{Seq: 9, Stored: at.Add(time.Second)}), "a copy of the same push is for keepsGears")
+	assert.False(t, s.superseded(bus.Delivery{Seq: 10, Stored: at.Add(time.Second)}), "newer, whatever activation it names")
+	assert.False(t, s.superseded(bus.Delivery{Seq: 1, Stored: at.Add(time.Minute)}), "newer, in a stream that was created again")
+	assert.False(t, s.superseded(bus.Delivery{}), "a bus that knows no place")
+
+	s.accepted(bus.Delivery{Seq: 1, Stored: at.Add(time.Minute)})
+	assert.False(t, s.superseded(bus.Delivery{Seq: 2, Stored: at.Add(time.Minute)}))
 }

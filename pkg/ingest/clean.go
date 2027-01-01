@@ -8,13 +8,17 @@ import "fmt"
 func cleanMap(m interface{}) interface{} {
 	switch v := m.(type) {
 	case map[interface{}]interface{}:
-		res := make(map[string]interface{})
+		res := make(map[string]interface{}, len(v))
 		for k, val := range v {
-			res[fmt.Sprint(k)] = cleanMap(val)
+			name, ok := k.(string)
+			if !ok {
+				name = fmt.Sprint(k)
+			}
+			res[name] = cleanMap(val)
 		}
 		return res
 	case map[string]interface{}:
-		res := make(map[string]interface{})
+		res := make(map[string]interface{}, len(v))
 		for k, val := range v {
 			res[k] = cleanMap(val)
 		}

@@ -11,8 +11,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
 	"github.com/jaab-tech/fluxrig/pkg/registry"
@@ -146,4 +150,28 @@ func TestManager_CountsTheErrorsOfAWire(t *testing.T) {
 
 	assert.Equal(t, entityPoint{id: sc.Wires[0].ID.String(), value: 2}, pointsOf(t, reader, "flux.wire.errors")["src.out->dst.in"])
 	assert.Equal(t, int64(2), pointsOf(t, reader, "flux.wire.messages_received")["src.out->dst.in"].value)
+}
+
+// The span of a message its gear refused is an error; the others are not.
+func TestManager_MarksTheSpanOfAFailedMessage(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+
+	mgr, src, _ := newLaneManager(t, &deadBus{}, "rack-a")
+	defer mgr.Shutdown()
+	mgr.factory.Register("test_failing", func() sdk.NativeGear { return &failingGear{} })
+	sc := identified()
+	sc.Gears[1].Type = "test_failing"
+	require.NoError(t, mgr.ApplyScenario(context.Background(), sc))
+	emit := <-src.emit
+	emit(cardMessage())
+	require.NoError(t, mgr.lane.quiesce(context.Background()))
+
+	got := map[string]codes.Code{}
+	for _, s := range recorder.Ended() {
+		got[s.Name()] = s.Status().Code
+	}
+	assert.Equal(t, map[string]codes.Code{"gear_output src": codes.Unset, "gear_process dst": codes.Error}, got)
 }

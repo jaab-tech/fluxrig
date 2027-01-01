@@ -325,15 +325,18 @@ func Init(ctx context.Context, cfg Config, b bus.Bus, logBuffer *BufferHandler, 
 	}
 
 	dualIDProcessor := NewDualIDSpanProcessor()
-	batchSpanProcessor := sdktrace.NewBatchSpanProcessor(spanExporter,
+	unsent := &unsentSpans{waiting: int64(spanQueueSize + cfg.MaxBatchSize)}
+	batchSpanProcessor := sdktrace.NewBatchSpanProcessor(unsent.watch(spanExporter),
+		sdktrace.WithMaxQueueSize(spanQueueSize),
 		sdktrace.WithBatchTimeout(batchInterval),
 		sdktrace.WithMaxExportBatchSize(cfg.MaxBatchSize),
 	)
 
 	tp := sdktrace.NewTracerProvider(
 		sdktrace.WithResource(res),
-		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSampler(traceSampler(cfg.TraceSampleRatio)),
 		sdktrace.WithSpanProcessor(dualIDProcessor),
+		sdktrace.WithSpanProcessor(unsent), // before the queue, so it counts a span first
 		sdktrace.WithSpanProcessor(batchSpanProcessor),
 	)
 	otel.SetTracerProvider(tp)
@@ -347,6 +350,10 @@ func Init(ctx context.Context, cfg Config, b bus.Bus, logBuffer *BufferHandler, 
 	)
 	otel.SetMeterProvider(mp)
 	currentMP = mp
+
+	// Without a handler the library prints the bare error text ("context
+	// deadline exceeded"), which does not say what failed.
+	otel.SetErrorHandler(&exportErrorLog{})
 
 	// Propagators
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(

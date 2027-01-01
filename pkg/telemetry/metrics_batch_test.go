@@ -147,3 +147,35 @@ func TestMetricsCache_SetGaugesIsAllOrNothing(t *testing.T) {
 	default:
 	}
 }
+
+// Each point says what its value means: a counter is what was counted since
+// the point before, a balance and a gauge are the value at that time.
+func TestMetricExporter_SendsTypeAndUnit(t *testing.T) {
+	mockBus := bus.NewMockBus()
+	gen, _ := idgen.New(uuid.New())
+	writer := telemetry.NewNatsWriter(mockBus, uuid.New(), "rack-a", "flux.telemetry", gen, 0)
+	one := []metricdata.DataPoint[int64]{{Value: 1}}
+	rm := &metricdata.ResourceMetrics{ScopeMetrics: []metricdata.ScopeMetrics{{Metrics: []metricdata.Metrics{
+		{Name: "counted", Unit: "{message}", Data: metricdata.Sum[int64]{DataPoints: one, Temporality: metricdata.DeltaTemporality, IsMonotonic: true}},
+		{Name: "balance", Data: metricdata.Sum[int64]{DataPoints: one, Temporality: metricdata.CumulativeTemporality}},
+		{Name: "level", Data: metricdata.Gauge[int64]{DataPoints: one}},
+		{Name: "took", Unit: "ms", Data: metricdata.Histogram[float64]{DataPoints: []metricdata.HistogramDataPoint[float64]{{Count: 1, Sum: 2}}, Temporality: metricdata.DeltaTemporality}},
+	}}}}
+	if err := telemetry.NewMetricExporter(writer, 0).Export(context.Background(), rm); err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	got := map[string]string{}
+	for _, item := range mockBus.GetMessages("flux.telemetry.rack-a.metrics")[0].Data["batch"].([]any) {
+		p := item.(map[string]interface{})
+		got[p["name"].(string)] = fmt.Sprintf("%v %v", p["type"], p["unit"])
+	}
+	want := map[string]string{
+		"counted": "counter {message}", "balance": "gauge ", "level": "gauge ",
+		"took.sum": "counter ms", "took.count": "counter ms",
+	}
+	for name, w := range want {
+		if got[name] != w {
+			t.Errorf("%s = %q, want %q", name, got[name], w)
+		}
+	}
+}

@@ -161,6 +161,32 @@ func laneScenario(lane, fromDeploy, toDeploy string) *Scenario {
 	}
 }
 
+func TestScenario_WireRetryWait(t *testing.T) {
+	cases := []struct {
+		name, lane, to, wait, wantErr string
+	}{
+		{"guaranteed inside a rack", LaneGuaranteed, "rack-a", "1s", ""},
+		{"between racks", "", "rack-b", "250ms", ""},
+		{"a hot wire is refused", LaneHot, "rack-a", "1s", "needs the guaranteed lane"},
+		{"a wire that is hot by default is refused", "", "rack-a", "1s", "needs the guaranteed lane"},
+		{"no unit", "", "rack-b", "1", "must be a positive duration"},
+		{"negative", "", "rack-b", "-1s", "must be a positive duration"},
+		{"too long", "", "rack-b", "1m", "at most 30s"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := laneScenario(tc.lane, "rack-a", tc.to)
+			sc.Wires[0].RetryWait = tc.wait
+			err := sc.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
 func TestScenario_WireLane(t *testing.T) {
 	cases := []struct {
 		name    string

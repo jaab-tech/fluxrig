@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
+	"github.com/jaab-tech/fluxrig/pkg/utils"
 )
 
 // Query is a search of the stored records. An empty field does not filter.
@@ -87,8 +90,8 @@ func sqlList(paths []string) string {
 // Query returns the stored records that match q and have not expired at now,
 // and how many match before the limit and the offset.
 func (f *Files) Query(ctx context.Context, q Query, now time.Time) ([]Row, int64, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.reading.RLock()
+	defer f.reading.RUnlock()
 	files, err := f.files(q.Rack, q.Gear, q.Port, q.From, q.To, now)
 	if err != nil || len(files) == 0 {
 		return nil, 0, err
@@ -97,7 +100,7 @@ func (f *Files) Query(ctx context.Context, q Query, now time.Time) ([]Row, int64
 	src := "read_parquet(" + sqlList(paths(files)) + ")"
 
 	var total int64
-	if err = f.db.QueryRowContext(ctx, "SELECT count(*) FROM "+src+" WHERE "+cond, args...).Scan(&total); err != nil {
+	if err = f.reads.QueryRowContext(ctx, "SELECT count(*) FROM "+src+" WHERE "+cond, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("tapstore: count the records: %w", err)
 	}
 	order := "seen_at DESC, msg_id DESC"
@@ -108,28 +111,120 @@ func (f *Files) Query(ctx context.Context, q Query, now time.Time) ([]Row, int64
 	if limit <= 0 {
 		limit = 100
 	}
-	stmt := "SELECT msg_id, request_id, rack, gear, port, dir, seen_at, message, flow, key, round_trip_us, clear, expires_at, record FROM " +
-		src + " WHERE " + cond + " ORDER BY " + order + " LIMIT $limit OFFSET $offset"
-	args = append(args, sql.Named("limit", limit), sql.Named("offset", max(q.Offset, 0)))
-	rs, err := f.db.QueryContext(ctx, stmt, args...)
+	page, err := f.page(ctx, files, "WHERE "+cond+" ORDER BY "+order+" LIMIT $limit OFFSET $offset",
+		append(args, sql.Named("limit", limit), sql.Named("offset", max(q.Offset, 0))))
 	if err != nil {
-		return nil, 0, fmt.Errorf("tapstore: read the records: %w", err)
+		return nil, 0, err
+	}
+	rows, err := f.rowsAt(ctx, page)
+	if err != nil {
+		return nil, 0, err
+	}
+	return rows, total, nil
+}
+
+// place is where a stored record is: its file, and its row in it.
+type place struct {
+	file string
+	row  int64
+}
+
+// page returns where the records of a page are, in its order. It sorts the
+// columns of the order only: with the whole records in it, a sort of some
+// hundred thousand of them took gigabytes of memory to return a hundred.
+func (f *Files) page(ctx context.Context, files []File, rest string, args []any) ([]place, error) {
+	rs, err := f.reads.QueryContext(ctx, "SELECT filename, file_row_number FROM read_parquet("+sqlList(paths(files))+
+		", filename = true, file_row_number = true) "+rest, args...)
+	if err != nil {
+		return nil, fmt.Errorf("tapstore: find the records: %w", err)
 	}
 	defer func() { _ = rs.Close() }()
-	var out []Row
+	var out []place
 	for rs.Next() {
-		var r Row
-		if err = rs.Scan(&r.MsgID, &r.RequestID, &r.Rack, &r.Gear, &r.Port, &r.Dir, &r.At, &r.Message, &r.Flow, &r.Key,
-			&r.RoundTripMicros, &r.Clear, &r.ExpiresAt, &r.Record); err != nil {
-			return nil, 0, fmt.Errorf("tapstore: read a record: %w", err)
+		var p place
+		if err = rs.Scan(&p.file, &p.row); err != nil {
+			return nil, fmt.Errorf("tapstore: find a record: %w", err)
 		}
-		r.At, r.ExpiresAt = r.At.UTC(), r.ExpiresAt.UTC()
-		out = append(out, r)
+		out = append(out, p)
 	}
 	if err = rs.Err(); err != nil {
-		return nil, 0, fmt.Errorf("tapstore: read the records: %w", err)
+		return nil, fmt.Errorf("tapstore: find the records: %w", err)
 	}
-	return out, total, nil
+	return out, nil
+}
+
+// readFiles is how many files one statement of rowsAt reads, which bounds the
+// memory of a page whose records are in many files.
+const readFiles = 16
+
+// rowsAt reads the records at the places of page, in its order.
+func (f *Files) rowsAt(ctx context.Context, page []place) ([]Row, error) {
+	var (
+		out   = make([]Row, len(page))
+		at    = make(map[place]int, len(page))
+		names []string
+		rows  = map[string][]string{}
+		read  int
+	)
+	for i, p := range page {
+		at[p] = i
+		if rows[p.file] == nil {
+			names = append(names, p.file)
+		}
+		rows[p.file] = append(rows[p.file], strconv.FormatInt(p.row, 10))
+	}
+	for part := range slices.Chunk(names, readFiles) {
+		// A statement for each file, with its own rows: one condition over
+		// all the files and rows takes many times as long.
+		stmts := make([]string, len(part))
+		for i, name := range part {
+			stmts[i] = fmt.Sprintf("SELECT %d, file_row_number, msg_id, request_id, rack, gear, port, dir, seen_at, message, flow, key, "+
+				"round_trip_us, clear, expires_at, record FROM read_parquet(%s, file_row_number = true) WHERE file_row_number IN (%s)",
+				i, sqlList([]string{name}), strings.Join(rows[name], ", "))
+		}
+		n, err := f.readInto(ctx, out, at, part, strings.Join(stmts, " UNION ALL "))
+		if err != nil {
+			return nil, err
+		}
+		read += n
+	}
+	if read != len(page) {
+		return nil, fmt.Errorf("tapstore: read %d of the %d records of the page", read, len(page))
+	}
+	return out, nil
+}
+
+// readInto runs stmt, a part of rowsAt over the files of part, and puts each
+// record where at says. It returns how many it read.
+func (f *Files) readInto(ctx context.Context, out []Row, at map[place]int, part []string, stmt string) (int, error) {
+	rs, err := f.reads.QueryContext(ctx, stmt)
+	if err != nil {
+		return 0, fmt.Errorf("tapstore: read the records: %w", err)
+	}
+	defer func() { _ = rs.Close() }()
+	read := 0
+	for rs.Next() {
+		var (
+			r    Row
+			file int
+			row  int64
+		)
+		if err = rs.Scan(&file, &row, &r.MsgID, &r.RequestID, &r.Rack, &r.Gear, &r.Port, &r.Dir, &r.At, &r.Message, &r.Flow, &r.Key,
+			&r.RoundTripMicros, &r.Clear, &r.ExpiresAt, &r.Record); err != nil {
+			return 0, fmt.Errorf("tapstore: read a record: %w", err)
+		}
+		i, ok := at[place{part[file], row}]
+		if !ok {
+			return 0, fmt.Errorf("tapstore: %s has an unexpected row %d", part[file], row)
+		}
+		r.At, r.ExpiresAt = r.At.UTC(), r.ExpiresAt.UTC()
+		out[i] = r
+		read++
+	}
+	if err = rs.Err(); err != nil {
+		return 0, fmt.Errorf("tapstore: read the records: %w", err)
+	}
+	return read, nil
 }
 
 // conditions is the WHERE clause of q, with its arguments.
@@ -172,8 +267,8 @@ func (f *Files) Histogram(ctx context.Context, q Query, width time.Duration, now
 	if width < time.Second {
 		return nil, fmt.Errorf("tapstore: an interval is a second or longer, got %s", width)
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.reading.RLock()
+	defer f.reading.RUnlock()
 	files, err := f.files(q.Rack, q.Gear, q.Port, q.From, q.To, now)
 	if err != nil || len(files) == 0 {
 		return nil, err
@@ -181,7 +276,7 @@ func (f *Files) Histogram(ctx context.Context, q Query, width time.Duration, now
 	cond, args := conditions(q, now)
 	args = append(args, sql.Named("width", int64(width/time.Second)))
 	src := "read_parquet(" + sqlList(paths(files)) + ")"
-	rs, err := f.db.QueryContext(ctx, "SELECT time_bucket(to_seconds($width), seen_at) AS bucket_at, count(*) FROM "+src+
+	rs, err := f.reads.QueryContext(ctx, "SELECT time_bucket(to_seconds($width), seen_at) AS bucket_at, count(*) FROM "+src+
 		" WHERE "+cond+" GROUP BY bucket_at ORDER BY bucket_at", args...)
 	if err != nil {
 		return nil, fmt.Errorf("tapstore: count the records by interval: %w", err)
@@ -211,8 +306,8 @@ type Usage struct {
 
 // Usage returns what the store holds, by port.
 func (f *Files) Usage(ctx context.Context, now time.Time) ([]Usage, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.reading.RLock()
+	defer f.reading.RUnlock()
 	list, err := f.List()
 	if err != nil || len(list) == 0 {
 		return nil, err
@@ -229,7 +324,7 @@ func (f *Files) Usage(ctx context.Context, now time.Time) ([]Usage, error) {
 		u.Files++
 		u.Bytes += file.Bytes
 	}
-	rs, err := f.db.QueryContext(ctx, "SELECT rack, gear, port, count(*), min(seen_at), max(seen_at) FROM read_parquet("+
+	rs, err := f.reads.QueryContext(ctx, "SELECT rack, gear, port, count(*), min(seen_at), max(seen_at) FROM read_parquet("+
 		sqlList(paths(list))+") WHERE expires_at > $now GROUP BY rack, gear, port", sql.Named("now", now.UTC()))
 	if err != nil {
 		return nil, fmt.Errorf("tapstore: count the stored records: %w", err)
@@ -278,8 +373,8 @@ type Purge struct {
 // of Before is written again with the later ones. It returns the rows it
 // removed, expired ones included.
 func (f *Files) Purge(ctx context.Context, p Purge) (int64, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.writing.Lock()
+	defer f.writing.Unlock()
 	files, err := f.files(p.Rack, p.Gear, p.Port, time.Time{}, p.Before, time.Time{})
 	if err != nil {
 		return 0, err
@@ -287,7 +382,7 @@ func (f *Files) Purge(ctx context.Context, p Purge) (int64, error) {
 	var rows int64
 	for _, file := range files {
 		if p.Before.IsZero() || !file.Hour.Add(time.Hour).After(p.Before) {
-			if err = os.Remove(file.Path); err != nil {
+			if err = f.remove(file.Path); err != nil {
 				return rows, fmt.Errorf("tapstore: remove %s: %w", file.Path, err)
 			}
 			rows += file.Rows
@@ -301,6 +396,13 @@ func (f *Files) Purge(ctx context.Context, p Purge) (int64, error) {
 	}
 	f.removeEmptyDirs()
 	return rows, nil
+}
+
+// remove takes one file away, once no search reads it.
+func (f *Files) remove(path string) error {
+	f.reading.Lock()
+	defer f.reading.Unlock()
+	return os.Remove(path)
 }
 
 // cut writes file again without its records seen before before.
@@ -318,20 +420,29 @@ func (f *Files) cut(ctx context.Context, file File, before time.Time) (int64, er
 		return 0, nil
 	}
 	if keep == 0 {
-		if err := os.Remove(file.Path); err != nil {
+		if err := f.remove(file.Path); err != nil {
 			return 0, fmt.Errorf("tapstore: remove %s: %w", file.Path, err)
 		}
 		return file.Rows, nil
 	}
-	name := fmt.Sprintf("%020d_%d_%d.parquet", file.First, keep, expires.Time.Unix())
+	name := fileName(file.First, keep, expires.Time, file.Last)
 	path := filepath.Join(filepath.Dir(file.Path), name)
 	tmp := path + ".tmp"
 	if _, err := f.db.ExecContext(ctx, "COPY (SELECT * FROM "+src+" WHERE seen_at >= $before ORDER BY seen_at) TO $path (FORMAT 'parquet', COMPRESSION 'zstd')",
 		sql.Named("before", before.UTC()), sql.Named("path", tmp)); err != nil {
 		return 0, fmt.Errorf("tapstore: write %s: %w", name, err)
 	}
+	if err := utils.SyncPaths(tmp); err != nil {
+		_ = os.Remove(tmp)
+		return 0, fmt.Errorf("tapstore: %w", err)
+	}
+	f.reading.Lock()
+	defer f.reading.Unlock()
 	if err := os.Rename(tmp, path); err != nil {
 		return 0, fmt.Errorf("tapstore: place %s: %w", name, err)
+	}
+	if err := utils.SyncPaths(filepath.Dir(path)); err != nil {
+		return 0, fmt.Errorf("tapstore: %w", err)
 	}
 	if path != file.Path {
 		if err := os.Remove(file.Path); err != nil {

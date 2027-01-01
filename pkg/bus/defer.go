@@ -6,6 +6,7 @@ package bus
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // A delivery is settled when its handler returns: acknowledged on nil,
@@ -23,7 +24,20 @@ type deferral struct {
 	finished bool  // done has been called
 	early    bool  // the handler's work finished before the handler returned
 	result   error // outcome reported before the handler returned
+	wait     time.Duration
 	done     func(error)
+}
+
+// SetRetryWait has the delivery that ctx belongs to come again after a pause
+// if it fails, as RetryAfter does for one error. It holds for the error a
+// handler returns and for the one it settles a deferred delivery with. A
+// context without a delivery to settle is left alone.
+func SetRetryWait(ctx context.Context, wait time.Duration) {
+	if d, ok := ctx.Value(deferKey{}).(*deferral); ok {
+		d.mu.Lock()
+		d.wait = wait
+		d.mu.Unlock()
+	}
 }
 
 // Defer takes over the settlement of the delivery that ctx belongs to. The
@@ -63,8 +77,9 @@ func (d *deferral) complete(err error) {
 		return
 	}
 	d.finished = true
+	wait := d.wait
 	d.mu.Unlock()
-	d.done(err)
+	d.done(RetryAfter(err, wait))
 }
 
 // RunDeferrable runs handle with a context in which Defer works, and calls
@@ -86,7 +101,8 @@ func RunDeferrable(ctx context.Context, handle func(context.Context) error, done
 		d.mu.Unlock()
 		return true
 	}
+	wait := d.wait
 	d.mu.Unlock()
-	done(err)
+	done(RetryAfter(err, wait))
 	return false
 }

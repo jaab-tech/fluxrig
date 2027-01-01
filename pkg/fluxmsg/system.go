@@ -184,7 +184,8 @@ type ScenarioPayload struct {
 	// it connects. A Rack applies such a scenario even when its gears
 	// already run it, which restarts them: that is how an operator restarts
 	// a gear that stopped. A Rack applies one activation once, however
-	// often the push is delivered (Timestamp tells them apart).
+	// often the push is delivered (Timestamp and ActivatedAt tell them
+	// apart).
 	Reapply bool `cbor:"reapply,omitempty"`
 
 	// ActivatedAt is when the Mixer activated the scenario, in Unix

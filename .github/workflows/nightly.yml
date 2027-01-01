@@ -168,6 +168,15 @@ jobs:
       - name: Robot hermetic subset
         if: success() || failure()
         run: make test-robot-ci
+      # A steady load for 30 minutes with a restart of the Mixer, then a check of
+      # what it stored and what it cost: the faults that a suite of a few
+      # seconds cannot see. Its directory is in the job's own temporary space,
+      # so the telemetry of a run does not stay on the runner.
+      - name: Soak test
+        if: success() || failure()
+        run: make test-soak
+        env:
+          SOAK_DIR: ${{ runner.temp }}/soak
       # The segment logs stay on the runner, and a red segment that nobody can
       # read proves nothing. The nightly was red for weeks with the reason out
       # of sight. When any step fails, the logs go to the run, where whoever
@@ -177,7 +186,11 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: regression-logs
-          path: /tmp/fluxrig/consolidated_logs_*
+          path: |
+            /tmp/fluxrig/consolidated_logs_*
+            ${{ runner.temp }}/soak/*/report.json
+            ${{ runner.temp }}/soak/*/*/logs
+            ${{ runner.temp }}/soak/*/*/stdout.log
           retention-days: 14
           if-no-files-found: ignore
 

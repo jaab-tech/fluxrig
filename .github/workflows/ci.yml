@@ -71,10 +71,10 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Run Linter
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: v2.16.0
-          args: --timeout=5m
+          args: --timeout=10m
           install-mode: "goinstall"
 
   test:

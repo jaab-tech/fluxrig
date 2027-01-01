@@ -300,13 +300,13 @@ func TestLiveConsumer_ResolvesReplicasForEachConsumer(t *testing.T) {
 	live := newLiveConsumer(js, nil, "flux", "flux-test", jetstream.ConsumerConfig{
 		FilterSubject: "flux.live.replicas",
 		AckPolicy:     jetstream.AckExplicitPolicy,
-	}, 10*time.Millisecond, 5*time.Second, func(msg jetstream.Msg) bool {
+	}, 10*time.Millisecond, 5*time.Second, func(msg jetstream.Msg) result {
 		var m fluxmsg.FluxMsg
 		if cbor.Unmarshal(msg.Data(), &m) == nil {
 			got.add(fmt.Sprint(m.Data["v"]))
 		}
 		_ = msg.Ack()
-		return true
+		return settled
 	})
 	live.replicas = func(context.Context) (int, error) {
 		mu.Lock()
@@ -348,7 +348,7 @@ func TestLiveConsumer_StartStopsWhenTheBusCloses(t *testing.T) {
 	live := newLiveConsumer(js, nil, "flux", "flux-test", jetstream.ConsumerConfig{
 		FilterSubject: "flux.live.closing",
 		AckPolicy:     jetstream.AckExplicitPolicy,
-	}, time.Hour, 5*time.Second, func(jetstream.Msg) bool { return true })
+	}, time.Hour, 5*time.Second, func(jetstream.Msg) result { return settled })
 	live.replicas = func(context.Context) (int, error) { return 0, errors.New("the stream has no leader yet") }
 	live.busClosed = closed
 
@@ -381,9 +381,9 @@ func TestLiveConsumer_KeepLeavesTheConsumer(t *testing.T) {
 			FilterSubject:     "flux.live.keep",
 			AckPolicy:         jetstream.AckExplicitPolicy,
 			InactiveThreshold: time.Minute,
-		}, 10*time.Millisecond, 5*time.Second, func(msg jetstream.Msg) bool {
+		}, 10*time.Millisecond, 5*time.Second, func(msg jetstream.Msg) result {
 			_ = msg.Ack()
-			return true
+			return settled
 		})
 		live.keep = keep
 		require.NoError(t, live.start(1))

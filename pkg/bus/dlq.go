@@ -51,6 +51,23 @@ func deadLetterSubject(prefix, originSubject string) string {
 	return strings.TrimSuffix(prefix, ".") + "." + originSubject
 }
 
+// dlqRetryWait is the first pause before a message comes back whose dead
+// letter write failed. It doubles with each try up to maxRedeliveryWait,
+// so a dead letter stream that is missing does not fill the log.
+const dlqRetryWait = time.Second
+
+// maxRedeliveryWait bounds a pause that doubles with each delivery.
+const maxRedeliveryWait = 5 * time.Minute
+
+// doubled is wait after its first delivery, twice that after the second, and
+// so on, up to limit.
+func doubled(wait time.Duration, deliveries uint64, limit time.Duration) time.Duration {
+	for ; deliveries > 1 && wait < limit; deliveries-- {
+		wait *= 2
+	}
+	return min(wait, limit)
+}
+
 // deliveryCount reads how many times the server has delivered this message.
 // It returns 0 when the metadata is unavailable, which is not treated as
 // exhaustion: a message with no count still gets its redeliveries.

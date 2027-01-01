@@ -89,3 +89,31 @@ func TestNewServer_Idempotency(t *testing.T) {
 	}
 	defer srv2.Shutdown()
 }
+
+// The embedded server takes a message as large as the applications may send,
+// with its envelope, and stores it.
+func TestNewServer_TakesTheLargestMessage(t *testing.T) {
+	const largest = 2 << 20
+	srv, err := snake.NewServer(context.Background(), snake.Config{
+		Port: -1, StoreDir: t.TempDir(), StreamName: "TEST", StreamSubjects: []string{"test.>"}, MaxMessageSize: largest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown()
+	nc, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	if nc.MaxPayload() <= largest {
+		t.Fatalf("the server takes %d bytes, the message alone may have %d", nc.MaxPayload(), largest)
+	}
+	js, err := nc.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = js.Publish("test.a", make([]byte, largest+100_000)); err != nil {
+		t.Fatal(err)
+	}
+}

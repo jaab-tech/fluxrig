@@ -12,7 +12,10 @@ import (
 // Metrics holds the initialized OpenTelemetry instruments for flux.
 type Metrics struct {
 	// Wire Metrics
-	HeartbeatsSent       metric.Int64Counter
+	HeartbeatsSent metric.Int64Counter
+
+	SpansUnsent          metric.Int64Counter
+	TapRecordsLost       metric.Int64Counter
 	WireMessagesSent     metric.Int64Counter
 	WireMessagesReceived metric.Int64Counter
 	WireBytesIn          metric.Int64Counter
@@ -62,6 +65,14 @@ func NewMetrics(meter metric.Meter) (*Metrics, error) {
 	// 1. Rack Metrics
 	if m.HeartbeatsSent, err = meter.Int64Counter("flux.rack.heartbeats_sent", metric.WithDescription("Number of heartbeats sent")); err != nil {
 		return nil, fmt.Errorf("failed to create flux.rack.heartbeats_sent: %w", err)
+	}
+
+	if m.SpansUnsent, err = meter.Int64Counter("flux.telemetry.spans_unsent", metric.WithDescription("Spans that did not get to the bus")); err != nil {
+		return nil, fmt.Errorf("failed to create telemetry.spans_unsent: %w", err)
+	}
+
+	if m.TapRecordsLost, err = meter.Int64Counter("flux.tap.records_lost", metric.WithDescription("Tap records to store that did not get to the bus")); err != nil {
+		return nil, fmt.Errorf("failed to create tap.records_lost: %w", err)
 	}
 
 	// 2. Wire Metrics

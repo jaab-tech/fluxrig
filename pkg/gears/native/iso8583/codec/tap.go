@@ -87,7 +87,7 @@ func (g *Gear) TapView(msg *fluxmsg.FluxMsg, clear bool) (tap.View, error) {
 // fieldValue reads one field of a message: by its number, as a decoding codec
 // writes it, or by its alias, as the input of an encoding codec carries it.
 func (g *Gear) fieldValue(msg *fluxmsg.FluxMsg, id int) (any, bool) {
-	if val, ok := msg.Get(fmt.Sprintf("iso8583.field.%d", id)); ok {
+	if val, ok := msg.Get(fieldKey(id)); ok {
 		return val, true
 	}
 	if alias, ok := g.meta.Aliases[id]; ok {
@@ -232,7 +232,7 @@ func (g *Gear) correlationKey(msg *fluxmsg.FluxMsg) string {
 			if !known {
 				return ""
 			}
-			if val, ok = msg.Get(fmt.Sprintf("iso8583.field.%d", id)); !ok {
+			if val, ok = msg.Get(fieldKey(id)); !ok {
 				return ""
 			}
 		}

@@ -126,7 +126,8 @@ func TestNatsBus_DecodeFailureRoutesToDLQ(t *testing.T) {
 func TestNatsBus_HandlerExhaustionRoutesToDLQ(t *testing.T) {
 	original := maxGuaranteedRedeliveries
 	maxGuaranteedRedeliveries = 2
-	defer func() { maxGuaranteedRedeliveries = original }()
+	// Registered before newDLQTestStream: it runs after the connection is closed.
+	t.Cleanup(func() { maxGuaranteedRedeliveries = original })
 
 	nb, js := newDLQTestStream(t)
 

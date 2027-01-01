@@ -23,6 +23,13 @@ const Durable = "fluxrig_tap_store"
 // fetchSize is how many records one fetch asks for.
 const fetchSize = 500
 
+// maxBatch and maxBatchBytes end a batch before its interval does, so what the
+// Mixer holds of one is bounded. The next batch starts at once.
+const (
+	maxBatch      = 10000
+	maxBatchBytes = 32 << 20
+)
+
 // Writer reads the stream of kept records on the Mixer that holds the lease,
 // and writes them in batches. A batch is confirmed to the stream only once its
 // files are written, so a Mixer that stops loses nothing: the next holder
@@ -43,9 +50,22 @@ type Writer struct {
 
 	now       func() time.Time
 	lastSweep time.Time
+	limit     int  // records in one batch; 0 takes maxBatch
+	full      bool // the last batch ended at a limit, so more is waiting
+	// confirmed is what the stream had confirmed at the sweep before: long
+	// enough ago that a restart does not go back past it.
+	confirmed uint64
+	early     map[string]time.Time // when each Rack over the row cap was reported
 }
 
 func (w *Writer) held() bool { return w.Held == nil || w.Held() }
+
+func (w *Writer) batchLimit() int {
+	if w.limit > 0 {
+		return w.limit
+	}
+	return maxBatch
+}
 
 func (w *Writer) clock() time.Time {
 	if w.now != nil {
@@ -69,9 +89,14 @@ func (w *Writer) Run(ctx context.Context) {
 	}
 }
 
+// writeTimeout bounds the writing of one batch. A full batch on a slow disk
+// can take longer than the interval, and one that runs out of time is read and
+// written again from its start.
+func (w *Writer) writeTimeout() time.Duration { return max(w.BatchInterval, 30*time.Second) }
+
 // ackWait outlasts a batch and its writing, so the stream does not hand a
 // record again while the holder still works on it.
-func (w *Writer) ackWait() time.Duration { return 4 * w.BatchInterval }
+func (w *Writer) ackWait() time.Duration { return 2 * (w.BatchInterval + w.writeTimeout()) }
 
 func (w *Writer) lead(ctx context.Context) {
 	cons, err := w.takeOver(ctx)
@@ -82,9 +107,15 @@ func (w *Writer) lead(ctx context.Context) {
 	w.Log.Info("tap store: this Mixer writes the kept tap records", "stream", w.Stream, "dir", w.Files.Dir())
 	stop := ServePurges(w.JS.Conn(), w.Files, w.Log)
 	defer stop()
-	for ctx.Err() == nil && w.held() {
-		w.batch(ctx, cons)
-		w.sweep()
+	w.full = true // what waits from before is read at once
+	w.confirmed = 0
+	for w.pause(ctx) {
+		if !w.batch(ctx, cons) {
+			// The confirmation of the next batch would confirm this one too
+			// (AckAll). Opening the consumer again starts at this batch.
+			return
+		}
+		w.sweep(ctx, cons)
 	}
 }
 
@@ -99,6 +130,10 @@ func (w *Writer) takeOver(ctx context.Context) (jetstream.Consumer, error) {
 		AckPolicy:     jetstream.AckAllPolicy,
 		AckWait:       w.ackWait(),
 		DeliverPolicy: jetstream.DeliverAllPolicy,
+		// A batch is confirmed as a whole at its end. With the server's
+		// default of 1000 a batch stopped there and waited out its interval:
+		// 200 records a second, whatever arrived.
+		MaxAckPending: w.batchLimit(),
 	}
 	old, err := w.JS.Consumer(ctx, w.Stream, Durable)
 	switch {
@@ -114,29 +149,47 @@ func (w *Writer) takeOver(ctx context.Context) (jetstream.Consumer, error) {
 	return w.JS.CreateConsumer(ctx, w.Stream, cfg)
 }
 
-// batch reads for one batch interval and writes what it read.
-func (w *Writer) batch(ctx context.Context, cons jetstream.Consumer) {
+// pause waits out one batch interval, unless the last batch was full: then
+// more is waiting. It reports whether this Mixer still writes the records.
+func (w *Writer) pause(ctx context.Context) bool {
+	if w.full {
+		return ctx.Err() == nil && w.held()
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(w.BatchInterval):
+		return w.held()
+	}
+}
+
+// batch reads what the stream holds and writes it. It returns false when what
+// it read was not written, and must be read again. It reads only what is
+// there: a fetch that waits for records has the server hand them over one by
+// one as they come, which costs far more than the same records together.
+func (w *Writer) batch(ctx context.Context, cons jetstream.Consumer) bool {
+	w.full = false
 	var (
-		rows  []Row
-		first uint64
-		last  jetstream.Msg
+		rows        []Row
+		first       uint64
+		last        jetstream.Msg
+		read, bytes int
 	)
-	deadline := time.Now().Add(w.BatchInterval)
-	for ctx.Err() == nil {
-		wait := time.Until(deadline)
-		if wait <= 0 {
+	for more := true; more && ctx.Err() == nil; {
+		if read >= w.batchLimit() || bytes >= maxBatchBytes {
+			w.full = true
 			break
 		}
-		msgs, err := cons.Fetch(fetchSize, jetstream.FetchMaxWait(wait))
+		want := min(fetchSize, w.batchLimit()-read)
+		before := read
+		msgs, err := cons.FetchNoWait(want)
 		if err != nil {
 			w.Log.Debug("tap store: fetch failed", "error", err)
-			select {
-			case <-ctx.Done():
-			case <-time.After(wait):
-			}
-			continue
+			break
 		}
 		for m := range msgs.Messages() {
+			read++
+			bytes += len(m.Data())
 			meta, errMeta := m.Metadata()
 			if errMeta != nil {
 				continue
@@ -159,39 +212,73 @@ func (w *Writer) batch(ctx context.Context, cons jetstream.Consumer) {
 				rows = append(rows, row)
 			}
 		}
+		more = read-before == want
 	}
 	if last == nil {
-		return
+		return true
 	}
 	if len(rows) > 0 {
-		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.BatchInterval)
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.writeTimeout())
 		err := w.Files.Write(wctx, first, rows)
 		cancel()
 		if err != nil {
 			// Not confirmed: the stream hands the batch again.
 			w.Log.Warn("tap store: a batch was not written; it is read again", "first_seq", first, "rows", len(rows), "error", err)
-			return
+			return false
 		}
 	}
 	if err := last.Ack(); err != nil {
 		w.Log.Warn("tap store: cannot confirm a written batch; it is written again", "first_seq", first, "error", err)
 	}
+	return true
 }
 
-// sweep removes what expired and what is over the row cap, once a sweep
-// interval.
-func (w *Writer) sweep() {
+// earlyEvery is how often a Rack over the row cap is reported again.
+const earlyEvery = time.Hour
+
+// warnEarly reports the Racks whose records go before the end of their keep:
+// the scenario asks for a time that the row cap does not allow.
+func (w *Writer) warnEarly(now time.Time, early map[string]int64) {
+	for rack, rows := range early {
+		if last, ok := w.early[rack]; ok && now.Sub(last) < earlyEvery {
+			continue
+		}
+		if w.early == nil {
+			w.early = map[string]time.Time{}
+		}
+		w.early[rack] = now
+		w.Log.Warn("tap store: a Rack is over tap.store.max_rows, so its oldest records go before the end of their keep",
+			"rack", rack, "max_rows", w.MaxRows, "removed", rows)
+	}
+}
+
+// sweep removes what expired and what is over the row cap, and joins small
+// files, once a sweep interval.
+func (w *Writer) sweep(ctx context.Context, cons jetstream.Consumer) {
 	now := w.clock()
 	if now.Sub(w.lastSweep) < w.SweepInterval {
 		return
 	}
 	w.lastSweep = now
-	files, rows, err := w.Files.Sweep(now, w.MaxRows)
+	swept, err := w.Files.Sweep(now, w.MaxRows)
 	if err != nil {
 		w.Log.Warn("tap store: the sweep failed", "error", err)
 		return
 	}
-	if files > 0 {
-		w.Log.Debug("tap store: removed expired or surplus records", "files", files, "rows", rows)
+	if swept.Files > 0 {
+		w.Log.Debug("tap store: removed expired or surplus records", "files", swept.Files, "rows", swept.Rows)
+	}
+	w.warnEarly(now, swept.Early)
+	if w.confirmed > 0 {
+		joined, errMerge := w.Files.Merge(ctx, now, w.confirmed, w.MaxRows)
+		if errMerge != nil && ctx.Err() == nil {
+			w.Log.Warn("tap store: small files were not joined, searches stay slower", "error", errMerge)
+		}
+		if joined > 0 {
+			w.Log.Debug("tap store: joined small files", "files", joined)
+		}
+	}
+	if info, errInfo := cons.Info(ctx); errInfo == nil {
+		w.confirmed = info.AckFloor.Stream
 	}
 }

@@ -1,0 +1,157 @@
+# Copyright (c) 2026 JAAB Tech SAS, Uruguay
+# SPDX-License-Identifier: Apache-2.0
+#
+# The scenario of the soak test: a switch and an issuer on two Racks, joined by
+# a TCP connection, with the codecs, the taps and the traces of a deployment
+# that runs for days.
+#
+#   rack-switch:  source -> encode-request -> send-request
+#   rack-issuer:  -> listen-request -> decode-request -> responder
+#                   -> encode-reply -> listen-request
+#   rack-switch:  -> send-request -> decode-reply -> reply-sink
+#
+# soak.py replaces @COUNT@, @INTERVAL@, @PORT@ and @SPEC@. The source sends
+# exactly @COUNT@ messages, so every total of the run is known in advance.
+
+meta:
+  name: "soak"
+  version: "1.0.0"
+
+racks:
+  - name: "rack-switch"
+  - name: "rack-issuer"
+
+gears:
+  - name: "source"
+    type: "bento"
+    deploy: "rack-switch"
+    config:
+      ports:
+        outputs: ["out"]
+      bento:
+        input:
+          generate:
+            count: @COUNT@
+            interval: "@INTERVAL@"
+            batch_size: 1
+            mapping: 'root = {}'
+        pipeline:
+          # One thread, so the counter of DE 11 is one counter.
+          threads: 1
+          processors:
+            - mapping: |
+                root.iso8583.field."2" = "4111111111111111"
+                root.iso8583.field."3" = "400000"
+                root.iso8583.field."4" = "%012d".format(random_int(min: 100, max: 2000000))
+                root.iso8583.field."7" = now().ts_format("0102150405", "UTC")
+                root.iso8583.field."11" = "%06d".format(counter(min: 1, max: 999999))
+                root.iso8583.field."41" = "SOAK0001"
+                meta "iso8583.mti" = "0200"
+
+  - name: "encode-request"
+    type: "codec_iso8583"
+    deploy: "rack-switch"
+    config:
+      spec_path: "@SPEC@"
+      direction: "encode"
+      on_error: "reject"
+    taps:
+      out:
+        keep: "24h"
+
+  - name: "send-request"
+    type: "io_iso8583"
+    deploy: "rack-switch"
+    config:
+      mode: "client"
+      connect: "127.0.0.1:@PORT@"
+      frame_length_size: 2
+      frame_length_endian: "big"
+      encoding: "ascii"
+      reconnect_wait: "1s"
+      # The switch can have a message to send before the issuer listens.
+      start_wait: "30s"
+
+  - name: "listen-request"
+    type: "io_iso8583"
+    deploy: "rack-issuer"
+    config:
+      mode: "server"
+      bind: "127.0.0.1:@PORT@"
+      frame_length_size: 2
+      frame_length_endian: "big"
+      encoding: "ascii"
+      strict_connection_routing: true
+
+  - name: "decode-request"
+    type: "codec_iso8583"
+    deploy: "rack-issuer"
+    config:
+      spec_path: "@SPEC@"
+      direction: "decode"
+      on_error: "reject"
+    taps:
+      in:
+        keep: "24h"
+
+  - name: "responder"
+    type: "bento"
+    deploy: "rack-issuer"
+    config:
+      ports:
+        inputs: ["in"]
+        outputs: ["out"]
+      bento:
+        pipeline:
+          processors:
+            - mapping: |
+                root = this
+                meta "iso8583.mti" = "0210"
+                root.iso8583.field."39" = "00"
+
+  - name: "encode-reply"
+    type: "codec_iso8583"
+    deploy: "rack-issuer"
+    config:
+      spec_path: "@SPEC@"
+      direction: "encode"
+      on_error: "reject"
+
+  - name: "decode-reply"
+    type: "codec_iso8583"
+    deploy: "rack-switch"
+    config:
+      spec_path: "@SPEC@"
+      direction: "decode"
+      on_error: "reject"
+    taps:
+      in:
+        keep: "24h"
+
+  - name: "reply-sink"
+    type: "bento"
+    deploy: "rack-switch"
+    config:
+      ports:
+        inputs: ["in"]
+      bento:
+        output:
+          drop: {}
+
+wires:
+  - from: "source.out"
+    to: "encode-request.in"
+  - from: "encode-request.out"
+    to: "send-request.in"
+  - from: "listen-request.out"
+    to: "decode-request.in"
+  - from: "decode-request.out"
+    to: "responder.in"
+  - from: "responder.out"
+    to: "encode-reply.in"
+  - from: "encode-reply.out"
+    to: "listen-request.in"
+  - from: "send-request.out"
+    to: "decode-reply.in"
+  - from: "decode-reply.out"
+    to: "reply-sink.in"

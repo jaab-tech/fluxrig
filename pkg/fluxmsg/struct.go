@@ -88,22 +88,21 @@ func (m *FluxMsg) Validate() error {
 		return fmt.Errorf("message exceeded maximum hops: %d > %d", len(m.Path), MaxHops)
 	}
 
-	// 2. Resource Limits: Size (Heuristic check of core components)
-	// We check Metadata, Data keys/values, and RawPayload.
+	// 2. Resource Limits: Size of RawPayload, Metadata and Data. It counts
+	// the text and the bytes, also inside maps and lists, and not the numbers.
 	currentSize := len(m.RawPayload)
 	for k, v := range m.Metadata {
 		currentSize += len(k) + len(v)
 	}
 	for k, v := range m.Data {
-		currentSize += len(k)
-		if s, ok := v.(string); ok {
-			currentSize += len(s)
-		} else if b, ok := v.([]byte); ok {
-			currentSize += len(b)
+		if !utf8.ValidString(k) {
+			return fmt.Errorf("invalid UTF-8 in data key: %q", k)
 		}
-		// Note: We don't deep-scan complex types (maps/slices) here to keep validation fast.
-		// Standard CBOR unmarshaling will hit memory limits anyway, but this catches
-		// oversized simple payloads early.
+		n, err := sizeOf(v, maxDepth)
+		if err != nil {
+			return fmt.Errorf("data %q: %w", k, err)
+		}
+		currentSize += len(k) + n
 	}
 
 	if currentSize > MaxPayloadSize {
@@ -119,13 +118,73 @@ func (m *FluxMsg) Validate() error {
 			return fmt.Errorf("invalid UTF-8 in metadata value for key %q", k)
 		}
 	}
-	// Deep validation for Data map (string keys only)
-	for k := range m.Data {
-		if !utf8.ValidString(k) {
-			return fmt.Errorf("invalid UTF-8 in data key: %q", k)
-		}
-	}
 	return nil
+}
+
+// maxDepth is how many maps and lists a value of Data may have inside each
+// other. The decoder takes 32 levels, and the message and Data are two.
+const maxDepth = 30
+
+// sizeOf counts the text and the bytes of a value of Data. Text that is not
+// UTF-8 is an error: the next gear could not decode the message. A value of a
+// type this does not know counts nothing.
+func sizeOf(v any, depth int) (int, error) {
+	switch t := v.(type) {
+	case string:
+		if !utf8.ValidString(t) {
+			return 0, fmt.Errorf("invalid UTF-8 in a value of %d bytes: send it as bytes", len(t))
+		}
+		return len(t), nil
+	case []byte:
+		return len(t), nil
+	case map[string]any:
+		if depth == 0 {
+			return 0, fmt.Errorf("more than %d levels of maps and lists", maxDepth)
+		}
+		size := 0
+		for k, e := range t {
+			if !utf8.ValidString(k) {
+				return 0, fmt.Errorf("invalid UTF-8 in key %q", k)
+			}
+			n, err := sizeOf(e, depth-1)
+			if err != nil {
+				return 0, err
+			}
+			size += len(k) + n
+		}
+		return size, nil
+	case map[any]any:
+		if depth == 0 {
+			return 0, fmt.Errorf("more than %d levels of maps and lists", maxDepth)
+		}
+		size := 0
+		for k, e := range t {
+			nk, err := sizeOf(k, depth-1)
+			if err != nil {
+				return 0, err
+			}
+			n, err := sizeOf(e, depth-1)
+			if err != nil {
+				return 0, err
+			}
+			size += nk + n
+		}
+		return size, nil
+	case []any:
+		if depth == 0 {
+			return 0, fmt.Errorf("more than %d levels of maps and lists", maxDepth)
+		}
+		size := 0
+		for _, e := range t {
+			n, err := sizeOf(e, depth-1)
+			if err != nil {
+				return 0, err
+			}
+			size += n
+		}
+		return size, nil
+	}
+	return 0, nil
 }
 
 // New creates a basic FluxMsg with initialized maps to avoid nil panics

@@ -188,6 +188,7 @@ type Rack struct {
 	rack string
 	cfg  Config
 	pub  Publisher
+	keep Publisher // the records to store
 	now  func() time.Time
 
 	mu   sync.Mutex
@@ -225,12 +226,17 @@ func NewRack(rack string, cfg Config, pub Publisher) *Rack {
 		rack:    rack,
 		cfg:     cfg.withDefaults(),
 		pub:     pub,
+		keep:    pub,
 		now:     time.Now,
 		taps:    make(map[Point]*open),
 		pending: make(map[string][]pending),
 		replies: make(map[string]paired),
 	}
 }
+
+// KeepWith gives the records to store a way of their own (Keeper): a live
+// record may be lost, a kept one may not. Call it before the Rack taps.
+func (r *Rack) KeepWith(pub Publisher) { r.keep = pub }
 
 // SetScenarioURN names the scenario this Rack runs now, as name:version. Every
 // record made after it carries the name. An empty URN says no scenario runs.
@@ -572,7 +578,7 @@ func (r *Rack) Observe(gear, port string, dir Direction, msg *fluxmsg.FluxMsg) {
 	}
 	kept.KeepMillis = keep.Milliseconds()
 	if data, err := r.encode(&kept); err == nil {
-		_ = r.pub(keepSubject, data)
+		_ = r.keep(keepSubject, data)
 	}
 }
 

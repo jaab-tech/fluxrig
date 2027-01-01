@@ -496,6 +496,7 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 						BatchIntervalString: cfg.Telemetry.BatchInterval,
 						BaseSubject:         cfg.Telemetry.BaseSubject,
 						MaxBatchSize:        cfg.Telemetry.MaxBatchSize,
+						TraceSampleRatio:    &cfg.Telemetry.TraceSampleRatio,
 						Logging:             cfg.Logging,
 						Store:               cfg.Store,
 						Throttling:          cfg.Logging.Throttling,
@@ -585,6 +586,7 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 							BatchIntervalString: cfg.Telemetry.BatchInterval,
 							BaseSubject:         cfg.Telemetry.BaseSubject,
 							MaxBatchSize:        cfg.Telemetry.MaxBatchSize,
+							TraceSampleRatio:    &cfg.Telemetry.TraceSampleRatio,
 							Logging:             cfg.Logging,
 							Store:               cfg.Store,
 							Throttling:          cfg.Logging.Throttling,
@@ -811,15 +813,22 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 			scenarios.mu.Lock()
 			defer scenarios.mu.Unlock()
 
+			delivery := bus.DeliveryOf(ctx)
+			if scenarios.superseded(delivery) {
+				logger.Info("Ignoring a scenario push older than the last one accepted", "name", payload.Name, "version", payload.Version)
+				return nil
+			}
 			if isSessionActive {
 				// The Mixer sends its scenario after the Rack has resumed its own copy.
 				if scenarios.consumeResumed(payload.Scenario) && !payload.Reapply {
 					runtimeStarted = true
 					logger.Info("Scenario from the Mixer matches the one resumed from local state; gears keep running", "version", payload.Version)
+					scenarios.accepted(delivery)
 					return nil
 				}
 				if scenarios.keepsGears(payload) {
 					logger.Info("Scenario from the Mixer is the one already running; gears keep running", "version", payload.Version)
+					scenarios.accepted(delivery)
 					return nil
 				}
 				// A wire whose consumer this Rack creates now starts at the
@@ -833,10 +842,12 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 				logger.Info("Scenario Applied Successfully", "version", payload.Version)
 				runtimeStarted = true
 				scenarios.applied(logger, payload)
+				scenarios.accepted(delivery)
 			} else {
 				logger.Info("Rack Pending: Scenario Cached - Waiting for Promotion", "version", payload.Version)
 				lastScenario = &sc
 				pendingPayload = payload
+				scenarios.accepted(delivery)
 			}
 			return nil
 		})
@@ -954,6 +965,7 @@ func runSession(ctx context.Context, cfg *config.RackConfig, logger *slog.Logger
 				BatchIntervalString: cfg.Telemetry.BatchInterval,
 				BaseSubject:         cfg.Telemetry.BaseSubject,
 				MaxBatchSize:        cfg.Telemetry.MaxBatchSize,
+				TraceSampleRatio:    &cfg.Telemetry.TraceSampleRatio,
 				Logging:             cfg.Logging,
 				Store:               cfg.Store,
 				Throttling:          cfg.Logging.Throttling,

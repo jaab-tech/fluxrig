@@ -399,7 +399,7 @@ func (g *Gear) fill(isoMsg *iso8583.Message, msg *fluxmsg.FluxMsg, keep func(id 
 			_ = msg.Set(alias, stored)
 		}
 		// Always store in Data with field prefix for transparency/trace.
-		key := fmt.Sprintf("iso8583.field.%d", i)
+		key := fieldKey(i)
 		_ = msg.Set(key, stored)
 		g.setPositionalPartAliases(msg, i, stored)
 
@@ -613,7 +613,7 @@ func (g *Gear) encode(msg *fluxmsg.FluxMsg) (string, []int, error) {
 		if isoMsg.Bitmap().IsSet(i) {
 			continue // Already set via alias
 		}
-		key := fmt.Sprintf("iso8583.field.%d", i)
+		key := fieldKey(i)
 		val, ok := msg.Get(key)
 		if !ok {
 			continue
@@ -652,7 +652,7 @@ func (g *Gear) traceFields(ctx context.Context, dir, mti string, msg *fluxmsg.Fl
 	// Show fields that are set in the message data
 	// We walk 0-128 to show them in order
 	for i := 0; i <= 128; i++ {
-		key := fmt.Sprintf("iso8583.field.%d", i)
+		key := fieldKey(i)
 		val, ok := msg.Get(key)
 		if !ok {
 			// Try alias if not found in raw

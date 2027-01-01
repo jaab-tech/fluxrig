@@ -8,12 +8,14 @@
 // holds the store lease reads the stream and writes the records to Parquet
 // files on its disk, one directory per Rack, gear and port and one per hour:
 //
-//	<dir>/<rack>/<gear>/<port>/YYYY/MM/DD/HH/<first seq>_<rows>_<expires>.parquet
+//	<dir>/<rack>/<gear>/<port>/YYYY/MM/DD/HH/<first seq>_<rows>_<expires>[_<last seq>].parquet
 //
 // The name of a file carries the stream sequence of the first record of its
 // batch, the number of rows, and the latest expiry it holds, in Unix seconds.
 // A batch written again after a restart replaces its own files, and the sweep
-// and the row cap work from the names alone.
+// and the row cap work from the names alone. Small files are joined (Merge):
+// the name of a joined file also carries the first sequence of its last batch,
+// and the file stands for every file from the one to the other.
 package tapstore
 
 import (
@@ -31,11 +33,10 @@ import (
 	"sync"
 	"time"
 
-	// The DuckDB driver writes and reads the Parquet files.
-	_ "github.com/duckdb/duckdb-go/v2"
-
 	"github.com/jaab-tech/fluxrig/pkg/fluxmsg"
+	"github.com/jaab-tech/fluxrig/pkg/store/duckdb" // its driver writes and reads the Parquet files
 	"github.com/jaab-tech/fluxrig/pkg/tap"
+	"github.com/jaab-tech/fluxrig/pkg/utils"
 )
 
 // Row is one stored record: the columns a search needs, and the record whole.
@@ -88,14 +89,31 @@ func RowOf(rack, gear, port string, data []byte) (Row, bool, error) {
 type Files struct {
 	dir string
 
-	mu sync.Mutex
-	db *sql.DB
+	// writing makes the writes, the sweeps and the purges take turns, and
+	// guards db, where they work.
+	writing sync.Mutex
+	db      *sql.DB
+
+	// A search lists the files and then reads them, so none of them may go
+	// meanwhile: it holds reading, and what removes or replaces a file takes
+	// it whole. A new file needs no lock, so a write does not wait for the
+	// searches. It is taken after writing.
+	reading sync.RWMutex
+	reads   *sql.DB
 }
 
-const batchTable = `CREATE TABLE IF NOT EXISTS batch (
+// readers is how many searches run at the same time. The engine uses all
+// the cores for one, so more of them only wait on each other.
+const readers = 4
+
+const batchTable = `CREATE OR REPLACE TABLE batch (
 	msg_id VARCHAR, request_id VARCHAR, rack VARCHAR, gear VARCHAR, port VARCHAR, dir VARCHAR,
 	seen_at TIMESTAMP, message VARCHAR, flow VARCHAR, key VARCHAR, round_trip_us BIGINT,
 	clear BOOLEAN, expires_at TIMESTAMP, record VARCHAR)`
+
+// batchColumns are the columns of the batch table, in the order of a row.
+var batchColumns = []string{"msg_id", "request_id", "rack", "gear", "port", "dir", "seen_at", "message", "flow", "key",
+	"round_trip_us", "clear", "expires_at", "record"}
 
 // Open opens the directory of the stored records, and makes it if needed.
 func Open(dir string) (*Files, error) {
@@ -120,14 +138,32 @@ func Open(dir string) (*Files, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("tapstore: make the batch table: %w", err)
 	}
-	return &Files{dir: dir, db: db}, nil
+	// The searches have an engine of their own, which holds no table.
+	reads, err := sql.Open("duckdb", "?TimeZone=UTC")
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("tapstore: open the engine of the searches: %w", err)
+	}
+	reads.SetMaxOpenConns(readers)
+	reads.SetMaxIdleConns(readers)
+	f := &Files{dir: dir, db: db, reads: reads}
+	// What a merge had joined and not removed when the Mixer stopped.
+	all, err := f.list()
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	_, replaced := current(all)
+	for _, file := range replaced {
+		_ = os.Remove(file.Path)
+	}
+	return f, nil
 }
 
 // Dir is the directory of the stored records.
 func (f *Files) Dir() string { return f.dir }
 
-// Close releases the engine.
-func (f *Files) Close() error { return f.db.Close() }
+// Close releases the engines.
+func (f *Files) Close() error { return errors.Join(f.db.Close(), f.reads.Close()) }
 
 // group is the rows of one port and hour.
 type group struct {
@@ -143,62 +179,90 @@ func (f *Files) Write(ctx context.Context, first uint64, rows []Row) error {
 		g := group{rack: r.Rack, gear: r.Gear, port: r.Port, hour: r.At.Truncate(time.Hour)}
 		groups[g] = append(groups[g], r)
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.writing.Lock()
+	defer f.writing.Unlock()
+	var paths, tmps, dirs []string
+	defer func() {
+		for _, tmp := range tmps {
+			_ = os.Remove(tmp) // the ones an error left
+		}
+	}()
 	for g, rs := range groups {
-		if err := f.writeGroup(ctx, first, g, rs); err != nil {
+		path := f.pathOf(first, g, rs)
+		if err := utils.MkdirAllSynced(f.dir, filepath.Dir(path), 0o750); err != nil {
+			return fmt.Errorf("tapstore: make %s: %w", filepath.Dir(path), err)
+		}
+		paths, tmps, dirs = append(paths, path), append(tmps, path+".tmp"), append(dirs, filepath.Dir(path))
+		if err := f.writeGroup(ctx, path+".tmp", rs); err != nil {
 			return err
 		}
+	}
+	// The stream forgets the batch once Write returns, so the files and
+	// their names are on the disk by then.
+	if err := utils.SyncPaths(tmps...); err != nil {
+		return fmt.Errorf("tapstore: %w", err)
+	}
+	for _, path := range paths {
+		if err := f.place(path, first); err != nil {
+			return err
+		}
+	}
+	if err := utils.SyncPaths(dirs...); err != nil {
+		return fmt.Errorf("tapstore: %w", err)
 	}
 	return nil
 }
 
-func (f *Files) writeGroup(ctx context.Context, first uint64, g group, rows []Row) error {
-	dir := filepath.Join(f.dir, g.rack, g.gear, g.port, g.hour.Format("2006/01/02/15"))
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("tapstore: make %s: %w", dir, err)
-	}
+// pathOf is the file of the rows of one group.
+func (f *Files) pathOf(first uint64, g group, rows []Row) string {
 	var expires time.Time
 	for _, r := range rows {
 		if r.ExpiresAt.After(expires) {
 			expires = r.ExpiresAt
 		}
 	}
-	prefix := fmt.Sprintf("%020d_", first)
-	name := fmt.Sprintf("%s%d_%d.parquet", prefix, len(rows), expires.Unix())
-	path := filepath.Join(dir, name)
-	tmp := path + ".tmp"
+	return filepath.Join(f.dir, g.rack, g.gear, g.port, g.hour.Format("2006/01/02/15"),
+		fileName(first, int64(len(rows)), expires, first))
+}
 
-	tx, err := f.db.BeginTx(ctx, nil)
+// writeGroup writes rows to the file tmp.
+func (f *Files) writeGroup(ctx context.Context, tmp string, rows []Row) error {
+	// The table is a scratch pad in memory, new for each use, so its steps
+	// need no transaction around them. It is replaced and not emptied: rows
+	// deleted from a table in memory keep their memory.
+	conn, err := f.db.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("tapstore: begin: %w", err)
+		return fmt.Errorf("tapstore: open a connection: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err = tx.ExecContext(ctx, "DELETE FROM batch"); err != nil {
-		return fmt.Errorf("tapstore: clear the batch: %w", err)
+	defer func() { _ = conn.Close() }()
+	if _, err = conn.ExecContext(ctx, batchTable); err != nil {
+		return fmt.Errorf("tapstore: make the batch table: %w", err)
 	}
-	ins, err := tx.PrepareContext(ctx, "INSERT INTO batch VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-	if err != nil {
-		return fmt.Errorf("tapstore: prepare: %w", err)
-	}
-	defer func() { _ = ins.Close() }()
+	values := make([][]any, 0, len(rows))
 	for _, r := range rows {
-		if _, err = ins.ExecContext(ctx, r.MsgID, r.RequestID, r.Rack, r.Gear, r.Port, r.Dir, r.At, r.Message, r.Flow, r.Key,
-			r.RoundTripMicros, r.Clear, r.ExpiresAt, r.Record); err != nil {
-			return fmt.Errorf("tapstore: add a row: %w", err)
-		}
+		values = append(values, []any{r.MsgID, r.RequestID, r.Rack, r.Gear, r.Port, r.Dir, r.At, r.Message, r.Flow, r.Key,
+			r.RoundTripMicros, r.Clear, r.ExpiresAt, r.Record})
 	}
-	if _, err = tx.ExecContext(ctx, "COPY (SELECT * FROM batch ORDER BY seen_at) TO $path (FORMAT 'parquet', COMPRESSION 'zstd')",
+	if err = duckdb.AppendRows(conn, "batch", batchColumns, values); err != nil {
+		return fmt.Errorf("tapstore: add the rows: %w", err)
+	}
+	if _, err = conn.ExecContext(ctx, "COPY (SELECT * FROM batch ORDER BY seen_at) TO $path (FORMAT 'parquet', COMPRESSION 'zstd')",
 		sql.Named("path", tmp)); err != nil {
-		return fmt.Errorf("tapstore: write %s: %w", name, err)
+		return fmt.Errorf("tapstore: write %s: %w", tmp, err)
 	}
-	if err = tx.Commit(); err != nil {
-		return fmt.Errorf("tapstore: commit: %w", err)
+	return nil
+}
+
+// place gives a written file its name. A file written before for the same
+// batch, one with the same first sequence, is replaced.
+func (f *Files) place(path string, first uint64) error {
+	olds, _ := filepath.Glob(filepath.Join(filepath.Dir(path), fmt.Sprintf("%020d_*.parquet", first)))
+	if len(olds) > 0 {
+		f.reading.Lock()
+		defer f.reading.Unlock()
 	}
-	// A batch written before with the same first sequence is replaced.
-	olds, _ := filepath.Glob(filepath.Join(dir, prefix+"*.parquet"))
-	if err = os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("tapstore: place %s: %w", name, err)
+	if err := os.Rename(path+".tmp", path); err != nil {
+		return fmt.Errorf("tapstore: place %s: %w", path, err)
 	}
 	for _, old := range olds {
 		if old != path {
@@ -216,6 +280,7 @@ type File struct {
 	Port    string
 	Hour    time.Time
 	First   uint64
+	Last    uint64 // First, unless the file is a joined one
 	Rows    int64
 	Expires time.Time
 	Bytes   int64
@@ -223,6 +288,15 @@ type File struct {
 
 // List returns the stored files, oldest first.
 func (f *Files) List() ([]File, error) {
+	all, err := f.list()
+	if err != nil {
+		return nil, err
+	}
+	files, _ := current(all)
+	return files, nil
+}
+
+func (f *Files) list() ([]File, error) {
 	var out []File
 	err := filepath.WalkDir(f.dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -271,7 +345,7 @@ func parseFile(dir, path string) (File, bool) {
 		return File{}, false
 	}
 	fields := strings.Split(strings.TrimSuffix(parts[7], ".parquet"), "_")
-	if len(fields) != 3 {
+	if len(fields) != 3 && len(fields) != 4 {
 		return File{}, false
 	}
 	first, err1 := strconv.ParseUint(fields[0], 10, 64)
@@ -280,27 +354,44 @@ func parseFile(dir, path string) (File, bool) {
 	if err1 != nil || err2 != nil || err3 != nil {
 		return File{}, false
 	}
-	return File{Path: path, Rack: parts[0], Gear: parts[1], Port: parts[2], Hour: hour.UTC(), First: first, Rows: rows,
+	last := first
+	if len(fields) == 4 {
+		if last, err = strconv.ParseUint(fields[3], 10, 64); err != nil || last <= first {
+			return File{}, false
+		}
+	}
+	return File{Path: path, Rack: parts[0], Gear: parts[1], Port: parts[2], Hour: hour.UTC(), First: first, Last: last, Rows: rows,
 		Expires: time.Unix(exp, 0).UTC()}, true
 }
 
+// Swept is what a sweep removed.
+type Swept struct {
+	Files int
+	Rows  int64
+	// Early counts, by Rack, the rows removed for the row cap, before the end
+	// of their keep.
+	Early map[string]int64
+}
+
 // Sweep removes the files whose every row has expired, then, for each Rack
-// over maxRows, its oldest files until it is not. It returns the files and
-// the rows it removed.
-func (f *Files) Sweep(now time.Time, maxRows int64) (files int, rows int64, err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+// over maxRows, its oldest files until it is not.
+func (f *Files) Sweep(now time.Time, maxRows int64) (Swept, error) {
+	f.writing.Lock()
+	defer f.writing.Unlock()
 	list, err := f.List()
 	if err != nil {
-		return 0, 0, err
+		return Swept{}, err
 	}
+	f.reading.Lock()
+	defer f.reading.Unlock()
+	swept := Swept{Early: map[string]int64{}}
 	perRack := map[string]int64{}
 	var kept []File
 	for _, file := range list {
 		if !now.Before(file.Expires) {
 			if errRm := os.Remove(file.Path); errRm == nil {
-				files++
-				rows += file.Rows
+				swept.Files++
+				swept.Rows += file.Rows
 			}
 			continue
 		}
@@ -313,14 +404,15 @@ func (f *Files) Sweep(now time.Time, maxRows int64) (files int, rows int64, err 
 				continue
 			}
 			if errRm := os.Remove(file.Path); errRm == nil {
-				files++
-				rows += file.Rows
+				swept.Files++
+				swept.Rows += file.Rows
+				swept.Early[file.Rack] += file.Rows
 				perRack[file.Rack] -= file.Rows
 			}
 		}
 	}
 	f.removeEmptyDirs()
-	return files, rows, nil
+	return swept, nil
 }
 
 // removeEmptyDirs removes the directories left without files, deepest first.

@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/jaab-tech/fluxrig/pkg/registry"
+	"github.com/jaab-tech/fluxrig/pkg/utils"
 )
 
 // Store manages the Mixer's local DuckDB: telemetry, and the topology rows
@@ -436,7 +437,43 @@ func (s *Store) ClearScenarioEntities(ctx context.Context) error {
 
 // Telemetry Logic (Internal)
 
-func (s *Store) FlushTelemetry(ctx context.Context, dataDir string) error {
+// flushed are the files a flush wrote, whose rows its transaction deletes from
+// the tables.
+type flushed []string
+
+func (f *flushed) add(root, path string) error {
+	if err := utils.MkdirAllSynced(root, filepath.Dir(path), 0o750); err != nil {
+		return err
+	}
+	*f = append(*f, path)
+	return nil
+}
+
+// sync forces the files to the disk. The commit does that to the deletion, so
+// without it a power cut could leave neither the rows nor the files.
+func (f *flushed) sync() error {
+	if err := utils.SyncPaths(*f...); err != nil {
+		return err
+	}
+	dirs := make([]string, len(*f))
+	for i, path := range *f {
+		dirs[i] = filepath.Dir(path)
+	}
+	return utils.SyncPaths(dirs...)
+}
+
+// end removes the files of a flush that failed: their rows are still in the
+// tables, and the next flush writes them again.
+func (f *flushed) end(err error) {
+	if err == nil {
+		return
+	}
+	for _, path := range *f {
+		_ = os.Remove(path)
+	}
+}
+
+func (s *Store) FlushTelemetry(ctx context.Context, dataDir string) (err error) {
 	tables := map[string]string{"telemetry_logs": "logs", "telemetry_spans": "spans", "telemetry_metrics": "metrics"}
 	ts := time.Now().UTC()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -444,9 +481,10 @@ func (s *Store) FlushTelemetry(ctx context.Context, dataDir string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var written flushed
+	defer func() { written.end(err) }()
 	for table, dirName := range tables {
 		dir := filepath.Join(dataDir, "telemetry", dirName, ts.Format("2006/01/02/15"))
-		_ = os.MkdirAll(dir, 0750)
 		path := filepath.Join(dir, fmt.Sprintf("%s_%d.parquet", dirName, ts.UnixNano()))
 		var count int
 		// table is a key of the tables map above, never external input: an
@@ -456,6 +494,9 @@ func (s *Store) FlushTelemetry(ctx context.Context, dataDir string) error {
 		if count == 0 {
 			continue
 		}
+		if err = written.add(dataDir, path); err != nil {
+			return err
+		}
 		if _, errExport := tx.ExecContext(ctx, fmt.Sprintf("COPY (SELECT * FROM %s) TO ? (FORMAT 'parquet', COMPRESSION 'zstd')", table), path); errExport != nil {
 			return errExport
 		}
@@ -463,16 +504,21 @@ func (s *Store) FlushTelemetry(ctx context.Context, dataDir string) error {
 			return errTrunc
 		}
 	}
+	if err = written.sync(); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
-func (s *Store) FlushArchiverBuffer(ctx context.Context, dataDir string) error {
+func (s *Store) FlushArchiverBuffer(ctx context.Context, dataDir string) (err error) {
 	ts := time.Now().UTC()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var written flushed
+	defer func() { written.end(err) }()
 	rows, err := tx.QueryContext(ctx, "SELECT DISTINCT wire_id FROM archiver_buffer")
 	if err != nil {
 		return err
@@ -495,8 +541,10 @@ func (s *Store) FlushArchiverBuffer(ctx context.Context, dataDir string) error {
 	}
 	for _, wid := range wireIDs {
 		dir := filepath.Join(dataDir, "messages", wid.String(), ts.Format("2006/01/02/15"))
-		_ = os.MkdirAll(dir, 0750)
 		path := filepath.Join(dir, fmt.Sprintf("messages_%s_%d.parquet", wid, ts.UnixNano()))
+		if err = written.add(dataDir, path); err != nil {
+			return err
+		}
 		// wire_id and the file path are both values, bound as parameters
 		// rather than formatted into the query text. Named, not positional:
 		// a COPY with two "?" placeholders spanning the subquery and the TO
@@ -511,6 +559,9 @@ func (s *Store) FlushArchiverBuffer(ctx context.Context, dataDir string) error {
 	_, errTrunc := tx.ExecContext(ctx, "DELETE FROM archiver_buffer")
 	if errTrunc != nil {
 		return errTrunc
+	}
+	if err = written.sync(); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

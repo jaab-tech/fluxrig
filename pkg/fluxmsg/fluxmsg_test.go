@@ -6,6 +6,8 @@ package fluxmsg
 import (
 	"encoding/hex"
 	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,4 +179,64 @@ func TestFluxMsg_ValidationLimits(t *testing.T) {
 			t.Errorf("unexpected error for valid message: %v", err)
 		}
 	})
+}
+
+// A message that Validate takes can be decoded by the next gear, and the size
+// limit holds for values inside maps and lists too.
+func TestValidate_LooksInsideTheValues(t *testing.T) {
+	nested := func(depth int) any {
+		var v any = "x"
+		for i := range depth {
+			if i%2 == 0 {
+				v = []any{v}
+			} else {
+				v = map[string]any{"k": v}
+			}
+		}
+		return v
+	}
+	big := strings.Repeat("a", MaxPayloadSize/2+1)
+	for name, tc := range map[string]struct {
+		v  any
+		ok bool
+	}{
+		"text and bytes":     {map[string]any{"a": "text", "b": []byte{0xff}, "c": []any{1, 2.5, nil, true}}, true},
+		"two large values":   {[]any{big, map[string]any{"b": big}}, false},
+		"large bytes":        {map[any]any{1: []byte(big), 2: []byte(big)}, false},
+		"text not UTF-8":     {"a\xff", false},
+		"nested, not UTF-8":  {[]any{map[string]any{"a": "a\xff"}}, false},
+		"a key not UTF-8":    {map[string]any{"a\xff": 1}, false},
+		"as deep as decodes": {nested(maxDepth), true},
+		"deeper":             {nested(maxDepth + 1), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			msg := New()
+			msg.Data["v"] = tc.v
+			err := msg.Validate()
+			if (err == nil) != tc.ok {
+				t.Fatalf("Validate: %v", err)
+			}
+			data, err := cbor.Marshal(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = cbor.Unmarshal(data, New()); err != nil && tc.ok {
+				t.Fatalf("Validate took a message that does not decode: %v", err)
+			}
+		})
+	}
+}
+
+func BenchmarkValidate(b *testing.B) {
+	msg := New()
+	for i := range 20 {
+		msg.Data[strconv.Itoa(i)] = "000000012345"
+	}
+	msg.Data["55"] = map[string]any{"9F26": []byte("12345678"), "9F10": []byte("1234"), "82": "3900"}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := msg.Validate(); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

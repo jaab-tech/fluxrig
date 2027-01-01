@@ -412,3 +412,26 @@ func TestSharedSink_AnIdleStreamIsNotAWarning(t *testing.T) {
 	<-done
 	assert.NotContains(t, logs.String(), "read nothing", "an idle stream warned")
 }
+
+// A batch ends at its limit without waiting for its interval, and the server
+// hands out that many messages without a confirmation: its default, 1000,
+// would hold a larger batch until the interval ends.
+func TestSharedSink_ABatchIsNotHeldAtTheServerDefault(t *testing.T) {
+	js := startTelemetryStream(t)
+	publishLines(t, js, 1, 150)
+	store := mixerStore(t)
+	s := &SharedSink{
+		JS: js, Stream: "flux-telemetry", Subject: "flux.telemetry.>",
+		Persist: &TelemetrySink{store: store}, Store: store,
+		Commit: &ObjectCommitter{Store: store, Remote: natsRemote(t, js), Log: quiet},
+		Held:   func() bool { return true }, BatchInterval: 2 * time.Minute, CommitTimeout: 30 * time.Second, Log: quiet, limit: 100,
+	}
+	cons, first, err := s.takeOver(context.Background())
+	require.NoError(t, err)
+	s.lastCommitted = first - 1
+	start := time.Now()
+	require.True(t, s.batch(context.Background(), cons))
+	require.Less(t, time.Since(start), s.BatchInterval, "the batch waited out its interval")
+	require.EqualValues(t, 100, s.lastCommitted)
+	require.Equal(t, 100, cons.CachedInfo().Config.MaxAckPending)
+}

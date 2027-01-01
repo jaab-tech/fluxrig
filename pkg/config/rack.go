@@ -134,6 +134,7 @@ func LoadRack(path string) (*RackConfig, error) {
 	_ = k.Set("telemetry.batch_interval", "5s")
 	_ = k.Set("telemetry.base_subject", "flux.telemetry")
 	_ = k.Set("telemetry.max_batch_size", 512)
+	_ = k.Set("telemetry.trace_sample_ratio", 1.0)
 	_ = k.Set("telemetry.stream_name", "flux-telemetry")
 
 	_ = k.Set("store.dir", "./data")
@@ -260,6 +261,9 @@ func LoadRack(path string) (*RackConfig, error) {
 		return nil, err
 	}
 	if err := cfg.Snake.validateAckWait(); err != nil {
+		return nil, err
+	}
+	if err := cfg.Telemetry.validateTraceSampleRatio(); err != nil {
 		return nil, err
 	}
 	if cfg.Snake.ConsumerReplicas < 0 {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -420,4 +421,25 @@ func TestLane_Configure(t *testing.T) {
 	l.configure(7, time.Second)
 	assert.Equal(t, 7, l.queueSize)
 	assert.Equal(t, time.Second, l.sendTimeout)
+}
+
+// A message with a value the direct copy does not cover is encoded and decoded,
+// for every subscriber, as the bus would deliver it.
+func TestLane_ValueOutsideTheDirectCopy(t *testing.T) {
+	l := testLane(8, time.Second)
+	var a, b collector
+	subA, subB := l.subscribe("s", a.handle), l.subscribe("s", b.handle)
+	defer func() { _ = subA.Unsubscribe(); _ = subB.Unsubscribe() }()
+
+	m := laneMsg(1)
+	id := uuid.New()
+	m.Data["id"] = id
+	n, err := l.publish(context.Background(), "s", m)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	require.NoError(t, l.quiesce(context.Background()))
+	require.Equal(t, 1, a.count())
+	require.Equal(t, 1, b.count())
+	assert.Equal(t, id[:], a.msgs[0].Data["id"])
+	assert.Equal(t, id[:], b.msgs[0].Data["id"])
 }

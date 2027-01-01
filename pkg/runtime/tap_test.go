@@ -296,3 +296,30 @@ func TestManager_ScenarioOpensItsTaps(t *testing.T) {
 	require.NoError(t, mgr.ApplyScenario(context.Background(), sc))
 	require.False(t, mgr.taps.Load().Active("dst", "in"))
 }
+
+// eagerSource sends a message from Start, as a source that generates does.
+type eagerSource struct{ tappableSource }
+
+func (g *eagerSource) Start(_ context.Context, emit func(*fluxmsg.FluxMsg)) error {
+	emit(cardMessage())
+	return nil
+}
+
+// The first message of a gear reaches the tap its scenario declares, also when
+// the gear sends it while it starts.
+func TestManager_AScenarioTapSeesTheFirstMessage(t *testing.T) {
+	mgr, _, _ := newTapManager(t)
+	defer mgr.Shutdown()
+	src := &eagerSource{}
+	mgr.factory.Register("test_source", func() sdk.NativeGear { return src })
+	records := &recordSink{}
+	mgr.taps.Store(tap.NewRack("rack-a", tap.Config{}, records.publish))
+	sc := twoGears("rack-a", "rack-a", "")
+	for i := range sc.Gears {
+		if sc.Gears[i].Name == "src" {
+			sc.Gears[i].Taps = map[string]*registry.GearTap{"out": {Keep: "1h"}}
+		}
+	}
+	require.NoError(t, mgr.ApplyScenario(context.Background(), sc))
+	require.Len(t, records.all(), 1)
+}

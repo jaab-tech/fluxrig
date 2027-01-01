@@ -54,14 +54,18 @@ type JetStreamSetup struct {
 	RootCA  string
 	Durable bool
 
-	// The two streams this router provisions, with their subjects and their
-	// max age. An empty max age means no limit.
+	// The two streams this router provisions, with their subjects.
 	BusinessStream    string
 	BusinessSubjects  []string
-	BusinessMaxAge    string
 	TelemetryStream   string
 	TelemetrySubjects []string
-	TelemetryMaxAge   string
+
+	// MaxAge and MaxBytes limit each of the two streams; 0 means no limit.
+	// The Snake provisions the same streams with snake.stream_max_age and
+	// snake.stream_max_bytes, and the last of the two writes the
+	// configuration: these are the same values, or the setting has no effect.
+	MaxAge   time.Duration
+	MaxBytes int64
 
 	// Replicas is how many copies of each stream to keep. Zero or one is a
 	// single copy; more needs a cluster of at least that many members.
@@ -102,7 +106,6 @@ func (r *RouterWrapper) ConfigureJetStream(setup JetStreamSetup, logger watermil
 	url, domain, rootCA, durable := setup.URL, setup.Domain, setup.RootCA, setup.Durable
 	businessStream, businessSubjects := setup.BusinessStream, setup.BusinessSubjects
 	telemetryStream, telemetrySubjects := setup.TelemetryStream, setup.TelemetrySubjects
-	businessMaxAgeStr, telemetryMaxAgeStr := setup.BusinessMaxAge, setup.TelemetryMaxAge
 	replicas := setup.Replicas
 	if replicas < 1 {
 		replicas = 1
@@ -137,24 +140,11 @@ func (r *RouterWrapper) ConfigureJetStream(setup JetStreamSetup, logger watermil
 	ctx, cancel := context.WithDeadline(context.Background(), streamDeadline)
 	defer cancel()
 
-	// Parse custom max age configuration
-	businessMaxAge, err := time.ParseDuration(businessMaxAgeStr)
-	if err != nil || businessMaxAge <= 0 {
-		businessMaxAge = 24 * 30 * time.Hour // Fallback default
-	}
-
-	telemetryMaxAge, err := time.ParseDuration(telemetryMaxAgeStr)
-	if err != nil || telemetryMaxAge <= 0 {
-		telemetryMaxAge = 24 * time.Hour // Fallback default
-	}
-
 	// 1. Determine Streams to Create/Update
 	streams := make(map[string][]string)
-	maxAges := make(map[string]time.Duration)
 
 	if businessStream != "" {
 		streams[businessStream] = businessSubjects
-		maxAges[businessStream] = businessMaxAge
 	}
 
 	if telemetryStream != "" {
@@ -170,12 +160,8 @@ func (r *RouterWrapper) ConfigureJetStream(setup JetStreamSetup, logger watermil
 					seen[s] = true
 				}
 			}
-			if businessMaxAge > telemetryMaxAge {
-				maxAges[telemetryStream] = businessMaxAge
-			}
 		} else {
 			streams[telemetryStream] = telemetrySubjects
-			maxAges[telemetryStream] = telemetryMaxAge
 		}
 	}
 
@@ -203,7 +189,8 @@ func (r *RouterWrapper) ConfigureJetStream(setup JetStreamSetup, logger watermil
 				Subjects:  subjects,
 				Retention: jetstream.LimitsPolicy,
 				Storage:   jetstream.FileStorage,
-				MaxAge:    maxAges[name],
+				MaxAge:    setup.MaxAge,
+				MaxBytes:  setup.MaxBytes,
 				Replicas:  replicas,
 			})
 			cancel()

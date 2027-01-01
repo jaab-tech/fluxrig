@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Version | Date | Status | Summary |
 | :--- | :--- | :--- | :--- |
+| [v0.22.0](#v0220) | 2027-01-01 | Delivered | Stored taps survive an outage of the bus and a power cut, and a search of them takes far less memory. Messages and telemetry are no longer handled twice behind a slow one or lost in a short failure, the Mixer spends far less CPU on telemetry, a guaranteed wire can wait between retries, and a Rack can record a share of the traces |
 | [v0.21.0](#v0210) | 2026-12-31 | Delivered | The CALM document of a scenario is written for CALM 1.4, with the ports of a gear, the socket of an I/O gear and the bus of the Mixer as interfaces, and an ISO 8583 socket names the exact spec of its messages. The controls of the audit trail are in the document and can be evaluated. `io_iso8583` reads an ASCII length prefix and sets TCP keep-alive |
 | [v0.20.3](#v0203) | 2026-12-30 | Delivered | The reference spec v3.1.2 is back to the bytes it was released with |
 | [v0.20.2](#v0202) | 2026-12-29 | Delivered | Four examples that changed under their old version get a new one, and a test refuses an example that changes without a new version |
@@ -42,6 +43,178 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 | [v0.7.1](#v071) | 2026-08-10 | Delivered | ISO 8583 TLV length hardening |
 | [v0.7.0](#v070) | 2026-08-01 | Delivered | Payment switch: Conductor gear, gear manifests, ISO 8583 TLS |
 
+
+## [v0.22.0] - 2027-01-01 {#v0220}
+
+### Added
+
+- **A wire can wait between retries.** When a gear fails on a message of a
+  guaranteed wire, its five deliveries come one right after the other, and a
+  failure of a second sends the message to the dead letter stream.
+  `retry_wait: "1s"` on the wire puts 1, 2, 4 and 8 seconds between them.
+  Without the field nothing changes. Use it for flows that can arrive late,
+  such as advices, and not for an authorization that a terminal waits for.
+- **A setting for the share of traces a Rack records.**
+  `telemetry.trace_sample_ratio` takes a number from 0 to 1. The default is
+  1, every trace, as before. A trace holds several spans for each message, so
+  at high volume the spans are most of the telemetry, and a lower share is
+  what reduces it. The Rack where a trace starts decides for all of it.
+  Metrics still count every message.
+- **A Rack says when spans did not get to the bus.** While the bus is away or
+  slow, the spans that do not fit in a queue of 2,048 were dropped without a
+  word. A warning a minute now says at least how many,
+  and `flux.telemetry.spans_unsent` counts them.
+
+### Changed
+
+- **A Rack uses about 15% less CPU for ISO 8583 traffic**, measured with two
+  Racks at 500 messages a second. A message between two gears of one Rack is
+  copied directly, with the same types, where each hop encoded it in CBOR and
+  decoded it again. A message with a value of an unusual type still takes that
+  path. The codecs look up a field without building its name each time.
+- **Storing the spans and tap records of a busy Rack takes less CPU.** The
+  spans of up to half a second are stored in one commit instead of one for
+  each telemetry message, and are read without copies: 55% less CPU for the
+  same spans. A telemetry message is acknowledged only after its spans are
+  stored. Tap records are written in bulk.
+- **Stored taps are searched faster, and a search no longer holds up the
+  writes.** Each batch added a file for each port, every 5 seconds, and a
+  search opened them all: 0.7 s for the last 6 hours of one tap in a test, now
+  12 ms. The Mixer joins the small files. Searches run at the same time, and a
+  write does not wait for them. An earlier version does not see joined files.
+- **A search of the stored taps takes far less memory.** It sorted the whole
+  records to return one page of them. In a test with 1.7 million stored
+  records and four searches at a time, the Mixer went up to 4.7 GiB, and with
+  1 GiB of memory more than half of them failed. It now stays below 0.8 GiB and
+  they all answer.
+- **The log says when stored taps go before the end of their keep.** Over
+  `tap.store.max_rows`, one million records for each Rack by default, the
+  Mixer removes the oldest records of the Rack. It said so at debug level
+  only. It now warns once an hour for each Rack.
+
+### Fixed
+
+- **A slow message no longer multiplies the ones behind it.** The ack wait of
+  a message (`snake.ack_wait`, 10 seconds) also runs while it waits behind a
+  slow one, so the bus sent it again, and a gear or the telemetry store
+  handled every copy. After one long stall the same messages were handled up
+  to four times in a test. A subscription now acknowledges and skips a
+  message it has settled.
+- **A message a gear holds for long is not delivered again meanwhile.** A
+  gear that acknowledges later, such as a Bento pipeline that waits to fill a
+  batch, got a copy of the message after each `snake.ack_wait`, up to five in
+  all. The bus now keeps the message with the gear for as long as the gear
+  works on it. If the Rack dies, the message comes again after the ack wait.
+- **A subscription reads a stream that was created again.** A repair of the
+  bus store can delete a stream and create it again, and its messages count
+  from 1. A Rack that was up through it kept its old place and skipped every
+  message until the stream got there.
+- **Stored tap records survive a failed write.** When a batch of tap records
+  could not be written, the confirmation of the next batch confirmed it too,
+  and its records were lost. The Mixer now goes back to the failed batch.
+- **Stored taps keep up above 200 records a second.** The Mixer took at most
+  1,000 records in each `tap.store.batch_interval`, 5 seconds by default. At a
+  higher rate the stored records fell behind for as long as it lasted, and
+  the stream could drop the oldest before they were stored. The shared
+  telemetry store had the same limit, 1,000 messages in each batch.
+- **Stored taps keep the records of a bus outage.** A Rack sent the records to
+  store without a confirmation, so what did not fit in the buffer of the NATS
+  client was lost without a word: in a test, one record in six over an outage
+  of 45 seconds. A Rack now holds up to 32 MiB of them and sends each one until
+  the stream has it. A warning a minute, at most, and
+  `flux.tap.records_lost` say how many it could not keep. A Rack that stops
+  also stores the records of its last messages.
+- **A message of up to `max_payload_size` crosses the bus.** The default is
+  2 MiB, and the bus of the Mixer took 1 MiB: a message in between was
+  accepted from its gear and then dropped, with only a line in the log. The
+  bus now takes what `mixer.max_payload_size` allows. An external NATS keeps
+  its own `max_payload`.
+- **A gear hears that the bus can never take its message.** The Rack
+  reported success and dropped the message later. It now gives the gear the
+  error, unless a gear of the same Rack already has the message, and counts
+  it in the errors of the gear.
+- **`max_payload_size` also counts what is inside maps and lists,** and text
+  that is not UTF-8 is refused where it is sent. The next gear could not
+  decode it, and the message was lost there. Send such data as bytes.
+- **A power cut does not lose stored taps or telemetry that was confirmed.**
+  The Mixer confirmed a batch, or deleted its rows from the database, when
+  its files were written but maybe not on the disk yet. It now forces them to
+  the disk first. The bus itself still forces its data to the disk every 2
+  minutes, so a power cut can lose the newest messages. A crash of the
+  process loses neither.
+- **A stored tap has the first messages too.** The taps of a scenario opened
+  after its gears started, and missed what a source sent in between.
+- **An old activation does not come back.** A push of a scenario that a Rack
+  had not confirmed could be delivered after a newer one, and the Rack went
+  back to the earlier scenario.
+- **Two activations in the same second restart the gears twice.** The Rack
+  took the second for a copy of the first. It also knows the activation of
+  the scenario it resumed from its local copy.
+- **Telemetry survives a short failure of its store.** A message the Mixer
+  could not store came back at once, and its five deliveries were over within
+  milliseconds. They are now 1, 2, 4 and 8 seconds apart.
+- **A message waits for the dead letter stream.** When a gear failed on the
+  last delivery and the dead letter could not be written either, the message
+  was lost. The bus now writes the dead letter again until it succeeds or the
+  message leaves its stream. The gear still sees a message five times at most.
+- **The log says what happened to a replaced consumer.** The bus deletes a
+  consumer whose client is busy with one message for longer than
+  `snake.inactive_threshold`. The warning said it was lost with its server.
+- **`snake.stream_max_bytes` and `snake.stream_max_age` apply to the message
+  stream and to the telemetry stream.** At every start the Mixer set both
+  streams to 24 hours and no size limit, whatever the configuration said, so
+  the bus store could fill the disk: about 5.5 KB for each message of a
+  scenario of nine gears with every trace recorded. With the default, each
+  stream now keeps the newest 1 GiB. Raise the setting if a consumer needs
+  older messages.
+- **A Mixer that stores tap records no longer grows for as long as it runs.**
+  Each batch stayed in memory after it was written, about 0.3 KB for each
+  record.
+- **A Mixer that starts no longer logs an error for a Rack that is already
+  registered.** The bus gave it the last Hello it held, and it reported a name
+  conflict.
+- **An activation starts the gears of a Rack once.** A Rack that enrolled at
+  the moment the Mixer activated a scenario received that activation twice and
+  could restart its gears some milliseconds after their start. That closed the
+  connections of its I/O gears, and what the peer sent until it connected
+  again was lost.
+- **The Mixer spends far less CPU on telemetry.** It stored each log line,
+  metric and span in a transaction of its own, about 5 ms of CPU a row, so
+  60 rows a second kept a quarter of a core busy and a loaded host fell
+  behind. The rows of one telemetry message are now stored together. A row
+  the store refuses still costs only itself.
+- **A stored metric keeps the time it was measured.** The Mixer stored it
+  with the time it processed it, so a Mixer that fell behind showed a gap in
+  a chart and then a burst of points.
+- **A stored metric has its type and unit, and a stored span its kind and
+  status.** They were always empty.
+- **The OTLP export sends a counter as a sum of deltas.** With no type, each
+  counter went out as a gauge. A backend that takes only cumulative sums
+  needs a delta to cumulative conversion in its collector.
+- **The span of a message a gear could not process has the status error,**
+  and the "processing failed" log line names its `flux_id`, which the span
+  also carries.
+- **A Mixer that starts again stores the telemetry it had not stored yet.**
+  With the local store it read only what arrived after its start, so the logs,
+  metrics and spans that were in the stream when it stopped were never
+  stored. It now goes on from where it stopped. The first start of this
+  version still begins with new telemetry.
+- **Counts are not lost in a long outage of the bus.** A counter is sent as
+  what was counted since the last export. Once the 8 MB buffer of the NATS
+  client was full, an export failed and its counts were gone. The exporter
+  now keeps up to 20,000 points and sends them, oldest first, when the bus is
+  back.
+- **A refused record of a telemetry message does not duplicate the others.**
+  The stream delivered the whole message again, which stored its good
+  records again each time.
+- **An export error of the telemetry library says what it is.** It was a log
+  line with only "context deadline exceeded". It is now logged once a
+  minute while the bus is away, and so is a publish that the full buffer of
+  the NATS client refuses. Each Rack wrote hundreds of these lines a minute.
+- **A subscription with a backlog of large messages does not drop any.** The
+  client asked for 500 messages whatever their size, and dropped what passed
+  the 64 MiB it holds. A dropped message came again only after the ack wait.
+  One request is now limited to 16 MiB too.
 
 ## [v0.21.0] - 2026-12-31 {#v0210}
 
@@ -1678,7 +1851,8 @@ The payment-switch release: the **Conductor** transaction switch, a manifest sys
 - **Snake Protocol**: Secure tunneling implementation for Rack-to-Mixer connectivity.
 - **FluxMsg**: Canonical JSON schema for inter-gear communication.
 
-[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/jaab-tech/fluxrig/compare/v0.22.0...HEAD
+[v0.22.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.22.0
 [v0.21.0]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.21.0
 [v0.20.3]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.3
 [v0.20.2]: https://github.com/jaab-tech/fluxrig/releases/tag/v0.20.2
